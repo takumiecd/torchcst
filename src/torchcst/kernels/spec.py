@@ -6,6 +6,7 @@ from typing import Literal
 
 from .normalization import NormalizationSpec
 from .parameterizations import (
+    BalancedArcSpec,
     FixedWidthSpec,
     ParameterizationSpec,
     PhysicalAmpRadiusSpec,
@@ -148,6 +149,23 @@ class KernelSpec:
             raise TypeError("profiles must be an immutable tuple of bindings")
         from .profiles.fourier import ChebyshevSpec
 
+        if (
+            type(self.parameterization) is BalancedArcSpec
+            or self.revision == 9
+            or any(p.profile.id == "signed_arc" for p in self.profiles)
+        ):
+            factor = ProfileBinding(profile=ProfileSpec(id="signed_arc"))
+            if (
+                type(self.parameterization) is not BalancedArcSpec
+                or self.revision != 9
+                or self.composition != "separable"
+                or self.profiles != (factor, factor)
+                or self.initialization != StatePolicySpec(id="balanced_arc_centers")
+                or self.update != StatePolicySpec(id="euclidean")
+            ):
+                raise ValueError(
+                    "balanced_arc requires its two signed factors and coordinate policies"
+                )
         radius_bindings = tuple(
             type(p) is RadiusIntegratedProfileBinding for p in self.profiles
         )

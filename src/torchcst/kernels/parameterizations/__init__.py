@@ -3,6 +3,7 @@
 from .activity_width import DirectAmpWidthSpec, PolarAmpRadiusSpec, PolarAmpWidthSpec
 from .amp_width import AmpWidthSpec
 from .base import (
+    BalancedArcSpec,
     BandwidthBounds,
     FixedWidthSpec,
     ParameterFieldSpec,
@@ -15,6 +16,7 @@ from .rational_radius import RationalRadiusSpec
 
 __all__ = [
     "AmpWidthSpec",
+    "BalancedArcSpec",
     "BandwidthBounds",
     "DirectAmpWidthSpec",
     "FixedWidthSpec",

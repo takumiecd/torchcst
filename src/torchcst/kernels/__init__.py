@@ -4,6 +4,7 @@ from .factories import (
     NORMALIZED_RADIAL_TRIWEIGHT,
     amplitude,
     amplitude_width,
+    balanced_arc,
     cell_mass,
     direct,
     l2,
@@ -18,6 +19,7 @@ from .normalization import NormalizationSpec
 from .options import KernelOptions
 from .parameterizations import (
     AmpWidthSpec,
+    BalancedArcSpec,
     BandwidthBounds,
     DirectAmpWidthSpec,
     FixedWidthSpec,
@@ -52,6 +54,7 @@ __all__ = [
     "NORMALIZED_RADIAL_TRIWEIGHT",
     "AmpWidthSpec",
     "AtomInit",
+    "BalancedArcSpec",
     "BandwidthBounds",
     "BiweightSpec",
     "ChebyshevSpec",
@@ -79,6 +82,7 @@ __all__ = [
     "WendlandC2Spec",
     "amplitude",
     "amplitude_width",
+    "balanced_arc",
     "cell_mass",
     "direct",
     "l2",

@@ -17,6 +17,7 @@ def materialize_atoms(operator, p):
 
 def weight(operator, p):
     if _kernel.family(operator.kernel) in (
+        "balanced_arc",
         "hierarchical_cell_mass",
         "polar_cell_mass",
         "radius_cell_mass",

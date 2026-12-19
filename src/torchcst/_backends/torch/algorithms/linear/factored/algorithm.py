@@ -67,6 +67,8 @@ class FactoredAlgorithm(Algorithm[DefaultRecipe]):
         if not self.supports(context, recipe).supported:
             return False
         op = context.operator
+        if op.kernel.revision == 9:
+            return True
         return (
             context.atom_count * (op.in_features + op.out_features)
             <= op.in_features * op.out_features

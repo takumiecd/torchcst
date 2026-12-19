@@ -62,7 +62,7 @@ from .nn import CSTConv2d, CSTLinear, CSTModule
 from .operators import ChartPairSpec, Operator, OperatorSpec, SingleChartSpec
 from .operators.atom_update import AtomUpdateBinding, AtomUpdateInputs
 from .operators.execution import LinearBinding, LinearInputs
-from .optim import CSTAdamW, CSTOptimizer, OptimizerStateAdapter
+from .optim import BalancedArcAdam, CSTAdamW, CSTOptimizer, OptimizerStateAdapter
 from .patterns import (
     GridPatternSpec,
     LinePatternSpec,
@@ -81,6 +81,7 @@ __all__ = [
     "AtomUpdateBinding",
     "AtomUpdateInputs",
     "Atoms",
+    "BalancedArcAdam",
     "BandwidthBounds",
     "BiweightSpec",
     "CSTAdamW",

@@ -19,6 +19,7 @@ from dataclasses import replace
 from .normalization import NormalizationSpec
 from .parameterizations import (
     AmpWidthSpec,
+    BalancedArcSpec,
     BandwidthBounds,
     DirectAmpWidthSpec,
     FixedWidthSpec,
@@ -44,6 +45,19 @@ from .spec import (
 )
 
 _DEFAULT_FLOOR = object()
+
+
+def balanced_arc() -> KernelSpec:
+    """A signed Fourier cell factor per axis with a shared amplitude."""
+    factor = ProfileBinding(profile=ProfileSpec(id="signed_arc"))
+    return KernelSpec(
+        composition="separable",
+        profiles=(factor, factor),
+        parameterization=BalancedArcSpec(),
+        initialization=StatePolicySpec(id="balanced_arc_centers"),
+        update=StatePolicySpec(id="euclidean"),
+        revision=9,
+    )
 
 
 def _sampled(

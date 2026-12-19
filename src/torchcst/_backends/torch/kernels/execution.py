@@ -12,6 +12,7 @@ from torchcst.kernels.options import KernelOptions
 def family(state):
     from torchcst.kernels.parameterizations import (
         AmpWidthSpec,
+        BalancedArcSpec,
         DirectAmpWidthSpec,
         LogWidthSpec,
         PhysicalAmpRadiusSpec,
@@ -21,6 +22,8 @@ def family(state):
     )
 
     spec = state.spec
+    if type(spec.parameterization) is BalancedArcSpec:
+        return "balanced_arc"
     radius_contract = spec.revision == 7 and type(spec.parameterization) in (
         PhysicalAmpRadiusSpec,
         PolarAmpRadiusSpec,
@@ -165,6 +168,11 @@ def validate_layout(state, charts):
     ):
         raise ValueError("kernel composition differs from chart layout")
     name = family(state)
+    if name == "balanced_arc":
+        from .balanced_arc import validate_charts
+
+        validate_charts(charts)
+        return
     if name in (
         "radius_cell_mass",
         "polar_radius_cell_mass",
@@ -230,6 +238,7 @@ def parameter_dim(state, *charts):
         return 1 + parameter_dim(state.inner, *charts)
     prefix = {
         "amp_width": 1,
+        "balanced_arc": 3,
         "direct_amp_width": 2,
         "polar_amp_width": 2,
         "log_width": 2,
@@ -246,6 +255,7 @@ def parameter_dof(state, *charts):
         return 1 + parameter_dof(state.inner, *charts)
     prefix = {
         "amp_width": 1,
+        "balanced_arc": 3,
         "direct_amp_width": 2,
         "polar_amp_width": 2,
         "log_width": 2,
