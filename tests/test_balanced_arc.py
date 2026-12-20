@@ -272,3 +272,65 @@ def test_layout_and_history_guards():
     cp["state"][0]["vz"] = torch.zeros(5, 3, 3)
     with pytest.raises(ValueError, match="vz"):
         opt.load_state_dict(cp)
+
+
+def test_three_updates_against_dense_jacobians_and_eigendecomposition():
+    # Tiny independent oracle for the complete proposal, including both moments.
+    def root(matrix):
+        values, vectors = torch.linalg.eigh(matrix)
+        return (vectors * values.rsqrt()) @ vectors.T
+
+    p = torch.tensor([[0.04, 0.009, 0.1, 1.2, -0.25]], dtype=torch.double)
+    model = layer(atoms=p.clone())
+    opt = BalancedArcAdam(model, lr=0.007, betas=(0.8, 0.99))
+    prev = None
+    gradients = [[1, 3, 2, -1, 4], [-1, -3, 1, 4, 2], [2, 3, -1, 0, -4]]
+    for step, grad in enumerate(gradients, 1):
+        g = p.new_tensor(grad)
+        j = _dense_jacobian(p)
+        reg = torch.diag(p.new_tensor([0, 1, 1, 1, 1])) / 7
+        metric = j.T @ j + reg
+        scale = torch.block_diag(root(metric[:1, :1]), root(metric[1:, 1:]))
+        white = scale @ g
+        if prev is None:
+            mean = torch.zeros_like(g)
+            second = torch.zeros_like(metric)
+        else:
+            old, prior = prev
+            change = scale @ (j.T @ old + reg) @ prior
+            change = torch.block_diag(change[:1, :1], change[1:, 1:])
+            mean = change @ mean
+            second = change @ second @ change.T
+        mean = 0.8 * mean + 0.2 * white
+        second = 0.99 * second + 0.01 * torch.outer(white, white)
+        v = second / (1 - 0.99**step)
+        blocks = []
+        for mat in (v[:1, :1], v[1:, 1:]):
+            eye = torch.eye(len(mat), dtype=p.dtype)
+            blocks.append(root(mat + (0.05 * mat.trace() / len(mat) + 1e-16) * eye))
+        p = p - 0.007 * (scale @ torch.block_diag(*blocks) @ mean) / (1 - 0.8**step)
+        prev = j, scale
+        model.atoms.p.grad = g[None]
+        opt.step()
+        torch.testing.assert_close(model.atoms.p, p, atol=1e-10, rtol=1e-10)
+
+
+def test_multiple_tables_and_ordinary_head_have_separate_owners():
+    first, second = layer(), layer(48, 32)
+    head = torch.nn.Linear(48, 3, dtype=torch.double)
+    model = torch.nn.Sequential(first, second, head)
+    opt = BalancedArcAdam(model)
+    old = [t.detach().clone() for t in model.parameters()]
+
+    def closure():
+        opt.zero_grad()
+        loss = model(torch.randn(2, 48, dtype=torch.double)).square().sum()
+        loss.backward()
+        return loss
+
+    assert opt.step(closure).isfinite()
+    assert set(opt.state) == {first.atoms.p, second.atoms.p}
+    assert all(not torch.equal(t, u) for t, u in zip(old[:2], model.parameters()))
+    torch.testing.assert_close(head.weight, old[2])
+    torch.testing.assert_close(head.bias, old[3])
+    assert head.weight.grad is not None

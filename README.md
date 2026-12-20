@@ -25,6 +25,31 @@ Python 3.10+ and PyTorch 2.0+ are required. The `CSTAdamW` example below require
 PyTorch 2.6+. Optional extras are `'.[dev]'` for development and `'.[cuda]'` for
 CUDA / Triton implementations, which also have device and precision constraints.
 
+## Balanced arc and blockwise Adam
+
+The [balanced arc reference](docs/balanced-arc.md) uses five parameters per
+atom, signed Fourier factors and a separate update for the amplitude history.
+Use two zero-based unit regular grids with even axis lengths of at least 32.
+
+```python
+import torch
+from torchcst import BalancedArcAdam, CSTLinear, chart_presets, kernels
+
+grid = chart_presets.regular_grid(128)
+layer = CSTLinear(grid, grid, atoms=896, kernel=kernels.balanced_arc())
+optimizer = BalancedArcAdam(layer, lr=0.01)
+x, target = torch.randn(64, 128), torch.randn(64, 128)
+optimizer.zero_grad(set_to_none=True)
+loss = (layer(x) - target).square().mean()
+loss.backward()
+optimizer.step()
+```
+
+`BalancedArcAdam` owns only balanced arc tables. Give the remaining parameters
+to a separate optimizer. Cooperation is off by default. Set
+`cooperation="smooth"` or `cooperation="pair"` to test the optional corrections.
+This Torch implementation supports FP32 and FP64. It has no tuned CUDA Plan.
+
 ## Training with a standard optimizer
 
 This complete CPU example maps 16 input features to 8 output features and takes

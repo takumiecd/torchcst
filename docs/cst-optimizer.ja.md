@@ -2,6 +2,8 @@
 
 [English](cst-optimizer.md) | **日本語**
 
+符号付きフーリエAtomのブロック別更新とチェックポイントの仕様は [BalancedArcAdam](balanced-arc.ja.md) を参照してください。
+
 ## CSTAdamW: 単一のPyTorch lifecycle
 
 `CSTAdamW(params, model=model, ...)`（PyTorch 2.6+）はAdamWを継承し、

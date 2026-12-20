@@ -24,6 +24,31 @@ Python 3.10 以上と PyTorch 2.0 以上が必要。以下の `CSTAdamW` の例�
 必要とする。追加依存は開発用の `'.[dev]'` と CUDA / Triton 実装用の `'.[cuda]'`。
 CUDA 実装には device と精度の個別制約もある。
 
+## Balanced arcとブロック別Adam
+
+[Balanced arc参照実装](docs/balanced-arc.ja.md)は、Atomあたり5個のパラメータと
+符号付きフーリエ因子を使い、振幅の履歴を分けて更新します。各軸に原点0、間隔1、
+長さ32以上の偶数の正則格子を指定します。
+
+```python
+import torch
+from torchcst import BalancedArcAdam, CSTLinear, chart_presets, kernels
+
+grid = chart_presets.regular_grid(128)
+layer = CSTLinear(grid, grid, atoms=896, kernel=kernels.balanced_arc())
+optimizer = BalancedArcAdam(layer, lr=0.01)
+x, target = torch.randn(64, 128), torch.randn(64, 128)
+optimizer.zero_grad(set_to_none=True)
+loss = (layer(x) - target).square().mean()
+loss.backward()
+optimizer.step()
+```
+
+`BalancedArcAdam` の更新対象はbalanced arcのAtom表だけです。残りのパラメータは
+別のオプティマイザーで更新してください。協調補正は既定で無効です。
+`cooperation="smooth"` または `cooperation="pair"` で試せます。
+Torch参照実装はFP32とFP64をサポートします。専用の高速化済みCUDA Planはありません。
+
 ## 標準 optimizer で学習する
 
 以下は16入力を8出力へ写し、CPU で1回の学習 step を実行する完全な例。

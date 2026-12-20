@@ -2,6 +2,8 @@
 
 **English** | [日本語](cst-optimizer.ja.md)
 
+For signed Fourier atoms, see [BalancedArcAdam](balanced-arc.md) for the blockwise update and checkpoint contract.
+
 ## CSTAdamW: one PyTorch lifecycle
 
 `CSTAdamW(params, model=model, ...)` (PyTorch 2.6+) subclasses AdamW. One

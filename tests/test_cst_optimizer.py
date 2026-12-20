@@ -369,6 +369,7 @@ def test_old_optimizer_api_is_removed():
     import torchcst.optim
 
     assert torchcst.optim.__all__ == [
+        "BalancedArcAdam",
         "CSTAdamW",
         "CSTOptimizer",
         "OptimizerStateAdapter",
