@@ -41,13 +41,19 @@ q, k = [
     CSTLinear(grid, grid, atoms=896, kernel=kernels.split_fourier())
     for _ in range(2)
 ]
-optimizer = SplitFourierAdam([(q, k)], lr=0.01, direction="current")
+optimizer = SplitFourierAdam([(q, k)], lr=0.01, direction="power")
 x = torch.randn(2, 16, 128)
 optimizer.zero_grad(set_to_none=True)
 scores = q(x) @ k(x).transpose(-1, -2) / 128**0.5
 scores.square().mean().backward()
 optimizer.step()
 ~~~
+
+With `direction="power"` (the default), Q and K share one mixing coefficient.
+The optimizer keeps Adam's moments and uses the two tables' pre-update
+amplitudes to turn the step toward the current gradient divided by Adam's
+RMS denominator. It preserves the joint length measured by a diagonal
+approximation to weight displacement. See [how Power uses history](docs/split-fourier.md).
 
 For plain Adam, use `torch.optim.Adam([q.atoms.p, k.atoms.p], lr=0.01)` instead.
 `SplitFourierAdam` takes disjoint pairs of equal square projections with matching
@@ -61,7 +67,7 @@ differentiable steps or maximization. See the [power formula and measurements](d
 With `direction="current"`, the current gradient preconditioned by Adam's second
 moment sets the direction. The joint Q/K length matches the Adam proposal in
 Adam's metric. A zero joint gradient or zero joint first moment updates only
-the optimizer state. The original `direction="power"` remains the default.
+the optimizer state.
 Restore with the same direction. Older checkpoints without a direction use power.
 See the [derivation and long-run comparison](docs/research-history/split-fourier-current-20261223.md).
 

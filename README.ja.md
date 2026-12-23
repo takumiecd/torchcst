@@ -39,13 +39,18 @@ q, k = [
     CSTLinear(grid, grid, atoms=896, kernel=kernels.split_fourier())
     for _ in range(2)
 ]
-optimizer = SplitFourierAdam([(q, k)], lr=0.01, direction="current")
+optimizer = SplitFourierAdam([(q, k)], lr=0.01, direction="power")
 x = torch.randn(2, 16, 128)
 optimizer.zero_grad(set_to_none=True)
 scores = q(x) @ k(x).transpose(-1, -2) / 128**0.5
 scores.square().mean().backward()
 optimizer.step()
 ~~~
+
+既定の `direction="power"` では Q と K で混合比を共有する。Adam のモーメントを保持し、
+両テーブルの更新前の振幅に応じて、現在の勾配を Adam の RMS 分母で割った降下方向に近づける。
+重み変位を対角近似した計量で、Q/K を合わせた更新の長さを維持する。
+[Power が履歴を使う仕組み](docs/split-fourier.ja.md)を参照。
 
 通常の Adam を使う場合は `torch.optim.Adam([q.atoms.p, k.atoms.p], lr=0.01)` を指定する。
 `SplitFourierAdam` は同じ幅、Atom 数、デバイス、型の正方射影を、重複のない組で受け取る。
@@ -58,7 +63,7 @@ Adam 更新を適用する。モデルとオプティマイザーの状態は組
 `direction="current"` では、Adam の二次モーメントで調整した現在の勾配が向きを決める。
 Q/K を合わせた更新の長さは Adam と同じ計量で Adam の提案に合わせる。
 現在の勾配または一次モーメントが組全体でゼロなら、履歴のみ更新する。
-従来の `direction="power"` が既定値。復元時には保存時と同じ方式を指定する。
+復元時には保存時と同じ方式を指定する。
 方向指定のない旧チェックポイントは power として扱う。
 [導出と長期比較](docs/research-history/split-fourier-current-20261223.ja.md)を参照。
 
