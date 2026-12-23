@@ -80,6 +80,25 @@ class FixedWidthSpec(ParameterizationSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
+class SplitFourierSpec(ParameterizationSpec):
+    """Signed amplitude followed by (center, shape) for each feature axis."""
+
+    id: str = field(default="split_fourier", init=False)
+
+    def optimizer_fields(self, center_dimensions):
+        if center_dimensions != (1, 1):
+            raise ValueError("split_fourier requires two one-dimensional charts")
+        names = (
+            "amplitude",
+            "output_center",
+            "output_shape",
+            "input_center",
+            "input_shape",
+        )
+        return tuple(ParameterFieldSpec(name, i, i + 1) for i, name in enumerate(names))
+
+
+@dataclass(frozen=True, kw_only=True)
 class PhysicalAmpRadiusSpec(ParameterizationSpec):
     """Physical rows [amplitude, support_radius, output_center, input_center]."""
 

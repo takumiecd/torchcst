@@ -24,6 +24,37 @@ Python 3.10 以上と PyTorch 2.0 以上が必要。以下の `CSTAdamW` の例�
 必要とする。追加依存は開発用の `'.[dev]'` と CUDA / Triton 実装用の `'.[cuda]'`。
 CUDA 実装には device と精度の個別制約もある。
 
+## Split フーリエ射影と任意の Q/K power 補正
+
+`kernels.split_fourier()` は Atom ごとに5変数を学習する、明示指定の参照実装。
+各チャートは原点0、間隔1の1次元ユークリッド格子で、長さは8以上の4の倍数。
+Atom テーブルは float32 または float64 を使う。長方形の射影にも通常の PyTorch Adam を使える。
+
+~~~python
+import torch
+from torchcst import CSTLinear, SplitFourierAdam, chart_presets, kernels
+
+grid = chart_presets.regular_grid(128)
+q, k = [
+    CSTLinear(grid, grid, atoms=896, kernel=kernels.split_fourier())
+    for _ in range(2)
+]
+optimizer = SplitFourierAdam([(q, k)], lr=0.01)
+x = torch.randn(2, 16, 128)
+optimizer.zero_grad(set_to_none=True)
+scores = q(x) @ k(x).transpose(-1, -2) / 128**0.5
+scores.square().mean().backward()
+optimizer.step()
+~~~
+
+通常の Adam を使う場合は `torch.optim.Adam([q.atoms.p, k.atoms.p], lr=0.01)` を指定する。
+`SplitFourierAdam` は同じ幅、Atom 数、デバイス、型の正方射影を、重複のない組で受け取る。
+先にモデルを目的のデバイスに移す。各組が1つのパラメータグループになり、他の変数には別の
+オプティマイザーを使う。両方に勾配があるときに共同で補正し、片方だけならその側に通常の
+Adam 更新を適用する。モデルとオプティマイザーの状態は組の順序を保って保存・復元する。
+補正では重み減衰、AMSGrad、更新自体の微分、最大化には対応しない。
+[数式、コストと測定結果](docs/research-history/split-fourier-qk-20261223.ja.md)を参照。
+
 ## 標準 optimizer で学習する
 
 以下は16入力を8出力へ写し、CPU で1回の学習 step を実行する完全な例。

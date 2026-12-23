@@ -13,6 +13,7 @@ from .factories import (
     product,
     radial,
     rational_radius,
+    split_fourier,
 )
 from .normalization import NormalizationSpec
 from .options import KernelOptions
@@ -29,6 +30,7 @@ from .parameterizations import (
     PolarAmpWidthSpec,
     RadiusBounds,
     RationalRadiusSpec,
+    SplitFourierSpec,
 )
 from .profiles import (
     BiweightSpec,
@@ -52,6 +54,7 @@ __all__ = [
     "NORMALIZED_RADIAL_TRIWEIGHT",
     "AmpWidthSpec",
     "AtomInit",
+    "SplitFourierSpec",
     "BandwidthBounds",
     "BiweightSpec",
     "ChebyshevSpec",
@@ -79,6 +82,7 @@ __all__ = [
     "WendlandC2Spec",
     "amplitude",
     "amplitude_width",
+    "split_fourier",
     "cell_mass",
     "direct",
     "l2",

@@ -62,7 +62,7 @@ from .nn import CSTConv2d, CSTLinear, CSTModule
 from .operators import ChartPairSpec, Operator, OperatorSpec, SingleChartSpec
 from .operators.atom_update import AtomUpdateBinding, AtomUpdateInputs
 from .operators.execution import LinearBinding, LinearInputs
-from .optim import CSTAdamW, CSTOptimizer, OptimizerStateAdapter
+from .optim import CSTAdamW, CSTOptimizer, OptimizerStateAdapter, SplitFourierAdam
 from .patterns import (
     GridPatternSpec,
     LinePatternSpec,
@@ -138,6 +138,7 @@ __all__ = [
     "Selector",
     "SingleChartSpec",
     "SphereGeometrySpec",
+    "SplitFourierAdam",
     "SupportResult",
     "TriangleSpec",
     "TriweightSpec",
