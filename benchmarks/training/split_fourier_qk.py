@@ -24,8 +24,10 @@ def build(n, mode):
                 dense = nn.Linear(n, n, bias=False, device="cuda")
                 dense.weight.copy_(layer.dense_weight())
                 model[i] = dense
-    if mode == "power":
-        opt = SplitFourierAdam([tuple(model)], capturable=True, fused=True)
+    if mode in ("current", "power"):
+        opt = SplitFourierAdam(
+            [tuple(model)], direction=mode, capturable=True, fused=True
+        )
     else:
         opt = torch.optim.Adam(model.parameters(), lr=0.01, capturable=True, fused=True)
     return model, opt
@@ -44,7 +46,7 @@ def run(n, mode, *, check):
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
     model, opt = build(n, mode)
-    # Same inputs and targets for all three arms, independent of initialization draws.
+    # Same inputs and targets for all arms, independent of initialization draws.
     torch.manual_seed(427 + n)
     x = torch.randn(24, 64, n, device="cuda", requires_grad=True)
     y = torch.randint(64, (24, 4, 64), device="cuda")
@@ -129,7 +131,7 @@ def main():
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         for n in (64, 128, 256):
-            for mode in ("dense", "plain", "power"):
+            for mode in ("dense", "plain", "power", "current"):
                 run(n, mode, check=True)
                 run(n, mode, check=False)
         stream.synchronize()

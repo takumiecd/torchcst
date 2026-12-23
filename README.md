@@ -25,7 +25,7 @@ Python 3.10+ and PyTorch 2.0+ are required. The `CSTAdamW` example below require
 PyTorch 2.6+. Optional extras are `'.[dev]'` for development and `'.[cuda]'` for
 CUDA / Triton implementations, which also have device and precision constraints.
 
-## Split Fourier projections and optional Q/K power correction
+## Split Fourier projections and optional Q/K correction
 
 The opt-in `kernels.split_fourier()` reference uses five trainable coordinates
 per atom. Both charts must be one-dimensional, zero-based unit Euclidean grids
@@ -41,7 +41,7 @@ q, k = [
     CSTLinear(grid, grid, atoms=896, kernel=kernels.split_fourier())
     for _ in range(2)
 ]
-optimizer = SplitFourierAdam([(q, k)], lr=0.01)
+optimizer = SplitFourierAdam([(q, k)], lr=0.01, direction="current")
 x = torch.randn(2, 16, 128)
 optimizer.zero_grad(set_to_none=True)
 scores = q(x) @ k(x).transpose(-1, -2) / 128**0.5
@@ -56,7 +56,14 @@ Each pair is a parameter group. Use a separate optimizer for other parameters.
 Only pairs with two gradients receive the joint correction. A lone active table
 takes a regular Adam step. Save and restore the model and optimizer state with
 the same pair order. The correction does not support weight decay, AMSGrad,
-differentiable steps or maximization. See the [formula, costs and measurements](docs/research-history/split-fourier-qk-20261223.md).
+differentiable steps or maximization. See the [power formula and measurements](docs/research-history/split-fourier-qk-20261223.md).
+
+With `direction="current"`, the current gradient preconditioned by Adam's second
+moment sets the direction. The joint Q/K length matches the Adam proposal in
+Adam's metric. A zero joint gradient or zero joint first moment updates only
+the optimizer state. The original `direction="power"` remains the default.
+Restore with the same direction. Older checkpoints without a direction use power.
+See the [derivation and long-run comparison](docs/research-history/split-fourier-current-20261223.md).
 
 ## Training with a standard optimizer
 

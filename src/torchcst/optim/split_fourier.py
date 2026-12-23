@@ -34,6 +34,8 @@ def _pair(query, key):
 
 
 def _validate(group):
+    if group.get("direction", "power") not in ("current", "power"):
+        raise ValueError("direction must be current or power")
     if (
         group.get("weight_decay", 0)
         or group.get("amsgrad")
@@ -60,7 +62,10 @@ def _validate(group):
 
 
 class SplitFourierAdam(torch.optim.Adam):
-    """Adam with a joint power correction per (query, key) layer pair.
+    """Adam with a joint direction correction per (query, key) layer pair.
+
+    "current" uses the preconditioned current gradient and the joint Adam
+    radius in the Adam metric. "power" retains the original Fourier mixture.
 
     Supply an iterable of disjoint pairs after placing the model. Other weights
     use a separate optimizer. Only pairs with both gradients receive a correction.
@@ -75,10 +80,11 @@ class SplitFourierAdam(torch.optim.Adam):
         lr=0.01,
         betas=(0.9, 0.999),
         eps=1e-8,
+        direction="power",
         capturable=False,
         fused=None,
     ):
-        groups = [_pair(q, k) for q, k in pairs]
+        groups = [dict(_pair(q, k), direction=direction) for q, k in pairs]
         super().__init__(
             groups, lr=lr, betas=betas, eps=eps, capturable=capturable, fused=fused
         )
@@ -99,6 +105,8 @@ class SplitFourierAdam(torch.optim.Adam):
             raise ValueError("Q/K pair count differs")
         for saved, live in zip(groups, self.param_groups, strict=True):
             _validate(saved)
+            if saved.get("direction", "power") != live.get("direction", "power"):
+                raise ValueError("direction differs from checkpoint")
             if saved.get("fourier_width") != live["fourier_width"]:
                 raise ValueError("Q/K width differs from checkpoint")
             for key, p in zip(saved["params"], live["params"], strict=True):
@@ -115,6 +123,7 @@ class SplitFourierAdam(torch.optim.Adam):
 
     @torch.no_grad()
     def step(self, closure=None):
+        from torchcst._backends.torch.updates.fourier_metric import correct_metric
         from torchcst._backends.torch.updates.fourier_power import correct_pair
 
         loss = None
@@ -137,5 +146,8 @@ class SplitFourierAdam(torch.optim.Adam):
                 active.append((group, (q.clone(), k.clone())))
         super().step()
         for group, old in active:
-            correct_pair(group, self.state, old)
+            if group.get("direction", "power") == "current":
+                correct_metric(group, self.state, old)
+            else:
+                correct_pair(group, self.state, old)
         return loss

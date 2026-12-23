@@ -131,7 +131,7 @@ def test_power_matches_dense_jacobian_and_adam_state(device):
     with torch.no_grad():
         for p in pair:
             p[:, 2::2].copy_(torch.linspace(-1, 2, 6, device=device).view(3, 2))
-    opt = SplitFourierAdam([(q, k)], lr=0.023, betas=(0.75, 0.98))
+    opt = SplitFourierAdam([(q, k)], direction="power", lr=0.023, betas=(0.75, 0.98))
     ref = [p.detach().clone().requires_grad_() for p in pair]
     adam = torch.optim.Adam(ref, lr=0.023, betas=(0.75, 0.98))
     for t in range(1, 5):
@@ -165,9 +165,10 @@ def test_power_matches_dense_jacobian_and_adam_state(device):
                 r.copy_(new)
 
 
-def test_power_closure_missing_grad_and_resume():
+@pytest.mark.parametrize("direction", ["current", "power"])
+def test_closure_missing_grad_and_resume(direction):
     q, k = layer(), layer()
-    opt = SplitFourierAdam([(q, k)])
+    opt = SplitFourierAdam([(q, k)], direction=direction)
 
     def closure():
         opt.zero_grad(set_to_none=True)
@@ -181,7 +182,7 @@ def test_power_closure_missing_grad_and_resume():
         p.grad = torch.ones_like(p)
     opt.step()
     pairs = layer(), layer()
-    resumed = SplitFourierAdam([pairs])
+    resumed = SplitFourierAdam([pairs], direction=direction)
     resumed.load_state_dict(copy.deepcopy(opt.state_dict()))
     for a, b in zip((q, k), pairs, strict=True):
         b.load_state_dict(a.state_dict())
@@ -211,3 +212,96 @@ def test_power_contracts():
     old = q.atoms.p.clone()
     opt.step()
     torch.testing.assert_close(old, q.atoms.p, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("betas", [(0.75, 0.98), (0.0, 0.0)])
+def test_current_joint_metric_and_moments(device, betas):
+    # Independent oracle uses the measured Adam displacement and a dense
+    # diagonal linear solve on tiny pairs, with different scales on Q and K.
+    pairs = [(layer(a=n, device=device), layer(a=n, device=device)) for n in (2, 3)]
+    opts = dict(lr=0.07, betas=betas, eps=0.03)
+    opt = SplitFourierAdam(pairs, direction="current", **opts)
+    params = [x.atoms.p for pair in pairs for x in pair]
+    refs = [p.detach().clone().requires_grad_() for p in params]
+    adam = torch.optim.Adam(refs, **opts)
+    for t in range(1, 6):
+        for i, (p, r) in enumerate(zip(params, refs, strict=True)):
+            ix = torch.arange(p.numel(), device=device, dtype=p.dtype).view_as(p)
+            p.grad = r.grad = (i + 1) ** 2 * (ix + (i + 1) * 0.71 * t).sin()
+        before = [p.detach().clone() for p in params]
+        adam.step()
+        opt.step()
+        for i in (0, 2):
+
+            def flat(xs):
+                return torch.cat([v.reshape(-1) for v in xs[i : i + 2]])
+
+            g = flat([p.grad for p in params])
+            v = flat([adam.state[r]["exp_avg_sq"] for r in refs]) / (1 - betas[1] ** t)
+            M = torch.diag(v.sqrt() + opts["eps"])
+            proposal = flat(refs).detach() - flat(before)
+            d = flat(params).detach() - flat(before)
+            current = torch.linalg.solve(M, -g)
+
+            def length(x):
+                return (x @ M @ x).sqrt()
+
+            torch.testing.assert_close(
+                length(d), length(proposal), rtol=1e-10, atol=1e-12
+            )
+            torch.testing.assert_close(
+                d, current * length(proposal) / length(current), rtol=1e-10, atol=1e-12
+            )
+            assert g @ d <= g @ proposal + 1e-10
+        for p, r in zip(params, refs, strict=True):
+            assert set(opt.state[p]) == {"exp_avg", "exp_avg_sq", "step"}
+            for key, val in opt.state[p].items():
+                torch.testing.assert_close(val, adam.state[r][key], atol=0, rtol=0)
+            with torch.no_grad():
+                r.copy_(p)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_current_alignment_reversal_and_zero(device):
+    q, k = layer(device=device), layer(device=device)
+    opt = SplitFourierAdam([(q, k)], direction="current", betas=(0.5, 0.75))
+    params = [q.atoms.p, k.atoms.p]
+    for g in (2.0, 2.0, -1.5, 1.0, -0.1, 0.0):
+        old = torch.stack(params).detach()
+        for p in params:
+            p.grad = torch.full_like(p, g)
+        opt.step()
+        d = torch.stack(params).detach() - old
+        if g == 2.0:
+            # Constant gradients imply exact collinearity with Adam.
+            torch.testing.assert_close(
+                d, torch.full_like(d, -0.01 * g / (abs(g) + 1e-8))
+            )
+        elif g == -1.5:
+            # m reaches zero exactly.
+            assert d.count_nonzero() == 0
+        elif g == -0.1:
+            assert (opt.state[params[0]]["exp_avg"] > 0).all()
+            assert (d > 0).all()
+        elif g == 0.0:
+            assert d.count_nonzero() == 0
+            assert int(opt.state[params[0]]["step"]) == 6
+
+
+def test_direction_checkpoint_guard():
+    pair = layer(), layer()
+    with pytest.raises(ValueError, match="direction"):
+        SplitFourierAdam([pair], direction="invalid")
+    current = SplitFourierAdam([pair], direction="current")
+    power = SplitFourierAdam([pair], direction="power")
+    legacy = copy.deepcopy(power.state_dict())
+    del legacy["param_groups"][0]["direction"]
+    with pytest.raises(ValueError, match="direction"):
+        current.load_state_dict(legacy)
+    with pytest.raises(ValueError, match="direction"):
+        power.load_state_dict(current.state_dict())
+    power.load_state_dict(legacy)
+    for x in pair:
+        x.atoms.p.grad = torch.ones_like(x.atoms.p)
+    power.step()
