@@ -30,7 +30,7 @@ def _pair(query, key):
         )
     if q is k:
         raise ValueError("Q and K must own distinct atom tables")
-    return dict(params=[q, k], fourier_width=n)
+    return {"params": [q, k], "fourier_width": n}
 
 
 def _validate(group):

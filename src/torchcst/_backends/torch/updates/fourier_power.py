@@ -2,6 +2,8 @@
 
 import torch
 
+from .fourier_metric import bias_correction
+
 
 def diagonal(p, n):
     # Signed second frequency moment / unsigned moment for the two half bands.
@@ -32,7 +34,7 @@ def correct_pair(group, history, old):
 
     def instant(p):
         state = history[p]
-        scale = (1 - group["betas"][1] ** state["step"]).sqrt()
+        scale = bias_correction(group["betas"][1], state["step"], p).sqrt()
         return (
             -group["lr"]
             * scale

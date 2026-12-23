@@ -111,9 +111,9 @@ def test_invalid_combinations():
     with pytest.raises(ValueError, match="at most"):
         layer(a=65)
     for change in (
-        dict(revision=1),
-        dict(parameterization=None),
-        dict(profiles=spec.profiles[:1]),
+        {"revision": 1},
+        {"parameterization": None},
+        {"profiles": spec.profiles[:1]},
     ):
         with pytest.raises(ValueError, match="split_fourier"):
             replace(spec, **change)
@@ -125,15 +125,16 @@ def metric(x, n):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_power_matches_dense_jacobian_and_adam_state(device):
+@pytest.mark.parametrize("beta2", [0.98, 1.0 - 1e-9])
+def test_power_matches_dense_jacobian_and_adam_state(device, beta2):
     q, k = [layer(a=3, device=device, atom_init="uniform") for _ in range(2)]
     pair = (q.atoms.p, k.atoms.p)
     with torch.no_grad():
         for p in pair:
             p[:, 2::2].copy_(torch.linspace(-1, 2, 6, device=device).view(3, 2))
-    opt = SplitFourierAdam([(q, k)], direction="power", lr=0.023, betas=(0.75, 0.98))
+    opt = SplitFourierAdam([(q, k)], direction="power", lr=0.023, betas=(0.75, beta2))
     ref = [p.detach().clone().requires_grad_() for p in pair]
-    adam = torch.optim.Adam(ref, lr=0.023, betas=(0.75, 0.98))
+    adam = torch.optim.Adam(ref, lr=0.023, betas=(0.75, beta2))
     for t in range(1, 5):
         old = torch.stack(ref).detach()
         for i, (p, r) in enumerate(zip(pair, ref, strict=True)):
@@ -146,10 +147,10 @@ def test_power_matches_dense_jacobian_and_adam_state(device):
         opt.step()
         d = torch.stack([metric(x, 8) for x in old])
         proposal = torch.stack(ref).detach() - old
-        rms = torch.stack([adam.state[p]["exp_avg_sq"] for p in ref]) / (1 - 0.98**t)
+        rms = torch.stack([adam.state[p]["exp_avg_sq"] for p in ref]) / (1 - beta2**t)
         current = -torch.stack([p.grad for p in ref]) / (rms.sqrt() + 1e-8)
 
-        def length(u):
+        def length(u, d=d):
             return (d.sqrt() * u).norm()
 
         tau = (old[:, :, 0].square().sum(1) / 8).prod()
@@ -220,7 +221,7 @@ def test_current_joint_metric_and_moments(device, betas):
     # Independent oracle uses the measured Adam displacement and a dense
     # diagonal linear solve on tiny pairs, with different scales on Q and K.
     pairs = [(layer(a=n, device=device), layer(a=n, device=device)) for n in (2, 3)]
-    opts = dict(lr=0.07, betas=betas, eps=0.03)
+    opts = {"lr": 0.07, "betas": betas, "eps": 0.03}
     opt = SplitFourierAdam(pairs, direction="current", **opts)
     params = [x.atoms.p for pair in pairs for x in pair]
     refs = [p.detach().clone().requires_grad_() for p in params]
@@ -234,7 +235,7 @@ def test_current_joint_metric_and_moments(device, betas):
         opt.step()
         for i in (0, 2):
 
-            def flat(xs):
+            def flat(xs, i=i):
                 return torch.cat([v.reshape(-1) for v in xs[i : i + 2]])
 
             g = flat([p.grad for p in params])
@@ -244,7 +245,7 @@ def test_current_joint_metric_and_moments(device, betas):
             d = flat(params).detach() - flat(before)
             current = torch.linalg.solve(M, -g)
 
-            def length(x):
+            def length(x, M=M):
                 return (x @ M @ x).sqrt()
 
             torch.testing.assert_close(
@@ -305,3 +306,52 @@ def test_direction_checkpoint_guard():
     for x in pair:
         x.atoms.p.grad = torch.ones_like(x.atoms.p)
     power.step()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_power_reads_history_without_rewriting_it(device):
+    """Recover the mixed update from the previous EMA and the new gradient."""
+    torch.manual_seed(1223)
+    q, k = [layer(a=4, device=device) for _ in range(2)]
+    params = [q.atoms.p, k.atoms.p]
+    beta1, beta2 = 0.9, 0.999
+    opt = SplitFourierAdam([(q, k)], lr=0.01, betas=(beta1, beta2))
+    x = torch.randn(3, 4, 8, dtype=torch.double, device=device)
+    for t in range(1, 5):
+        opt.zero_grad(set_to_none=True)
+        batch = x.roll(t, dims=-1)
+        scores = q(batch) @ k(batch).mT / math.sqrt(8)
+        scores.square().mean().backward()
+        old = torch.stack(params).detach()
+        tau = (old[:, :, 0].square().sum(1) / 8).prod()
+        if t == 1:
+            torch.testing.assert_close(tau, old.new_tensor(1 / 9))
+            previous = torch.zeros_like(old)
+        else:
+            previous = torch.stack([opt.state[p]["exp_avg"] for p in params])
+        g = torch.stack([p.grad for p in params])
+        opt.step()
+        m = torch.stack([opt.state[p]["exp_avg"] for p in params])
+        torch.testing.assert_close(m, beta1 * previous + (1 - beta1) * g)
+        v = torch.stack([opt.state[p]["exp_avg_sq"] for p in params])
+        scale = -0.01 / ((v / (1 - beta2**t)).sqrt() + 1e-8)
+        adam = scale * m / (1 - beta1**t)
+        current = scale * g
+        d = torch.stack([metric(row, 8) for row in old])
+
+        def norm(z, weight=d):
+            return (weight * z.square()).sum().sqrt()
+
+        radius = norm(adam)
+        if t == 1:
+            expected = adam
+        else:
+            past = scale * previous / (1 - beta1 ** (t - 1))
+            b = beta1 * (1 - beta1 ** (t - 1)) / (1 - beta1**t)
+            retained = b / (1 + tau * radius / norm(current))
+            assert 0 < retained < b
+            direction = retained * past + (1 - retained) * current
+            expected = radius * direction / norm(direction)
+        torch.testing.assert_close(
+            torch.stack(params).detach() - old, expected, rtol=1e-9, atol=1e-12
+        )

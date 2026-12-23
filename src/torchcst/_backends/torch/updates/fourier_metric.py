@@ -5,7 +5,8 @@ import math
 import torch
 
 
-def _bias(beta, step, param):
+def bias_correction(beta, step, param):
+    """Compute 1 - beta**step even when beta rounds to one in the step dtype."""
     if beta == 0:
         return param.new_ones(())
     return -torch.expm1(
@@ -20,8 +21,8 @@ def correct_metric(group, history, old):
     for p in group["params"]:
         state = history[p]
         step = state["step"]
-        m = state["exp_avg"] / _bias(beta1, step, p)
-        v = state["exp_avg_sq"] / _bias(beta2, step, p)
+        m = state["exp_avg"] / bias_correction(beta1, step, p)
+        v = state["exp_avg_sq"] / bias_correction(beta2, step, p)
         inv = (v.sqrt() + group["eps"]).reciprocal()
         current = p.grad * inv
         proposals.append((current, (current * p.grad).sum(), (m * inv * m).sum()))

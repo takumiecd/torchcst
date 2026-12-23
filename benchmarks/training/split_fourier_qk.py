@@ -100,16 +100,16 @@ def run(n, mode, *, check):
     )
     print(
         json.dumps(
-            dict(
-                width=n,
-                mode=mode,
-                checked=True,
-                steps=loops,
-                ms=begin.elapsed_time(end) / loops,
-                allocated=torch.cuda.max_memory_allocated(),
-                reserved=torch.cuda.max_memory_reserved(),
-                loss=float(loss),
-            )
+            {
+                "width": n,
+                "mode": mode,
+                "checked": True,
+                "steps": loops,
+                "ms": begin.elapsed_time(end) / loops,
+                "allocated": torch.cuda.max_memory_allocated(),
+                "reserved": torch.cuda.max_memory_reserved(),
+                "loss": float(loss),
+            }
         ),
         flush=True,
     )
@@ -119,11 +119,11 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = False
     print(
         json.dumps(
-            dict(
-                device=torch.cuda.get_device_name(),
-                torch=torch.__version__,
-                cuda=torch.version.cuda,
-            )
+            {
+                "device": torch.cuda.get_device_name(),
+                "torch": torch.__version__,
+                "cuda": torch.version.cuda,
+            }
         ),
         flush=True,
     )
@@ -135,7 +135,7 @@ def main():
                 run(n, mode, check=True)
                 run(n, mode, check=False)
         stream.synchronize()
-    print(json.dumps(dict(done=True)), flush=True)
+    print(json.dumps({"done": True}), flush=True)
 
 
 if __name__ == "__main__":

@@ -50,7 +50,7 @@ def _axis(n, device, dtype):
 
 def initialize(state, output_chart, input_chart, atoms, *, mode):
     ref = output_chart.reference
-    kw = dict(dtype=ref.dtype, device=ref.device)
+    kw = {"dtype": ref.dtype, "device": ref.device}
     no, ni = output_chart.features, input_chart.features
     p = torch.zeros(atoms, 5, **kw)
     if mode == "balanced":
