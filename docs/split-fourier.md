@@ -45,3 +45,30 @@ $$
 For positive $P$ the bracket must be positive for a strict first-order improvement. The common length separates a change of direction from the risk of a large raw current step. Curvature, other layers and subsequent updates can change the ranking. The evaluation gradient appears only in this comparison. Training uses no validation data. Neither this condition nor the variance calculation establishes that $P$ is the optimal coefficient for future loss.
 
 See the [six-seed training comparison](research-history/split-fourier-qk-20261223.md) and [current-only direction experiments](research-history/split-fourier-current-20261223.md). The latter option uses a different length metric. The Power correction needs linear work and temporary storage in the atom count. Factor computation and activations also depend on width and batch size.
+
+## Reference implementation check
+
+The Power bias correction uses the stable expression $1-\beta^t=-\operatorname{expm1}(t\log\beta)$ for $0<\beta<1$. The checks include $\beta_2=1-10^{-9}$, for which direct exponentiation in the counter's float32 dtype can give a zero correction. Thirty CPU and CUDA cases passed together. The full local CPU suite passed 2,246 cases and skipped 2,650.
+
+On an A100 80 GB PCIe MIG 3g.40gb with torch 2.6.0+cu126, CUDA 12.6 and TF32 off, all 12 cases matched four eager updates under CUDA Graph replay. One timing run per case used 100 complete Q/K steps after warm-up, 24 × 64 tokens, four heads, learning rate 0.01 and seven atoms per unit of width for each Split projection. At width 128, PyTorch allocator peaks include graph capture. FFT workspaces and factors make the peak larger than Dense in this reference path.
+
+| Width 128 | ms/step | Allocated MiB | Reserved MiB |
+|---|---:|---:|---:|
+| Dense Adam | 0.393 | 27.24 | 52 |
+| Split Adam | 1.572 | 71.15 | 98 |
+| Split Power | 1.695 | 71.15 | 96 |
+| Split Current | 1.646 | 71.15 | 96 |
+
+~~~bash
+export PYTHONPATH=src:.
+python -m pytest -q tests/test_split_fourier.py
+python -m benchmarks.training.split_fourier_qk
+~~~
+
+~~~text
+331e55ff1bc281873e240298807d1574683c13a4  source
+srv11/cst-lab/split-power-pr-ghtB5CJK
+84c64db47502e092a87901aa4ae6dcc9f5542492afb836f7ba580bf8ad59b2ae  snapshot.tar.gz
+f539d1b8268194a88bb0600c67cb8bdf1c31bee317ae7e8521cf2d67b6386864  gpu.jsonl
+2a516fe9b3c967ac98b2ae52c5fa2472c8850db2d51bc91ab0d1810f239d6402  checks.txt
+~~~
