@@ -19,6 +19,10 @@ def make_registry():
         RationalWideAxisGradientAlgorithm,
         RationalWideScaleWeightAlgorithm,
     )
+    from .cuda.algorithms.linear.split_fourier.algorithm import (
+        SplitFourierCudaAlgorithm,
+        SplitFourierNufftAlgorithm,
+    )
     from .cuda.algorithms.polar_update import FusedPolarUpdateAlgorithm
     from .cuda.algorithms.polar_update.algorithm import (
         FlatTorusPolarUpdateAlgorithm,
@@ -43,6 +47,8 @@ def make_registry():
         RationalWideAlgorithm(),
         RationalWideAxisGradientAlgorithm(),
         RationalWideScaleWeightAlgorithm(),
+        SplitFourierCudaAlgorithm(),
+        SplitFourierNufftAlgorithm(),
         MaterializedAlgorithm(),
         FactoredAlgorithm(),
         NormalizedRadialAlgorithm(),
