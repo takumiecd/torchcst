@@ -1,16 +1,22 @@
-// Fused CUDA optimizer kernels for Split Fourier Adam and Trust-Region Adam.
+// Fused CUDA optimizer kernels for Split Fourier Adam, Trust-Region Adam,
+// and PR #186 movement-penalized + moment-transporting CSTAdam/CSTAdamW/CSTRMSprop.
 // Supports both float32 and float64 [A, 5] atom tables, zero host syncs,
 // zero temporary [A, 5] allocations, and 100% CUDA Graph capturability.
 
 #include <torch/extension.h>
+#include <pybind11/stl.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
 #include <cuda_runtime.h>
 
+#include <array>
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <optional>
+#include <type_traits>
+#include <vector>
 
 namespace split_fourier_update {
 
@@ -18,12 +24,35 @@ using torch::Tensor;
 
 constexpr int BLOCK_THREADS = 256;
 constexpr int64_t MAX_GRID_X = 2147483647LL;
+constexpr double PI = 3.141592653589793238462643383279502884;
+constexpr double TWO_PI = 6.283185307179586476925286766559005768;
+constexpr double INV_PI = 0.318309886183790671537767526745028724;
+constexpr double INV_2PI = 0.159154943091895335768883763372514362;
 
 struct StepRef {
     void* ptr;   // nullptr when host scalar (already incremented in `val`)
     double val;  // incremented step value when kind == 0
     int kind;    // 0: host scalar, 1: CUDA float*, 2: CUDA double*, 3: CUDA int64_t*
 };
+
+struct AxisConstants {
+    double m;
+    double alpha;
+    double coef;
+};
+
+struct FieldRatios {
+    double r[5];
+};
+
+inline AxisConstants make_axis_constants(int64_t width) {
+    const double dw = static_cast<double>(width);
+    const double m = static_cast<double>(width / 4);
+    const double speed = PI * std::sqrt((1.0 - 1.0 / (dw * dw)) / 3.0);
+    const double alpha = (PI / dw) / speed;
+    const double coef = -0.75 * (dw * dw) / (dw * dw - 1.0);
+    return AxisConstants{m, alpha, coef};
+}
 
 __device__ __forceinline__ double load_step_next(const StepRef& ref) {
     if (ref.kind == 0) {
@@ -178,6 +207,354 @@ __device__ __forceinline__ void block_reduce_add(double (&vals)[K], double* glob
             for (int k = 0; k < K; ++k) {
                 atomic_add_double(&global_out[k], vals[k]);
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact O(1) closed-form sinc-quotient axis overlap and 5x5 moment transfer
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ void sinc_d012_fp64(
+    double x,
+    double& s0,
+    double& s1,
+    double& s2
+) {
+    if (fabs(x) < 0.25) {
+        const double x2 = x * x;
+        s0 = 1.0 + x2 * (-1.0 / 6.0 + x2 * (1.0 / 120.0 + x2 * (-1.0 / 5040.0 +
+             x2 * (1.0 / 362880.0 + x2 * (-1.0 / 39916800.0 +
+             x2 * (1.0 / 6227020800.0 - x2 / 1307674368000.0))))));
+        s1 = x * (-1.0 / 3.0 + x2 * (1.0 / 30.0 + x2 * (-1.0 / 840.0 +
+             x2 * (1.0 / 45360.0 + x2 * (-1.0 / 3991680.0 +
+             x2 * (1.0 / 518918400.0 - x2 / 93405312000.0))))));
+        s2 = -1.0 / 3.0 + x2 * (1.0 / 10.0 + x2 * (-1.0 / 168.0 +
+             x2 * (1.0 / 6480.0 + x2 * (-1.0 / 443520.0 +
+             x2 * (1.0 / 47174400.0 - x2 / 7185024000.0)))));
+    } else {
+        const double r = 1.0 / x;
+        double sx, cx;
+        sincos(x, &sx, &cx);
+        s0 = sx * r;
+        s1 = (cx - s0) * r;
+        s2 = -s0 - 2.0 * s1 * r;
+    }
+}
+
+__device__ __forceinline__ void axis_overlap_fp64(
+    double new_c,
+    double new_s,
+    double old_c,
+    double old_s,
+    const AxisConstants& ax,
+    double G[3][3]
+) {
+    const double m = ax.m;
+    const double alpha = ax.alpha;
+    const double theta = (new_c - old_c) * alpha;
+    const double q = rint(theta * INV_PI);
+    const double tr = theta - q * PI;
+    const double sig = ((q - 2.0 * floor(q * 0.5)) == 0.0) ? 1.0 : -1.0;
+
+    const double mtr = m * tr;
+    double a0, a1_s, a2_s;
+    double b0, b1, b2;
+    sinc_d012_fp64(mtr, a0, a1_s, a2_s);
+    sinc_d012_fp64(tr, b0, b1, b2);
+    const double a1 = m * a1_s;
+    const double m2 = m * m;
+    const double a2 = m2 * a2_s;
+
+    const double inv_b0 = 1.0 / b0;
+    const double u0 = a0 * inv_b0;
+    const double u1 = (a1 - u0 * b1) * inv_b0;
+    const double u2 = (a2 - 2.0 * u1 * b1 - u0 * b2) * inv_b0;
+
+    double sm, cm;
+    sincos(mtr, &sm, &cm);
+    const double c3m = cm * (4.0 * cm * cm - 3.0);
+    const double s3m = sm * (3.0 - 4.0 * sm * sm);
+
+    const double h = 0.5 * sig;
+    const double c0_p = h * cm * u0;
+    const double c0_m = h * c3m * u0;
+    const double ha = h * alpha;
+    const double s1_p = ha * (m * u0 * sm - u1 * cm);
+    const double s1_m = ha * (3.0 * m * u0 * s3m - u1 * c3m);
+    const double ha2 = ha * alpha;
+    const double c2_p = ha2 * ((m2 * u0 - u2) * cm + 2.0 * m * u1 * sm);
+    const double c2_m = ha2 * ((9.0 * m2 * u0 - u2) * c3m + 6.0 * m * u1 * s3m);
+
+    double bn, an;
+    double bo, ao;
+    sincos(new_s, &bn, &an);
+    sincos(old_s, &bo, &ao);
+    const double vn_p = an + bn;
+    const double vn_m = an - bn;
+    const double dn_p = vn_m;
+    const double dn_m = -vn_p;
+    const double vo_p = ao + bo;
+    const double vo_m = ao - bo;
+    const double do_p = vo_m;
+    const double do_m = -vo_p;
+
+    const double inv_den = 1.0 / (1.0 + ax.coef * (2.0 * bo * ao));
+
+    const double vv_s1 = vn_p * vo_p * s1_p + vn_m * vo_m * s1_m;
+    G[0][0] = vn_p * vo_p * c0_p + vn_m * vo_m * c0_m;
+    G[0][1] = vv_s1 * inv_den;
+    G[0][2] = vn_p * do_p * c0_p + vn_m * do_m * c0_m;
+    G[1][0] = -vv_s1;
+    G[1][1] = (vn_p * vo_p * c2_p + vn_m * vo_m * c2_m) * inv_den;
+    G[1][2] = -(vn_p * do_p * s1_p + vn_m * do_m * s1_m);
+    G[2][0] = dn_p * vo_p * c0_p + dn_m * vo_m * c0_m;
+    G[2][1] = (dn_p * vo_p * s1_p + dn_m * vo_m * s1_m) * inv_den;
+    G[2][2] = dn_p * do_p * c0_p + dn_m * do_m * c0_m;
+}
+
+__device__ __forceinline__ void build_transfer_fp64(
+    const double new_p[5],
+    const double old_p[5],
+    const AxisConstants& ax_out,
+    const AxisConstants& ax_in,
+    double rho,
+    double Tmat[5][5]
+) {
+    double L[3][3];
+    double R[3][3];
+    axis_overlap_fp64(new_p[1], new_p[2], old_p[1], old_p[2], ax_out, L);
+    axis_overlap_fp64(new_p[3], new_p[4], old_p[3], old_p[4], ax_in, R);
+
+    const double r00 = R[0][0];
+    const double l00 = L[0][0];
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            Tmat[i][j] = L[i][j] * r00;
+        }
+        Tmat[i][3] = L[i][0] * R[0][1];
+        Tmat[i][4] = L[i][0] * R[0][2];
+    }
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const double ri0 = R[i + 1][0];
+        Tmat[i + 3][0] = l00 * ri0;
+        Tmat[i + 3][1] = L[0][1] * ri0;
+        Tmat[i + 3][2] = L[0][2] * ri0;
+        Tmat[i + 3][3] = l00 * R[i + 1][1];
+        Tmat[i + 3][4] = l00 * R[i + 1][2];
+    }
+
+    const double a_old = old_p[0];
+    const double a_new = new_p[0];
+    const double abs_a_old = fabs(a_old);
+    const bool active = abs_a_old > 1e-4 * rho;
+    const double safe = active ? a_old : 1.0;
+    const double ratio = active ? fmin(2.0, fmax(-2.0, a_new / safe)) : 0.0;
+    const double inv = (abs_a_old > 1e-2 * rho) ? (1.0 / safe) : 0.0;
+
+    #pragma unroll
+    for (int j = 1; j < 5; ++j) {
+        Tmat[0][j] *= inv;
+    }
+    #pragma unroll
+    for (int i = 1; i < 5; ++i) {
+        Tmat[i][0] *= a_new;
+        #pragma unroll
+        for (int j = 1; j < 5; ++j) {
+            Tmat[i][j] *= ratio;
+        }
+    }
+}
+
+// Fast FP32 overlap + 5x5 transfer for T = float:
+// Keeps only the 3-FMA modular range reduction in FP64 (accurate to 1-3 FP32 ULPs
+// up to dc = 5000+ and width = 16384), running all sincosf/Taylor/3x3/5x5 math in FP32.
+__device__ __forceinline__ void sinc_d012_fp32_from_trig(
+    float x,
+    float sx,
+    float cx,
+    float& s0,
+    float& s1,
+    float& s2
+) {
+    if (fabsf(x) < 0.35f) {
+        const float x2 = x * x;
+        s0 = 1.0f + x2 * (-1.0f / 6.0f + x2 * (1.0f / 120.0f +
+             x2 * (-1.0f / 5040.0f + x2 * (1.0f / 362880.0f))));
+        s1 = x * (-1.0f / 3.0f + x2 * (1.0f / 30.0f +
+             x2 * (-1.0f / 840.0f + x2 * (1.0f / 45360.0f))));
+        s2 = -1.0f / 3.0f + x2 * (1.0f / 10.0f +
+             x2 * (-1.0f / 168.0f + x2 * (1.0f / 6480.0f)));
+    } else {
+        const float r = 1.0f / x;
+        s0 = sx * r;
+        s1 = (cx - s0) * r;
+        s2 = -s0 - 2.0f * s1 * r;
+    }
+}
+
+__device__ __forceinline__ void sinc_d012_fp32(
+    float x,
+    float& s0,
+    float& s1,
+    float& s2
+) {
+    if (fabsf(x) < 0.35f) {
+        const float x2 = x * x;
+        s0 = 1.0f + x2 * (-1.0f / 6.0f + x2 * (1.0f / 120.0f +
+             x2 * (-1.0f / 5040.0f + x2 * (1.0f / 362880.0f))));
+        s1 = x * (-1.0f / 3.0f + x2 * (1.0f / 30.0f +
+             x2 * (-1.0f / 840.0f + x2 * (1.0f / 45360.0f))));
+        s2 = -1.0f / 3.0f + x2 * (1.0f / 10.0f +
+             x2 * (-1.0f / 168.0f + x2 * (1.0f / 6480.0f)));
+    } else {
+        const float r = 1.0f / x;
+        float sx, cx;
+        sincosf(x, &sx, &cx);
+        s0 = sx * r;
+        s1 = (cx - s0) * r;
+        s2 = -s0 - 2.0f * s1 * r;
+    }
+}
+
+__device__ __forceinline__ void axis_overlap_fp32(
+    float new_c,
+    float new_s,
+    float old_c,
+    float ao,
+    float bo,
+    const AxisConstants& ax,
+    float G[3][3]
+) {
+    const double theta64 =
+        (static_cast<double>(new_c) - static_cast<double>(old_c)) * ax.alpha;
+    const double q = rint(theta64 * INV_PI);
+    const double tr64 = theta64 - q * PI;
+    const float sig =
+        ((static_cast<long long>(llround(fabs(q))) & 1LL) != 0LL) ? -1.0f : 1.0f;
+
+    const double mtr64 = ax.m * tr64;
+    const double mtr_trig64 = mtr64 - rint(mtr64 * INV_2PI) * TWO_PI;
+
+    const float m = static_cast<float>(ax.m);
+    const float m2 = m * m;
+    const float alpha = static_cast<float>(ax.alpha);
+    const float tr_f = static_cast<float>(tr64);
+    const float mtr_f = static_cast<float>(mtr64);
+
+    float sm, cm;
+    sincosf(static_cast<float>(mtr_trig64), &sm, &cm);
+
+    float a0, a1_s, a2_s;
+    float b0, b1, b2;
+    sinc_d012_fp32_from_trig(mtr_f, sm, cm, a0, a1_s, a2_s);
+    sinc_d012_fp32(tr_f, b0, b1, b2);
+    const float a1 = m * a1_s;
+    const float a2 = m2 * a2_s;
+
+    const float inv_b0 = 1.0f / b0;
+    const float u0 = a0 * inv_b0;
+    const float u1 = (a1 - u0 * b1) * inv_b0;
+    const float u2 = (a2 - 2.0f * u1 * b1 - u0 * b2) * inv_b0;
+
+    const float c3m = cm * (4.0f * cm * cm - 3.0f);
+    const float s3m = sm * (3.0f - 4.0f * sm * sm);
+
+    const float h = 0.5f * sig;
+    const float c0_p = h * cm * u0;
+    const float c0_m = h * c3m * u0;
+    const float ha = h * alpha;
+    const float s1_p = ha * (m * u0 * sm - u1 * cm);
+    const float s1_m = ha * (3.0f * m * u0 * s3m - u1 * c3m);
+    const float ha2 = ha * alpha;
+    const float c2_p = ha2 * ((m2 * u0 - u2) * cm + 2.0f * m * u1 * sm);
+    const float c2_m = ha2 * ((9.0f * m2 * u0 - u2) * c3m + 6.0f * m * u1 * s3m);
+
+    float bn, an;
+    sincosf(new_s, &bn, &an);
+    const float vn_p = an + bn;
+    const float vn_m = an - bn;
+    const float dn_p = vn_m;
+    const float dn_m = -vn_p;
+    const float vo_p = ao + bo;
+    const float vo_m = ao - bo;
+    const float do_p = vo_m;
+    const float do_m = -vo_p;
+
+    const float coef = static_cast<float>(ax.coef);
+    const float inv_den = 1.0f / (1.0f + coef * (2.0f * ao * bo));
+
+    const float vv_s1 = vn_p * vo_p * s1_p + vn_m * vo_m * s1_m;
+    G[0][0] = vn_p * vo_p * c0_p + vn_m * vo_m * c0_m;
+    G[0][1] = vv_s1 * inv_den;
+    G[0][2] = vn_p * do_p * c0_p + vn_m * do_m * c0_m;
+    G[1][0] = -vv_s1;
+    G[1][1] = (vn_p * vo_p * c2_p + vn_m * vo_m * c2_m) * inv_den;
+    G[1][2] = -(vn_p * do_p * s1_p + vn_m * do_m * s1_m);
+    G[2][0] = dn_p * vo_p * c0_p + dn_m * vo_m * c0_m;
+    G[2][1] = (dn_p * vo_p * s1_p + dn_m * vo_m * s1_m) * inv_den;
+    G[2][2] = dn_p * do_p * c0_p + dn_m * do_m * c0_m;
+}
+
+__device__ __forceinline__ void build_transfer_fp32(
+    const float new_p[5],
+    const float old_p[5],
+    const AxisConstants& ax_out,
+    const AxisConstants& ax_in,
+    float ao_out,
+    float bo_out,
+    float ao_in,
+    float bo_in,
+    float rho,
+    float Tmat[5][5]
+) {
+    float L[3][3];
+    float R[3][3];
+    axis_overlap_fp32(new_p[1], new_p[2], old_p[1], ao_out, bo_out, ax_out, L);
+    axis_overlap_fp32(new_p[3], new_p[4], old_p[3], ao_in, bo_in, ax_in, R);
+
+    const float r00 = R[0][0];
+    const float l00 = L[0][0];
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            Tmat[i][j] = L[i][j] * r00;
+        }
+        Tmat[i][3] = L[i][0] * R[0][1];
+        Tmat[i][4] = L[i][0] * R[0][2];
+    }
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float ri0 = R[i + 1][0];
+        Tmat[i + 3][0] = l00 * ri0;
+        Tmat[i + 3][1] = L[0][1] * ri0;
+        Tmat[i + 3][2] = L[0][2] * ri0;
+        Tmat[i + 3][3] = l00 * R[i + 1][1];
+        Tmat[i + 3][4] = l00 * R[i + 1][2];
+    }
+
+    const float a_old = old_p[0];
+    const float a_new = new_p[0];
+    const float abs_a_old = fabsf(a_old);
+    const bool active = abs_a_old > 1e-4f * rho;
+    const float safe = active ? a_old : 1.0f;
+    const float ratio = active ? fminf(2.0f, fmaxf(-2.0f, a_new / safe)) : 0.0f;
+    const float inv = (abs_a_old > 1e-2f * rho) ? (1.0f / safe) : 0.0f;
+
+    #pragma unroll
+    for (int j = 1; j < 5; ++j) {
+        Tmat[0][j] *= inv;
+    }
+    #pragma unroll
+    for (int i = 1; i < 5; ++i) {
+        Tmat[i][0] *= a_new;
+        #pragma unroll
+        for (int j = 1; j < 5; ++j) {
+            Tmat[i][j] *= ratio;
         }
     }
 }
@@ -691,6 +1068,496 @@ __global__ void trust_region_pass2_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// 5. Single-Pass Fused CSTAdam / CSTAdamW Kernel (PR #186)
+//    Fuses moment updates, predictable previous-RMS movement penalty,
+//    field_ratios, amplitude_weight_decay, and exact O(1) 5x5 first/second
+//    moment transport into ONE kernel launch per table.
+//    `ref` is strictly read-only inside this kernel (race-free for any A).
+// ---------------------------------------------------------------------------
+
+template <typename T>
+__launch_bounds__(128)
+__global__ void cst_adam_kernel(
+    T* __restrict__ p,
+    const T* __restrict__ g,
+    T* __restrict__ m,
+    T* __restrict__ v,
+    StepRef ref,
+    int64_t A,
+    double lr,
+    double beta1,
+    double beta2,
+    double eps,
+    double movement_penalty,
+    double amplitude_weight_decay,
+    AxisConstants ax_out,
+    AxisConstants ax_in,
+    double rho,
+    bool transport_first,
+    bool transport_second,
+    FieldRatios ratios
+) {
+    // Compute grid-uniform FP64 bias corrections once per block (1 thread per 64/128)
+    // so the 1:64 FP64 pipe is never hit by log/expm1/rsqrt per atom.
+    __shared__ double s_bc1;
+    __shared__ double s_inv_sqrt_bc2_rms;
+    __shared__ float s_inv_bc1_f;
+    __shared__ float s_inv_sqrt_bc2_rms_f;
+    __shared__ int s_use_prev_rms;
+    if (threadIdx.x == 0) {
+        const double t = load_step_next(ref);
+        const double bc1 = bias_correction_fp64(beta1, t);
+        const double bc2 = bias_correction_fp64(beta2, t);
+        const bool use_prev = (movement_penalty > 0.0) && (t > 1.0);
+        const double bc2_rms =
+            use_prev ? bias_correction_fp64(beta2, t - 1.0) : bc2;
+        const double inv_sqrt_bc2 = rsqrt(bc2_rms);
+        s_bc1 = bc1;
+        s_inv_sqrt_bc2_rms = inv_sqrt_bc2;
+        s_inv_bc1_f = static_cast<float>(1.0 / bc1);
+        s_inv_sqrt_bc2_rms_f = static_cast<float>(inv_sqrt_bc2);
+        s_use_prev_rms = use_prev ? 1 : 0;
+    }
+    __syncthreads();
+
+    const int64_t a = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (a >= A) {
+        return;
+    }
+
+    const int64_t base = a * 5;
+    const bool use_prev_rms = (s_use_prev_rms != 0);
+
+    if constexpr (std::is_same_v<T, float>) {
+        float m_new[5];
+        float v_new[5];
+        float old_f[5];
+        float v_old_f[5];
+        #pragma unroll
+        for (int j = 0; j < 5; ++j) {
+            const float g_val = g[base + j];
+            const float m_old = m[base + j];
+            const float v_old = v[base + j];
+            old_f[j] = p[base + j];
+            v_old_f[j] = v_old;
+            m_new[j] = adam_update_m(m_old, g_val, beta1);
+            v_new[j] = adam_update_v(v_old, g_val, beta2);
+        }
+
+        if (lr == 0.0) {
+            #pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                m[base + j] = m_new[j];
+                v[base + j] = v_new[j];
+            }
+            return;
+        }
+
+        const bool has_penalty = (movement_penalty > 0.0);
+        const bool do_transport = transport_first || transport_second;
+
+        float bo_out = 0.0f, ao_out = 1.0f;
+        float bo_in = 0.0f, ao_in = 1.0f;
+        if (has_penalty || do_transport) {
+            sincosf(old_f[2], &bo_out, &ao_out);
+            sincosf(old_f[4], &bo_in, &ao_in);
+        }
+
+        float D[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (has_penalty) {
+            const float a2 = old_f[0] * old_f[0];
+            const float coef_o = static_cast<float>(ax_out.coef);
+            const float coef_i = static_cast<float>(ax_in.coef);
+            D[0] = 1.0f;
+            D[1] = a2 * (1.0f + coef_o * (2.0f * bo_out * ao_out));
+            D[2] = a2;
+            D[3] = a2 * (1.0f + coef_i * (2.0f * bo_in * ao_in));
+            D[4] = a2;
+        }
+
+        const float lr_f = static_cast<float>(lr);
+        const float eps_f = static_cast<float>(eps);
+        const float lr_pen_f = static_cast<float>(lr * movement_penalty);
+        const float lr_wd_f = static_cast<float>(lr * amplitude_weight_decay);
+        const float inv_bc1 = s_inv_bc1_f;
+        const float inv_sqrt_bc2_rms = s_inv_sqrt_bc2_rms_f;
+
+        float new_p_f[5];
+        #pragma unroll
+        for (int j = 0; j < 5; ++j) {
+            const float v_src = use_prev_rms ? v_old_f[j] : v_new[j];
+            const float rms_j = sqrtf(fmaxf(0.0f, v_src)) * inv_sqrt_bc2_rms;
+            const float h_j = rms_j + eps_f + lr_pen_f * D[j];
+            const float m_hat_j = m_new[j] * inv_bc1;
+            const float delta_j =
+                (-lr_f * m_hat_j / h_j) * static_cast<float>(ratios.r[j]);
+            float np = old_f[j] + delta_j;
+            if (j == 0 && lr_wd_f != 0.0f) {
+                np -= lr_wd_f * old_f[0];
+            }
+            p[base + j] = np;
+            new_p_f[j] = np;
+        }
+
+        if (do_transport) {
+            float Tmat[5][5];
+            build_transfer_fp32(
+                new_p_f,
+                old_f,
+                ax_out,
+                ax_in,
+                ao_out,
+                bo_out,
+                ao_in,
+                bo_in,
+                static_cast<float>(rho),
+                Tmat
+            );
+
+            if (transport_first) {
+                #pragma unroll
+                for (int i = 0; i < 5; ++i) {
+                    float acc = 0.0f;
+                    #pragma unroll
+                    for (int j = 0; j < 5; ++j) {
+                        acc = fmaf(Tmat[i][j], m_new[j], acc);
+                    }
+                    m[base + i] = acc;
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 5; ++j) {
+                    m[base + j] = m_new[j];
+                }
+            }
+
+            if (transport_second) {
+                #pragma unroll
+                for (int i = 0; i < 5; ++i) {
+                    float acc = 0.0f;
+                    #pragma unroll
+                    for (int j = 0; j < 5; ++j) {
+                        const float tij = Tmat[i][j];
+                        acc = fmaf(tij * tij, v_new[j], acc);
+                    }
+                    v[base + i] = acc;
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 5; ++j) {
+                    v[base + j] = v_new[j];
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                m[base + j] = m_new[j];
+                v[base + j] = v_new[j];
+            }
+        }
+    } else {
+        T m_new[5];
+        T v_new[5];
+        double old_d[5];
+        double v_old_d[5];
+        #pragma unroll
+        for (int j = 0; j < 5; ++j) {
+            const T g_val = g[base + j];
+            const T m_old = m[base + j];
+            const T v_old = v[base + j];
+            old_d[j] = static_cast<double>(p[base + j]);
+            v_old_d[j] = static_cast<double>(v_old);
+            m_new[j] = adam_update_m(m_old, g_val, beta1);
+            v_new[j] = adam_update_v(v_old, g_val, beta2);
+        }
+
+        if (lr == 0.0) {
+            #pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                m[base + j] = m_new[j];
+                v[base + j] = v_new[j];
+            }
+            return;
+        }
+
+        const double bc1 = s_bc1;
+        const double inv_sqrt_bc2_rms = s_inv_sqrt_bc2_rms;
+
+        double D[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+        if (movement_penalty > 0.0) {
+            const double a2 = old_d[0] * old_d[0];
+            D[0] = 1.0;
+            D[1] = a2 * (1.0 + ax_out.coef * sin(2.0 * old_d[2]));
+            D[2] = a2;
+            D[3] = a2 * (1.0 + ax_in.coef * sin(2.0 * old_d[4]));
+            D[4] = a2;
+        }
+
+        const double lr_pen = lr * movement_penalty;
+        double new_p_d[5];
+        #pragma unroll
+        for (int j = 0; j < 5; ++j) {
+            const double v_src =
+                use_prev_rms ? v_old_d[j] : static_cast<double>(v_new[j]);
+            const double rms_j = sqrt(fmax(0.0, v_src)) * inv_sqrt_bc2_rms;
+            const double h_j = rms_j + eps + lr_pen * D[j];
+            const double m_hat_j = static_cast<double>(m_new[j]) / bc1;
+            const double delta_j = (-lr * m_hat_j / h_j) * ratios.r[j];
+            double np = old_d[j] + delta_j;
+            if (j == 0 && amplitude_weight_decay != 0.0) {
+                np -= lr * amplitude_weight_decay * old_d[0];
+            }
+            const T np_t = static_cast<T>(np);
+            p[base + j] = np_t;
+            new_p_d[j] = static_cast<double>(np_t);
+        }
+
+        if (transport_first || transport_second) {
+            double Tmat[5][5];
+            build_transfer_fp64(new_p_d, old_d, ax_out, ax_in, rho, Tmat);
+
+            if (transport_first) {
+                double m_d[5];
+                #pragma unroll
+                for (int j = 0; j < 5; ++j) {
+                    m_d[j] = static_cast<double>(m_new[j]);
+                }
+                #pragma unroll
+                for (int i = 0; i < 5; ++i) {
+                    double acc = 0.0;
+                    #pragma unroll
+                    for (int j = 0; j < 5; ++j) {
+                        acc += Tmat[i][j] * m_d[j];
+                    }
+                    m[base + i] = static_cast<T>(acc);
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 5; ++j) {
+                    m[base + j] = m_new[j];
+                }
+            }
+
+            if (transport_second) {
+                double v_d[5];
+                #pragma unroll
+                for (int j = 0; j < 5; ++j) {
+                    v_d[j] = static_cast<double>(v_new[j]);
+                }
+                #pragma unroll
+                for (int i = 0; i < 5; ++i) {
+                    double acc = 0.0;
+                    #pragma unroll
+                    for (int j = 0; j < 5; ++j) {
+                        const double tij = Tmat[i][j];
+                        acc += (tij * tij) * v_d[j];
+                    }
+                    v[base + i] = static_cast<T>(acc);
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 5; ++j) {
+                    v[base + j] = v_new[j];
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                m[base + j] = m_new[j];
+                v[base + j] = v_new[j];
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Single-Pass Fused CSTRMSprop Kernel (PR #186)
+//    Fuses square_avg update, movement penalty, field_ratios, and exact O(1)
+//    diagonal second-moment transport into ONE kernel launch per table.
+// ---------------------------------------------------------------------------
+
+template <typename T>
+__launch_bounds__(128)
+__global__ void cst_rmsprop_kernel(
+    T* __restrict__ p,
+    const T* __restrict__ g,
+    T* __restrict__ v,
+    int64_t A,
+    double lr,
+    double alpha,
+    double eps,
+    double movement_penalty,
+    AxisConstants ax_out,
+    AxisConstants ax_in,
+    double rho,
+    bool transport_second,
+    FieldRatios ratios
+) {
+    const int64_t a = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (a >= A) {
+        return;
+    }
+
+    const int64_t base = a * 5;
+
+    if constexpr (std::is_same_v<T, float>) {
+        float v_new[5];
+        float old_f[5];
+        float g_f[5];
+        #pragma unroll
+        for (int j = 0; j < 5; ++j) {
+            const float g_val = g[base + j];
+            const float v_old = v[base + j];
+            old_f[j] = p[base + j];
+            g_f[j] = g_val;
+            v_new[j] = adam_update_v(v_old, g_val, alpha);
+        }
+
+        if (lr == 0.0) {
+            #pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                v[base + j] = v_new[j];
+            }
+            return;
+        }
+
+        const bool has_penalty = (movement_penalty > 0.0);
+        float bo_out = 0.0f, ao_out = 1.0f;
+        float bo_in = 0.0f, ao_in = 1.0f;
+        if (has_penalty || transport_second) {
+            sincosf(old_f[2], &bo_out, &ao_out);
+            sincosf(old_f[4], &bo_in, &ao_in);
+        }
+
+        float D[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (has_penalty) {
+            const float a2 = old_f[0] * old_f[0];
+            const float coef_o = static_cast<float>(ax_out.coef);
+            const float coef_i = static_cast<float>(ax_in.coef);
+            D[0] = 1.0f;
+            D[1] = a2 * (1.0f + coef_o * (2.0f * bo_out * ao_out));
+            D[2] = a2;
+            D[3] = a2 * (1.0f + coef_i * (2.0f * bo_in * ao_in));
+            D[4] = a2;
+        }
+
+        const float lr_f = static_cast<float>(lr);
+        const float eps_f = static_cast<float>(eps);
+        const float lr_pen_f = static_cast<float>(lr * movement_penalty);
+        float new_p_f[5];
+        #pragma unroll
+        for (int j = 0; j < 5; ++j) {
+            const float rms_j = sqrtf(fmaxf(0.0f, v_new[j]));
+            const float h_j = rms_j + eps_f + lr_pen_f * D[j];
+            const float delta_j =
+                (-lr_f * g_f[j] / h_j) * static_cast<float>(ratios.r[j]);
+            const float np = old_f[j] + delta_j;
+            p[base + j] = np;
+            new_p_f[j] = np;
+        }
+
+        if (transport_second) {
+            float Tmat[5][5];
+            build_transfer_fp32(
+                new_p_f,
+                old_f,
+                ax_out,
+                ax_in,
+                ao_out,
+                bo_out,
+                ao_in,
+                bo_in,
+                static_cast<float>(rho),
+                Tmat
+            );
+            #pragma unroll
+            for (int i = 0; i < 5; ++i) {
+                float acc = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 5; ++j) {
+                    const float tij = Tmat[i][j];
+                    acc = fmaf(tij * tij, v_new[j], acc);
+                }
+                v[base + i] = acc;
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                v[base + j] = v_new[j];
+            }
+        }
+    } else {
+        T v_new[5];
+        double old_d[5];
+        double g_d[5];
+        #pragma unroll
+        for (int j = 0; j < 5; ++j) {
+            const T g_val = g[base + j];
+            const T v_old = v[base + j];
+            old_d[j] = static_cast<double>(p[base + j]);
+            g_d[j] = static_cast<double>(g_val);
+            v_new[j] = adam_update_v(v_old, g_val, alpha);
+        }
+
+        if (lr == 0.0) {
+            #pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                v[base + j] = v_new[j];
+            }
+            return;
+        }
+
+        double D[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+        if (movement_penalty > 0.0) {
+            const double a2 = old_d[0] * old_d[0];
+            D[0] = 1.0;
+            D[1] = a2 * (1.0 + ax_out.coef * sin(2.0 * old_d[2]));
+            D[2] = a2;
+            D[3] = a2 * (1.0 + ax_in.coef * sin(2.0 * old_d[4]));
+            D[4] = a2;
+        }
+
+        const double lr_pen = lr * movement_penalty;
+        double new_p_d[5];
+        #pragma unroll
+        for (int j = 0; j < 5; ++j) {
+            const double rms_j = sqrt(fmax(0.0, static_cast<double>(v_new[j])));
+            const double h_j = rms_j + eps + lr_pen * D[j];
+            const double delta_j = (-lr * g_d[j] / h_j) * ratios.r[j];
+            const T np_t = static_cast<T>(old_d[j] + delta_j);
+            p[base + j] = np_t;
+            new_p_d[j] = static_cast<double>(np_t);
+        }
+
+        if (transport_second) {
+            double Tmat[5][5];
+            build_transfer_fp64(new_p_d, old_d, ax_out, ax_in, rho, Tmat);
+
+            double v_d[5];
+            #pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                v_d[j] = static_cast<double>(v_new[j]);
+            }
+            #pragma unroll
+            for (int i = 0; i < 5; ++i) {
+                double acc = 0.0;
+                #pragma unroll
+                for (int j = 0; j < 5; ++j) {
+                    const double tij = Tmat[i][j];
+                    acc += (tij * tij) * v_d[j];
+                }
+                v[base + i] = static_cast<T>(acc);
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                v[base + j] = v_new[j];
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Host helpers & validation
 // ---------------------------------------------------------------------------
 
@@ -734,6 +1601,25 @@ inline void check_adam_scalars(double lr, double beta1, double beta2, double eps
     );
 }
 
+inline void check_fourier_widths(int64_t n_out, int64_t n_in) {
+    TORCH_CHECK(
+        n_out >= 8 && (n_out % 4) == 0 && n_in >= 8 && (n_in % 4) == 0,
+        "n_out and n_in must be >= 8 and divisible by 4"
+    );
+}
+
+inline FieldRatios parse_field_ratios(const std::array<double, 5>& ratios) {
+    FieldRatios out{};
+    for (int j = 0; j < 5; ++j) {
+        TORCH_CHECK(
+            std::isfinite(ratios[j]) && ratios[j] >= 0.0,
+            "field_ratios must be finite and nonnegative"
+        );
+        out.r[j] = ratios[j];
+    }
+    return out;
+}
+
 inline StepRef prepare_step_ref(Tensor& step, const c10::Device& cuda_dev) {
     TORCH_CHECK(step.dim() == 0 && step.numel() == 1, "step must be a 0-d scalar tensor");
     if (step.is_cuda()) {
@@ -759,10 +1645,31 @@ inline StepRef prepare_step_ref(Tensor& step, const c10::Device& cuda_dev) {
     return StepRef{nullptr, step.item<double>(), 0};
 }
 
-inline int checked_grid(int64_t count) {
-    const int64_t blocks = (count + BLOCK_THREADS - 1) / BLOCK_THREADS;
+inline StepRef prepare_optional_step_ref(
+    const std::optional<Tensor>& step_tensor,
+    double step_val,
+    const c10::Device& cuda_dev,
+    bool require_positive_step
+) {
+    if (step_tensor.has_value()) {
+        Tensor step = step_tensor.value();
+        return prepare_step_ref(step, cuda_dev);
+    }
+    TORCH_CHECK(
+        std::isfinite(step_val) && (!require_positive_step || step_val >= 1.0),
+        "step_val must be finite (and >= 1 when step_tensor is None for Adam)"
+    );
+    return StepRef{nullptr, step_val, 0};
+}
+
+inline int checked_grid_for(int64_t count, int block_threads) {
+    const int64_t blocks = (count + block_threads - 1) / block_threads;
     TORCH_CHECK(blocks <= MAX_GRID_X, "work size exceeds CUDA gridDim.x limit");
     return static_cast<int>(blocks);
+}
+
+inline int checked_grid(int64_t count) {
+    return checked_grid_for(count, BLOCK_THREADS);
 }
 
 // ---------------------------------------------------------------------------
@@ -1095,7 +2002,10 @@ void fused_trust_region_step(
     check_scratch(scratch, p.device());
     check_adam_scalars(lr, beta1, beta2, eps);
     TORCH_CHECK(n_out >= 2 && n_in >= 2, "n_out and n_in must be >= 2");
-    TORCH_CHECK(mode_id >= 0 && mode_id <= 2, "mode_id must be 0 (tr_wscale), 1 (tr_gain), or 2 (tr_gain_sq)");
+    TORCH_CHECK(
+        mode_id >= 0 && mode_id <= 2,
+        "mode_id must be 0 (tr_wscale), 1 (tr_gain), or 2 (tr_gain_sq)"
+    );
 
     c10::cuda::CUDAGuard device_guard(p.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(p.device().index());
@@ -1171,6 +2081,273 @@ void fused_trust_region_step(
     }
 }
 
+void fused_cst_adam_step(
+    Tensor p,
+    const Tensor& g,
+    Tensor m,
+    Tensor v,
+    const std::optional<Tensor>& step_tensor,
+    double step_val,
+    double lr,
+    double beta1,
+    double beta2,
+    double eps,
+    double movement_penalty,
+    double amplitude_weight_decay,
+    int64_t n_out,
+    int64_t n_in,
+    bool transport_first,
+    bool transport_second,
+    const std::array<double, 5>& field_ratios
+) {
+    check_atom_table(p, "p");
+    check_matching_table(g, p, "g");
+    check_matching_table(m, p, "m");
+    check_matching_table(v, p, "v");
+    check_adam_scalars(lr, beta1, beta2, eps);
+    TORCH_CHECK(
+        std::isfinite(movement_penalty) && movement_penalty >= 0.0,
+        "movement_penalty must be finite and nonnegative"
+    );
+    TORCH_CHECK(
+        std::isfinite(amplitude_weight_decay) && amplitude_weight_decay >= 0.0,
+        "amplitude_weight_decay must be finite and nonnegative"
+    );
+    check_fourier_widths(n_out, n_in);
+    const FieldRatios ratios = parse_field_ratios(field_ratios);
+
+    c10::cuda::CUDAGuard device_guard(p.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(p.device().index());
+
+    StepRef ref = prepare_optional_step_ref(step_tensor, step_val, p.device(), true);
+
+    const int64_t A = p.size(0);
+    if (A == 0) {
+        if (ref.kind != 0) {
+            bump_step_kernel<<<1, 1, 0, stream>>>(ref);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            step_tensor.value().unsafeGetTensorImpl()->bump_version();
+        }
+        return;
+    }
+
+    const AxisConstants ax_out = make_axis_constants(n_out);
+    const AxisConstants ax_in = make_axis_constants(n_in);
+    const double rho = std::sqrt(static_cast<double>(n_out) / (3.0 * static_cast<double>(A)));
+    const int threads = (A <= 2048) ? 64 : 128;
+    const int grid = checked_grid_for(A, threads);
+
+    AT_DISPATCH_FLOATING_TYPES(p.scalar_type(), "fused_cst_adam_step", [&] {
+        cst_adam_kernel<scalar_t><<<grid, threads, 0, stream>>>(
+            p.data_ptr<scalar_t>(),
+            g.data_ptr<scalar_t>(),
+            m.data_ptr<scalar_t>(),
+            v.data_ptr<scalar_t>(),
+            ref,
+            A,
+            lr,
+            beta1,
+            beta2,
+            eps,
+            movement_penalty,
+            amplitude_weight_decay,
+            ax_out,
+            ax_in,
+            rho,
+            transport_first,
+            transport_second,
+            ratios
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    });
+
+    if (ref.kind != 0) {
+        bump_step_kernel<<<1, 1, 0, stream>>>(ref);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        step_tensor.value().unsafeGetTensorImpl()->bump_version();
+    }
+
+    p.unsafeGetTensorImpl()->bump_version();
+    m.unsafeGetTensorImpl()->bump_version();
+    v.unsafeGetTensorImpl()->bump_version();
+}
+
+void fused_cst_rmsprop_step(
+    Tensor p,
+    const Tensor& g,
+    Tensor v,
+    const std::optional<Tensor>& step_tensor,
+    double step_val,
+    double lr,
+    double alpha,
+    double eps,
+    double movement_penalty,
+    int64_t n_out,
+    int64_t n_in,
+    bool transport_second,
+    const std::array<double, 5>& field_ratios
+) {
+    check_atom_table(p, "p");
+    check_matching_table(g, p, "g");
+    check_matching_table(v, p, "v");
+    TORCH_CHECK(std::isfinite(lr) && lr >= 0.0, "lr must be finite and nonnegative");
+    TORCH_CHECK(std::isfinite(eps) && eps > 0.0, "eps must be finite and positive");
+    TORCH_CHECK(
+        std::isfinite(alpha) && alpha >= 0.0 && alpha <= 1.0,
+        "alpha must be finite and in [0, 1]"
+    );
+    TORCH_CHECK(
+        std::isfinite(movement_penalty) && movement_penalty >= 0.0,
+        "movement_penalty must be finite and nonnegative"
+    );
+    check_fourier_widths(n_out, n_in);
+    const FieldRatios ratios = parse_field_ratios(field_ratios);
+
+    c10::cuda::CUDAGuard device_guard(p.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(p.device().index());
+
+    StepRef ref = prepare_optional_step_ref(step_tensor, step_val, p.device(), false);
+
+    const int64_t A = p.size(0);
+    if (A == 0) {
+        if (ref.kind != 0) {
+            bump_step_kernel<<<1, 1, 0, stream>>>(ref);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            step_tensor.value().unsafeGetTensorImpl()->bump_version();
+        }
+        return;
+    }
+
+    const AxisConstants ax_out = make_axis_constants(n_out);
+    const AxisConstants ax_in = make_axis_constants(n_in);
+    const double rho = std::sqrt(static_cast<double>(n_out) / (3.0 * static_cast<double>(A)));
+    const int threads = (A <= 2048) ? 64 : 128;
+    const int grid = checked_grid_for(A, threads);
+
+    AT_DISPATCH_FLOATING_TYPES(p.scalar_type(), "fused_cst_rmsprop_step", [&] {
+        cst_rmsprop_kernel<scalar_t><<<grid, threads, 0, stream>>>(
+            p.data_ptr<scalar_t>(),
+            g.data_ptr<scalar_t>(),
+            v.data_ptr<scalar_t>(),
+            A,
+            lr,
+            alpha,
+            eps,
+            movement_penalty,
+            ax_out,
+            ax_in,
+            rho,
+            transport_second,
+            ratios
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    });
+
+    if (ref.kind != 0) {
+        bump_step_kernel<<<1, 1, 0, stream>>>(ref);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        step_tensor.value().unsafeGetTensorImpl()->bump_version();
+    }
+
+    p.unsafeGetTensorImpl()->bump_version();
+    v.unsafeGetTensorImpl()->bump_version();
+}
+
+void fused_cst_adam_foreach_step(
+    const std::vector<Tensor>& ps,
+    const std::vector<Tensor>& gs,
+    const std::vector<Tensor>& ms,
+    const std::vector<Tensor>& vs,
+    const std::vector<std::optional<Tensor>>& step_tensors,
+    const std::vector<double>& step_vals,
+    const std::vector<double>& lrs,
+    const std::vector<double>& beta1s,
+    const std::vector<double>& beta2s,
+    const std::vector<double>& epses,
+    const std::vector<double>& movement_penalties,
+    const std::vector<double>& amplitude_weight_decays,
+    const std::vector<int64_t>& n_outs,
+    const std::vector<int64_t>& n_ins,
+    bool transport_first,
+    bool transport_second,
+    const std::vector<std::array<double, 5>>& field_ratios_list
+) {
+    const size_t count = ps.size();
+    TORCH_CHECK(
+        gs.size() == count && ms.size() == count && vs.size() == count &&
+            step_tensors.size() == count && step_vals.size() == count &&
+            lrs.size() == count && beta1s.size() == count && beta2s.size() == count &&
+            epses.size() == count && movement_penalties.size() == count &&
+            amplitude_weight_decays.size() == count && n_outs.size() == count &&
+            n_ins.size() == count && field_ratios_list.size() == count,
+        "all fused_cst_adam_foreach_step lists must have identical lengths"
+    );
+    for (size_t i = 0; i < count; ++i) {
+        fused_cst_adam_step(
+            ps[i],
+            gs[i],
+            ms[i],
+            vs[i],
+            step_tensors[i],
+            step_vals[i],
+            lrs[i],
+            beta1s[i],
+            beta2s[i],
+            epses[i],
+            movement_penalties[i],
+            amplitude_weight_decays[i],
+            n_outs[i],
+            n_ins[i],
+            transport_first,
+            transport_second,
+            field_ratios_list[i]
+        );
+    }
+}
+
+void fused_cst_rmsprop_foreach_step(
+    const std::vector<Tensor>& ps,
+    const std::vector<Tensor>& gs,
+    const std::vector<Tensor>& vs,
+    const std::vector<std::optional<Tensor>>& step_tensors,
+    const std::vector<double>& step_vals,
+    const std::vector<double>& lrs,
+    const std::vector<double>& alphas,
+    const std::vector<double>& epses,
+    const std::vector<double>& movement_penalties,
+    const std::vector<int64_t>& n_outs,
+    const std::vector<int64_t>& n_ins,
+    bool transport_second,
+    const std::vector<std::array<double, 5>>& field_ratios_list
+) {
+    const size_t count = ps.size();
+    TORCH_CHECK(
+        gs.size() == count && vs.size() == count && step_tensors.size() == count &&
+            step_vals.size() == count && lrs.size() == count && alphas.size() == count &&
+            epses.size() == count && movement_penalties.size() == count &&
+            n_outs.size() == count && n_ins.size() == count &&
+            field_ratios_list.size() == count,
+        "all fused_cst_rmsprop_foreach_step lists must have identical lengths"
+    );
+    for (size_t i = 0; i < count; ++i) {
+        fused_cst_rmsprop_step(
+            ps[i],
+            gs[i],
+            vs[i],
+            step_tensors[i],
+            step_vals[i],
+            lrs[i],
+            alphas[i],
+            epses[i],
+            movement_penalties[i],
+            n_outs[i],
+            n_ins[i],
+            transport_second,
+            field_ratios_list[i]
+        );
+    }
+}
+
 }  // namespace split_fourier_update
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -1193,5 +2370,25 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "fused_trust_region_step",
         &split_fourier_update::fused_trust_region_step,
         "Fused 2-pass CUDA Split Fourier trust-region Adam step for one layer"
+    );
+    m.def(
+        "fused_cst_adam_step",
+        &split_fourier_update::fused_cst_adam_step,
+        "Single-pass fused CUDA CSTAdam / CSTAdamW step with movement penalty and O(1) moment transport"
+    );
+    m.def(
+        "fused_cst_rmsprop_step",
+        &split_fourier_update::fused_cst_rmsprop_step,
+        "Single-pass fused CUDA CSTRMSprop step with movement penalty and O(1) second-moment transport"
+    );
+    m.def(
+        "fused_cst_adam_foreach_step",
+        &split_fourier_update::fused_cst_adam_foreach_step,
+        "Batched C++ dispatch of fused_cst_adam_step over a list of Split Fourier tables"
+    );
+    m.def(
+        "fused_cst_rmsprop_foreach_step",
+        &split_fourier_update::fused_cst_rmsprop_foreach_step,
+        "Batched C++ dispatch of fused_cst_rmsprop_step over a list of Split Fourier tables"
     );
 }

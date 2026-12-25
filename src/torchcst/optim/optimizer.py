@@ -15,7 +15,11 @@ from torchcst.nn import CSTModule
 
 from . import _field_lrs, _group_validation
 from ._checkpoint import kernel_manifest
-from ._coordinate_step import finish_atom_steps, prepare_atom_steps
+from ._coordinate_step import (
+    finish_atom_steps,
+    prepare_atom_steps,
+    run_fused_fourier_steps,
+)
 from .binding import bind_atom_states, field_specs, validate_binding
 from .state import OptimizerStateAdapter, default_state_adapter
 
@@ -305,13 +309,98 @@ class CSTOptimizer(Optimizer):
             self.state_adapter.transport(site, old, new, self.state.get(point, {}))
         return loss if has_closure else result
 
-    def _step_with_prepared_atoms(self, loss, *, has_closure):
+    def _step_with_prepared_atoms(
+        self,
+        loss,
+        *,
+        has_closure,
+        allow_fused_fourier=False,
+        is_rmsprop=False,
+    ):
         """Prepare active atoms after user pre-hooks, before the base proposal.
 
         A final, temporary base pre-hook observes the settings and gradients
         actually used by the base optimizer. It never replaces groups or reruns the user's
         closure. Ordinary parameters therefore keep their ordinary update.
         """
+        import torch.optim.optimizer as _optim_base
+
+        def _remaining_groups(param_groups, fused_ids):
+            remaining = []
+            for group in param_groups:
+                kept = [p for p in group["params"] if id(p) not in fused_ids]
+                if kept:
+                    remaining.append(
+                        group
+                        if len(kept) == len(group["params"])
+                        else {**group, "params": kept}
+                    )
+            return remaining
+
+        def _run_health_check(base_opt):
+            health_check = getattr(
+                base_opt, "_accelerator_graph_capture_health_check", None
+            )
+            if health_check is None:
+                health_check = getattr(
+                    base_opt, "_cuda_graph_capture_health_check", None
+                )
+            if health_check is not None:
+                health_check()
+
+        base = self.base_optimizer
+        has_base_hooks = bool(
+            base._optimizer_step_pre_hooks
+            or base._optimizer_step_post_hooks
+            or getattr(_optim_base, "_global_optimizer_pre_hooks", None)
+            or getattr(_optim_base, "_global_optimizer_post_hooks", None)
+        )
+        if allow_fused_fourier and not has_base_hooks:
+            _run_health_check(base)
+            groups = self._validate_groups(base.param_groups)
+            protected = {
+                key
+                for key, group in groups.items()
+                if "amplitude_weight_decay" in group
+            }
+            fused_fourier = []
+            prepared = prepare_atom_steps(
+                self,
+                groups,
+                param_groups=base.param_groups,
+                protected=protected,
+                fused_fourier=fused_fourier,
+            )
+            result = None
+            if fused_fourier:
+                fused_ids = {id(item.point) for item in fused_fourier}
+                remaining = _remaining_groups(base.param_groups, fused_ids)
+                if remaining:
+                    orig_groups = base.param_groups
+                    base.param_groups = remaining
+                    try:
+                        if has_closure:
+                            result = base.step(closure=lambda: loss)
+                        else:
+                            result = base.step()
+                    finally:
+                        base.param_groups = orig_groups
+                else:
+                    step_code = getattr(base, "_optimizer_step_code", None)
+                    if step_code is not None:
+                        step_code()
+            else:
+                if has_closure:
+                    result = base.step(closure=lambda: loss)
+                else:
+                    result = base.step()
+            self._sync_from_base()
+            if prepared:
+                finish_atom_steps(self, prepared)
+            if fused_fourier:
+                run_fused_fourier_steps(self, fused_fourier, is_rmsprop=is_rmsprop)
+            return loss if has_closure else result
+
         initial_groups = self._validate_groups(self.param_groups)
         protected = {
             key
@@ -320,41 +409,69 @@ class CSTOptimizer(Optimizer):
         }
         del initial_groups
         prepared = []
+        fused_fourier = []
         guard_called = False
+        orig_groups = None
         replay_closure = (lambda: loss) if has_closure else None
 
-        def prepare_before_proposal(base, args, kwargs):
-            nonlocal guard_called
+        def prepare_before_proposal(base_opt, args, kwargs):
+            nonlocal guard_called, orig_groups
             if (
                 len(args) != 1
-                or args[0] is not base
+                or args[0] is not base_opt
                 or kwargs.get("closure") is not replay_closure
             ):
                 raise ValueError("optimizer hooks must not replace the closure")
-            groups = self._validate_groups(base.param_groups)
+            groups = self._validate_groups(base_opt.param_groups)
             prepared.extend(
                 prepare_atom_steps(
-                    self, groups, param_groups=base.param_groups, protected=protected
+                    self,
+                    groups,
+                    param_groups=base_opt.param_groups,
+                    protected=protected,
+                    fused_fourier=fused_fourier if allow_fused_fourier else None,
                 )
             )
+            if fused_fourier:
+                _run_health_check(base_opt)
+                fused_ids = {id(item.point) for item in fused_fourier}
+                orig_groups = base_opt.param_groups
+                base_opt.param_groups = _remaining_groups(orig_groups, fused_ids)
             guard_called = True
+
+        def restore_after_proposal(base_opt, args, kwargs):
+            nonlocal orig_groups
+            if orig_groups is not None:
+                base_opt.param_groups = orig_groups
+                orig_groups = None
 
         # Registered last, after existing user pre-hooks; always remove it,
         # including on invalid settings, hook exceptions or base optimizer failures.
-        handle = self.base_optimizer.register_step_pre_hook(prepare_before_proposal)
+        handle = base.register_step_pre_hook(prepare_before_proposal)
+        post_handle = None
+        if allow_fused_fourier:
+            post_handle = base.register_step_post_hook(restore_after_proposal)
+            base._optimizer_step_post_hooks.move_to_end(post_handle.id, last=False)
         try:
             if has_closure:
-                result = self.base_optimizer.step(closure=replay_closure)
+                result = base.step(closure=replay_closure)
             else:
-                result = self.base_optimizer.step()
+                result = base.step()
         finally:
             handle.remove()
+            if post_handle is not None:
+                post_handle.remove()
+            if orig_groups is not None:
+                base.param_groups = orig_groups
         if not guard_called:
             raise RuntimeError(
                 "base optimizer must execute its standard step pre-hooks"
             )
         self._sync_from_base()
-        finish_atom_steps(self, prepared)
+        if prepared:
+            finish_atom_steps(self, prepared)
+        if fused_fourier:
+            run_fused_fourier_steps(self, fused_fourier, is_rmsprop=is_rmsprop)
         return loss if has_closure else result
 
     def _manifest(self):

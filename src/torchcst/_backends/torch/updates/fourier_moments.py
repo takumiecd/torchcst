@@ -4,7 +4,6 @@ import math
 
 import torch
 
-from ..kernels.split_fourier import _axis
 from .fourier_metric import bias_correction
 from .fourier_power import diagonal
 
@@ -42,32 +41,143 @@ def decay_amplitude(point, old, group):
     point[:, 0].add_(old[:, 0], alpha=-group["lr"] * group["amplitude_weight_decay"])
 
 
+def _sinc_d012(x):
+    """Compute sinc(x) = sin(x)/x and its first two derivatives in FP64."""
+    small = x.abs() < 0.25
+    x2 = x * x
+    s0_t = 1.0 + x2 * (
+        -1.0 / 6.0
+        + x2
+        * (
+            1.0 / 120.0
+            + x2
+            * (
+                -1.0 / 5040.0
+                + x2
+                * (
+                    1.0 / 362880.0
+                    + x2
+                    * (
+                        -1.0 / 39916800.0
+                        + x2 * (1.0 / 6227020800.0 - x2 / 1307674368000.0)
+                    )
+                )
+            )
+        )
+    )
+    s1_t = x * (
+        -1.0 / 3.0
+        + x2
+        * (
+            1.0 / 30.0
+            + x2
+            * (
+                -1.0 / 840.0
+                + x2
+                * (
+                    1.0 / 45360.0
+                    + x2
+                    * (
+                        -1.0 / 3991680.0
+                        + x2 * (1.0 / 518918400.0 - x2 / 93405312000.0)
+                    )
+                )
+            )
+        )
+    )
+    s2_t = -1.0 / 3.0 + x2 * (
+        1.0 / 10.0
+        + x2
+        * (
+            -1.0 / 168.0
+            + x2
+            * (
+                1.0 / 6480.0
+                + x2
+                * (
+                    -1.0 / 443520.0
+                    + x2 * (1.0 / 47174400.0 - x2 / 7185024000.0)
+                )
+            )
+        )
+    )
+    safe = torch.where(small, torch.ones_like(x), x)
+    r = safe.reciprocal()
+    s0_b = safe.sin() * r
+    s1_b = (safe.cos() - s0_b) * r
+    s2_b = -s0_b - 2.0 * s1_b * r
+    return (
+        torch.where(small, s0_t, s0_b),
+        torch.where(small, s1_t, s1_b),
+        torch.where(small, s2_t, s2_b),
+    )
+
+
 def _overlap(new, old, width):
-    """Axis cross-Gram, divided columnwise by the old squared tangent lengths."""
-    freq, band, _, _ = _axis(width, old.device, old.dtype)
-    phase = (new[:, :1] - old[:, :1]) * freq
-    c, s = phase.cos(), phase.sin()
+    """Exact O(1) closed-form axis cross-Gram, divided by old squared tangent lengths."""
+    m = width // 4
+    speed = math.pi * math.sqrt((1.0 - width**-2) / 3.0)
+    alpha = (math.pi / width) / speed
 
-    def basis(z):
-        angle = z[:, 1:2]
-        a, b = angle.cos(), angle.sin()
-        value = a + band * b
-        return value, freq * value, band * a - b
+    theta = (new[:, 0].to(torch.float64) - old[:, 0].to(torch.float64)) * alpha
+    q = torch.round(theta / math.pi)
+    tr = theta - q * math.pi
+    sig = 1.0 - 2.0 * (q - 2.0 * torch.floor(q * 0.5))
 
-    # Parseval on half-bin frequencies. Only the center derivative shifts
-    # phase by pi/2, giving opposite signs on the two cross terms.
-    left, right = basis(new), basis(old)
-    phases = ((c, s, c), (-s, c, -s), (c, s, c))
-    gram = torch.stack(
-        [
-            (x * y * phases[i][j]).mean(-1)
-            for i, x in enumerate(left)
-            for j, y in enumerate(right)
-        ],
-        dim=1,
-    ).view(-1, 3, 3)
-    gram[:, :, 1].div_(right[1].square().mean(-1, keepdim=True))
-    return gram
+    mtr = m * tr
+    a0, a1_s, a2_s = _sinc_d012(mtr)
+    b0, b1, b2 = _sinc_d012(tr)
+    a1 = m * a1_s
+    m2 = float(m * m)
+    a2 = m2 * a2_s
+
+    inv_b0 = b0.reciprocal()
+    u0 = a0 * inv_b0
+    u1 = (a1 - u0 * b1) * inv_b0
+    u2 = (a2 - 2.0 * u1 * b1 - u0 * b2) * inv_b0
+
+    sm, cm = mtr.sin(), mtr.cos()
+    c3m = cm * (4.0 * cm * cm - 3.0)
+    s3m = sm * (3.0 - 4.0 * sm * sm)
+
+    h = 0.5 * sig
+    c0_p = h * cm * u0
+    c0_m = h * c3m * u0
+    ha = h * alpha
+    s1_p = ha * (m * u0 * sm - u1 * cm)
+    s1_m = ha * (3.0 * m * u0 * s3m - u1 * c3m)
+    ha2 = ha * alpha
+    c2_p = ha2 * ((m2 * u0 - u2) * cm + 2.0 * m * u1 * sm)
+    c2_m = ha2 * ((9.0 * m2 * u0 - u2) * c3m + 6.0 * m * u1 * s3m)
+
+    sn = new[:, 1].to(torch.float64)
+    so = old[:, 1].to(torch.float64)
+    an, bn = sn.cos(), sn.sin()
+    ao, bo = so.cos(), so.sin()
+    vn_p, vn_m = an + bn, an - bn
+    dn_p, dn_m = vn_m, -vn_p
+    vo_p, vo_m = ao + bo, ao - bo
+    do_p, do_m = vo_m, -vo_p
+
+    coef = -0.75 * width * width / (width * width - 1.0)
+    inv_den = (1.0 + coef * (2.0 * bo * ao)).reciprocal()
+
+    vv_s1 = vn_p * vo_p * s1_p + vn_m * vo_m * s1_m
+    g00 = vn_p * vo_p * c0_p + vn_m * vo_m * c0_m
+    g01 = vv_s1 * inv_den
+    g02 = vn_p * do_p * c0_p + vn_m * do_m * c0_m
+    g10 = -vv_s1
+    g11 = (vn_p * vo_p * c2_p + vn_m * vo_m * c2_m) * inv_den
+    g12 = -(vn_p * do_p * s1_p + vn_m * do_m * s1_m)
+    g20 = dn_p * vo_p * c0_p + dn_m * vo_m * c0_m
+    g21 = (dn_p * vo_p * s1_p + dn_m * vo_m * s1_m) * inv_den
+    g22 = dn_p * do_p * c0_p + dn_m * do_m * c0_m
+
+    return (
+        torch.stack((g00, g01, g02, g10, g11, g12, g20, g21, g22), dim=1)
+        .view(-1, 3, 3)
+        .to(old.dtype)
+    )
 
 
 def _transfer(new, old, widths, rho):
@@ -100,8 +210,8 @@ def transport(point, old, state, options, widths):
     if not (options.transport_first or options.transport_second):
         return
     rho = math.sqrt(widths[0] / (3 * len(old)))
-    # Bound spectral temporaries while avoiding tiny chunks for narrow grids.
-    chunk = max(1, 65536 // max(widths))
+    # _overlap is O(1) per atom with no [chunk, n/2] spectral tensors.
+    chunk = 65536
     with torch.autocast(device_type=point.device.type, enabled=False):
         for start in range(0, len(old), chunk):
             rows = slice(start, start + chunk)
