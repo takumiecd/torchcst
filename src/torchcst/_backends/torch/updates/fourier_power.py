@@ -5,9 +5,11 @@ import torch
 from .fourier_metric import bias_correction
 
 
-def diagonal(p, n):
+def diagonal(p, n, n_in=None):
     # Signed second frequency moment / unsigned moment for the two half bands.
     coef = -0.75 * n * n / (n * n - 1)
+    m = n if n_in is None else n_in
+    coef_in = -0.75 * m * m / (m * m - 1)
     a2 = p[:, 0].square()
     out, inp = p[:, 2], p[:, 4]
     return torch.stack(
@@ -15,7 +17,7 @@ def diagonal(p, n):
             torch.ones_like(a2),
             a2 * (1 + coef * (2 * out).sin()),
             a2,
-            a2 * (1 + coef * (2 * inp).sin()),
+            a2 * (1 + coef_in * (2 * inp).sin()),
             a2,
         ),
         dim=1,

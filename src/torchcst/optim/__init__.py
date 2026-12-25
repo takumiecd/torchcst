@@ -1,8 +1,16 @@
 """CST coordinate policies around standard PyTorch optimizers."""
 
 from .adamw import CSTAdamW
+from .moments import CSTAdam, CSTRMSprop
 from .optimizer import CSTOptimizer
 from .split_fourier import SplitFourierAdam
 from .state import OptimizerStateAdapter
 
-__all__ = ["CSTAdamW", "CSTOptimizer", "OptimizerStateAdapter", "SplitFourierAdam"]
+__all__ = [
+    "CSTAdam",
+    "CSTAdamW",
+    "CSTOptimizer",
+    "CSTRMSprop",
+    "OptimizerStateAdapter",
+    "SplitFourierAdam",
+]

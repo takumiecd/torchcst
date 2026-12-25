@@ -71,6 +71,35 @@ the optimizer state.
 Restore with the same direction. Older checkpoints without a direction use power.
 See the [derivation and long-run comparison](docs/research-history/split-fourier-current-20261223.md).
 
+### Model-wide optimizers for Split Fourier
+
+Choose one optimizer for a model with square or rectangular Split Fourier
+layers. Ordinary parameters use the corresponding PyTorch optimizer. Other CST
+kernels keep their coordinate policy. No Q/K pairing is required.
+
+~~~python
+from torchcst import CSTAdam, CSTAdamW, CSTRMSprop
+
+def make_optimizer(model, kind):
+    opts = dict(model=model, lr=1e-3, movement_penalty=1.0, transport_second=False)
+    if kind == "adam":
+        return CSTAdam(model.parameters(), transport_first=True, **opts)
+    if kind == "adamw":
+        return CSTAdamW(model.parameters(), amplitude_weight_decay=0.01, **opts)
+    if kind == "hybrid":
+        return CSTAdamW(model.parameters(), amplitude_weight_decay=0.01,
+                        direction="gradient", **opts)
+    if kind == "rmsprop":
+        return CSTRMSprop(model.parameters(), alpha=0.99, **opts)
+    raise ValueError(kind)
+~~~
+
+Adam and AdamW default to `direction="momentum"`, `transport_first=True`
+and `transport_second=False`. The hybrid uses the current gradient for direction
+and matches the regularized Adam step length per table. RMSprop uses the current
+gradient directly. All three keep accumulating second moments. See the
+[update equations, defaults and checkpoint requirements](docs/cst-optimizer.md#split-fourier).
+
 ## Training with a standard optimizer
 
 This complete CPU example maps 16 input features to 8 output features and takes
