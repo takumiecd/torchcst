@@ -14,19 +14,21 @@ namespace torchcst {
 namespace split_fourier {
 
 // =============================================================================
-// Exact Orthonormal Half-Bin Fourier Transform U_n and U_n^T
+// Exact Orthonormal Half-Bin Fourier Transform U_n and U_n^T (v3 Fused Epilogue)
 // =============================================================================
 // Mathematical contract (M = N / 2, omega_k = (2*k + 1) * pi / N, N even >= 4):
 //
-//   Forward (spatial_to_spectral): x_hat = x @ U_N^T
+//   Forward (spatial_to_spectral / half_bin_fwd): x_hat = x @ U_N^T
 //     x_hat[b, 2*k]     = sqrt(2/N) * sum_{j=0}^{N-1} x[b, j] * cos(omega_k * j)
 //     x_hat[b, 2*k + 1] = sqrt(2/N) * sum_{j=0}^{N-1} x[b, j] * sin(omega_k * j)
+//     Supports FP32/BF16/FP16 input x AND fused FP32 or BF16 output epilogue x_hat!
 //
-//   Inverse (spectral_to_spatial): y = x_hat @ U_N
+//   Inverse (spectral_to_spatial / half_bin_inv): y = x_hat @ U_N
 //     y[b, j] = sqrt(2/N) * sum_{k=0}^{M-1} (x_hat[b, 2*k] * cos(omega_k * j)
 //                                          + x_hat[b, 2*k + 1] * sin(omega_k * j))
+//     Supports FP32 or BF16 input x_hat AND fused FP32/BF16/FP16 output y!
 //
-//   Weight transforms:
+//   2D Weight transforms (square or rectangular [no, ni], fused FP32 or BF16 out):
 //     spectral_weight_to_spatial: W      = U_{no}^T @ W_hat @ U_{ni}
 //     spatial_weight_to_spectral: dW_hat = U_{no}   @ dW    @ U_{ni}^T
 //
@@ -56,9 +58,76 @@ __device__ __forceinline__ float load_as_float(const T* ptr) {
     return static_cast<float>(*ptr);
 }
 
+template <>
+__device__ __forceinline__ float load_as_float<at::BFloat16>(const at::BFloat16* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    return __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(ptr));
+#else
+    return static_cast<float>(*ptr);
+#endif
+}
+
 template <typename T>
 __device__ __forceinline__ void store_from_float(T* ptr, float v) {
     *ptr = static_cast<T>(v);
+}
+
+template <>
+__device__ __forceinline__ void store_from_float<at::BFloat16>(at::BFloat16* ptr, float v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    *reinterpret_cast<__nv_bfloat16*>(ptr) = __float2bfloat16_rn(v);
+#else
+    *ptr = static_cast<at::BFloat16>(v);
+#endif
+}
+
+template <typename T>
+__device__ __forceinline__ float2 load_pair_as_float2(const T* row_ptr, int k) {
+    return make_float2(
+        load_as_float(row_ptr + 2 * k),
+        load_as_float(row_ptr + 2 * k + 1));
+}
+
+template <>
+__device__ __forceinline__ float2 load_pair_as_float2<float>(const float* row_ptr, int k) {
+    return reinterpret_cast<const float2*>(row_ptr)[k];
+}
+
+template <>
+__device__ __forceinline__ float2 load_pair_as_float2<at::BFloat16>(
+    const at::BFloat16* row_ptr, int k) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    __nv_bfloat162 v = reinterpret_cast<const __nv_bfloat162*>(row_ptr)[k];
+    return __bfloat1622float2(v);
+#else
+    return make_float2(
+        static_cast<float>(row_ptr[2 * k]),
+        static_cast<float>(row_ptr[2 * k + 1]));
+#endif
+}
+
+template <typename T>
+__device__ __forceinline__ void store_pair_from_float2(
+    T* row_ptr, int k, float v0, float v1) {
+    store_from_float(row_ptr + 2 * k, v0);
+    store_from_float(row_ptr + 2 * k + 1, v1);
+}
+
+template <>
+__device__ __forceinline__ void store_pair_from_float2<float>(
+    float* row_ptr, int k, float v0, float v1) {
+    reinterpret_cast<float2*>(row_ptr)[k] = make_float2(v0, v1);
+}
+
+template <>
+__device__ __forceinline__ void store_pair_from_float2<at::BFloat16>(
+    at::BFloat16* row_ptr, int k, float v0, float v1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    reinterpret_cast<__nv_bfloat162*>(row_ptr)[k] = __floats2bfloat162_rn(v0, v1);
+#else
+    row_ptr[2 * k] = static_cast<at::BFloat16>(v0);
+    row_ptr[2 * k + 1] = static_cast<at::BFloat16>(v1);
+#endif
 }
 
 // -----------------------------------------------------------------------------
@@ -111,25 +180,17 @@ __device__ __forceinline__ void local_fft_dif(float vr[R], float vi[R]) {
         vr[0] = u0r; vi[0] = u0i;
         vr[1] = d0r; vi[1] = d0i;
     } else if constexpr (R == 4) {
-        // Stage 1 (half = 2): pair (0,2) tw=1, pair (1,3) tw=i*Sign
         float a0r = vr[0] + vr[2], a0i = vi[0] + vi[2];
         float a2r = vr[0] - vr[2], a2i = vi[0] - vi[2];
         float a1r = vr[1] + vr[3], a1i = vi[1] + vi[3];
         float d1r = vr[1] - vr[3], d1i = vi[1] - vi[3];
-        // Multiply (d1r + i*d1i) by (i * Sign) => (-Sign*d1i, +Sign*d1r)
         float a3r = static_cast<float>(-Sign) * d1i;
         float a3i = static_cast<float>(Sign) * d1r;
-        // Stage 2 (half = 1): pairs (0,1) and (2,3)
         vr[0] = a0r + a1r; vi[0] = a0i + a1i;
         vr[1] = a0r - a1r; vi[1] = a0i - a1i;
         vr[2] = a2r + a3r; vi[2] = a2i + a3i;
         vr[3] = a2r - a3r; vi[3] = a2i - a3i;
     } else if constexpr (R == 8) {
-        // Stage 1 (half = 4):
-        //   t=0 (0,4): tw = 1
-        //   t=1 (1,5): tw = (1 + i*Sign) * inv_sqrt2
-        //   t=2 (2,6): tw = i*Sign
-        //   t=3 (3,7): tw = (-1 + i*Sign) * inv_sqrt2
         float b0r = vr[0] + vr[4], b0i = vi[0] + vi[4];
         float b4r = vr[0] - vr[4], b4i = vi[0] - vi[4];
 
@@ -148,7 +209,6 @@ __device__ __forceinline__ void local_fft_dif(float vr[R], float vi[R]) {
         float b7r = kInvSqrt2F * (-d3r - static_cast<float>(Sign) * d3i);
         float b7i = kInvSqrt2F * (static_cast<float>(Sign) * d3r - d3i);
 
-        // Stage 2 (half = 2) on (0..3) and (4..7):
         float c0r = b0r + b2r, c0i = b0i + b2i;
         float c2r = b0r - b2r, c2i = b0i - b2i;
         float c1r = b1r + b3r, c1i = b1i + b3i;
@@ -163,7 +223,6 @@ __device__ __forceinline__ void local_fft_dif(float vr[R], float vi[R]) {
         float c7r = static_cast<float>(-Sign) * e5i;
         float c7i = static_cast<float>(Sign) * e5r;
 
-        // Stage 3 (half = 1):
         vr[0] = c0r + c1r; vi[0] = c0i + c1i;
         vr[1] = c0r - c1r; vi[1] = c0i - c1i;
         vr[2] = c2r + c3r; vi[2] = c2i + c3i;
@@ -176,16 +235,12 @@ __device__ __forceinline__ void local_fft_dif(float vr[R], float vi[R]) {
 }
 
 // 100% register + warp-shuffle Cooley-Tukey length-(R*32) FFT for R in {2, 4, 8}.
-// Input: lane j0 in [0, 31] holds vr[q], vi[q] = a[q * 32 + j0] for q = 0..R-1.
-// Output: lane j0 holds vr[q], vi[q] = X[bitrev<5>(j0) * R + bitrev<LogR>(q)].
 template <int R, int LogR, int Sign>
 __device__ __forceinline__ void warp_radix_r_32_fft(
     float vr[R], float vi[R], int j0) {
     constexpr int M = R * 32;
-    // 1. In-register length-R DIF FFT across q = 0..R-1.
     local_fft_dif<R, Sign>(vr, vi);
 
-    // 2. Inter-stage twiddle W_M^{Sign * m1 * j0}, where m1 = bitrev<LogR>(q).
 #pragma unroll
     for (int q = 1; q < R; ++q) {
         int m1 = bitrev<LogR>(q);
@@ -200,8 +255,6 @@ __device__ __forceinline__ void warp_radix_r_32_fft(
         vi[q] = ti;
     }
 
-    // 3. Length-32 warp-shuffle DIF FFT across j0 = 0..31 for all R tracks,
-    // sharing twiddle trig computation across all R elements.
 #pragma unroll
     for (int half = 16; half >= 1; half >>= 1) {
         bool is_upper = ((j0 & half) == 0);
@@ -236,9 +289,9 @@ __device__ __forceinline__ void warp_radix_r_32_fft(
 // Row-wise Fused Power-of-2 Kernels: N in {8, 16, 32, 64} (Zero SMEM!)
 // =============================================================================
 
-template <typename InT, int N, int LogM>
+template <typename InT, typename OutT, int N, int LogM>
 __global__ void half_bin_fwd_subwarp_kernel(
-    const InT* __restrict__ x, float* __restrict__ x_hat, int64_t B) {
+    const InT* __restrict__ x, OutT* __restrict__ x_hat, int64_t B) {
     constexpr int M = N / 2;
     constexpr int kRowsPerBlock = 128 / M;
     int tid = threadIdx.x;
@@ -273,15 +326,14 @@ __global__ void half_bin_fwd_subwarp_kernel(
             k = 2 * (M - 1 - m) + 1;
             yi = -yi;
         }
-        float* out_row = x_hat + row * N;
-        out_row[2 * k] = yr;
-        out_row[2 * k + 1] = yi;
+        OutT* out_row = x_hat + row * N;
+        store_pair_from_float2<OutT>(out_row, k, yr, yi);
     }
 }
 
-template <typename OutT, int N, int LogM>
+template <typename InT, typename OutT, int N, int LogM>
 __global__ void half_bin_inv_subwarp_kernel(
-    const float* __restrict__ x_hat, OutT* __restrict__ y, int64_t B) {
+    const InT* __restrict__ x_hat, OutT* __restrict__ y, int64_t B) {
     constexpr int M = N / 2;
     constexpr int kRowsPerBlock = 128 / M;
     int tid = threadIdx.x;
@@ -292,15 +344,17 @@ __global__ void half_bin_inv_subwarp_kernel(
 
     float re = 0.0f, im = 0.0f;
     if (valid) {
-        const float* in_row = x_hat + row * N;
+        const InT* in_row = x_hat + row * N;
         if (j < (M >> 1)) {
             int k = 2 * j;
-            re = in_row[2 * k];
-            im = in_row[2 * k + 1];
+            float2 pair = load_pair_as_float2<InT>(in_row, k);
+            re = pair.x;
+            im = pair.y;
         } else {
             int k = 2 * (M - 1 - j) + 1;
-            re = in_row[2 * k];
-            im = -in_row[2 * k + 1];
+            float2 pair = load_pair_as_float2<InT>(in_row, k);
+            re = pair.x;
+            im = -pair.y;
         }
     }
 
@@ -324,9 +378,9 @@ __global__ void half_bin_inv_subwarp_kernel(
 // Row-wise Fused Power-of-2 Kernels: N in {128, 256} (1 warp/row, Zero SMEM!)
 // =============================================================================
 
-template <typename InT, int N, int R, int LogR>
+template <typename InT, typename OutT, int N, int R, int LogR>
 __global__ void half_bin_fwd_warp_reg_kernel(
-    const InT* __restrict__ x, float* __restrict__ x_hat, int64_t B) {
+    const InT* __restrict__ x, OutT* __restrict__ x_hat, int64_t B) {
     constexpr int M = N / 2;
     static_assert(M == R * 32, "M must equal R * 32");
     int tid = threadIdx.x;
@@ -362,7 +416,7 @@ __global__ void half_bin_fwd_warp_reg_kernel(
     if (valid) {
         int m0 = bitrev<5>(j0);
         float scale = sqrtf(2.0f / static_cast<float>(N));
-        float* out_row = x_hat + row * N;
+        OutT* out_row = x_hat + row * N;
 #pragma unroll
         for (int q = 0; q < R; ++q) {
             int m1 = bitrev<LogR>(q);
@@ -376,15 +430,14 @@ __global__ void half_bin_fwd_warp_reg_kernel(
                 k = 2 * (M - 1 - m) + 1;
                 yi = -yi;
             }
-            out_row[2 * k] = yr;
-            out_row[2 * k + 1] = yi;
+            store_pair_from_float2<OutT>(out_row, k, yr, yi);
         }
     }
 }
 
-template <typename OutT, int N, int R, int LogR>
+template <typename InT, typename OutT, int N, int R, int LogR>
 __global__ void half_bin_inv_warp_reg_kernel(
-    const float* __restrict__ x_hat, OutT* __restrict__ y, int64_t B) {
+    const InT* __restrict__ x_hat, OutT* __restrict__ y, int64_t B) {
     constexpr int M = N / 2;
     static_assert(M == R * 32, "M must equal R * 32");
     int tid = threadIdx.x;
@@ -395,18 +448,20 @@ __global__ void half_bin_inv_warp_reg_kernel(
 
     float vr[R], vi[R];
     if (valid) {
-        const float* in_row = x_hat + row * N;
+        const InT* in_row = x_hat + row * N;
 #pragma unroll
         for (int q = 0; q < R; ++q) {
             int idx = q * 32 + j0;
             if (idx < (M >> 1)) {
                 int k = 2 * idx;
-                vr[q] = in_row[2 * k];
-                vi[q] = in_row[2 * k + 1];
+                float2 pair = load_pair_as_float2<InT>(in_row, k);
+                vr[q] = pair.x;
+                vi[q] = pair.y;
             } else {
                 int k = 2 * (M - 1 - idx) + 1;
-                vr[q] = in_row[2 * k];
-                vi[q] = -in_row[2 * k + 1];
+                float2 pair = load_pair_as_float2<InT>(in_row, k);
+                vr[q] = pair.x;
+                vi[q] = -pair.y;
             }
         }
     } else {
@@ -441,15 +496,10 @@ __global__ void half_bin_inv_warp_reg_kernel(
 // =============================================================================
 // Row-wise Fused Power-of-2 Kernels: N in {512, 1024} (Coalesced SMEM 2-Step)
 // =============================================================================
-// 1 CTA (128 threads = 4 warps) per row.
-// Total SMEM: 2.1 KiB for N=512, 4.2 KiB for N=1024.
-// Both global reads and global writes are 100% contiguous and coalesced, with
-// bank-conflict-free SoA SMEM layouts (stride-33 for 2D phase, XOR involution
-// k ^ (k >> 5) for final coalesce phase).
 
-template <typename InT, int N, int R, int LogR>
+template <typename InT, typename OutT, int N, int R, int LogR>
 __global__ void half_bin_fwd_smem_kernel(
-    const InT* __restrict__ x, float* __restrict__ x_hat, int64_t B) {
+    const InT* __restrict__ x, OutT* __restrict__ x_hat, int64_t B) {
     constexpr int M = N / 2;
     constexpr int kThreads = 128;
     constexpr int kIter = R / 4;
@@ -464,7 +514,6 @@ __global__ void half_bin_fwd_smem_kernel(
     int tid = threadIdx.x;
     const InT* x_row = x + row * N;
 
-    // Phase 1: 100% coalesced load + pre-twiddle e^{+i * pi * idx / N}.
     for (int idx = tid; idx < M; idx += kThreads) {
         float x0 = load_as_float(x_row + idx);
         float x1 = load_as_float(x_row + idx + M);
@@ -478,7 +527,6 @@ __global__ void half_bin_fwd_smem_kernel(
     }
     __syncthreads();
 
-    // Phase 2: 32 length-R DIF FFTs along j1 + inter-stage twiddle W_M^{+m1 * j0}.
     int sw_id = tid / R;
     int j1 = tid & (R - 1);
     constexpr int kNumSw = kThreads / R;
@@ -502,7 +550,6 @@ __global__ void half_bin_fwd_smem_kernel(
     }
     __syncthreads();
 
-    // Phase 3: R length-32 DIF FFTs along j0, holding outputs in registers.
     int warp_id = tid >> 5;
     int j0 = tid & 31;
     float res_re[kIter], res_im[kIter];
@@ -517,8 +564,6 @@ __global__ void half_bin_fwd_smem_kernel(
     }
     __syncthreads();
 
-    // Phase 4: Bank-conflict-free XOR scatter into repurposed SMEM, then
-    // 100% coalesced float2 stores to x_hat.
     int m0 = bitrev<5>(j0);
 #pragma unroll
     for (int it = 0; it < kIter; ++it) {
@@ -540,16 +585,16 @@ __global__ void half_bin_fwd_smem_kernel(
     __syncthreads();
 
     float scale = sqrtf(2.0f / static_cast<float>(N));
-    float2* out_row_f2 = reinterpret_cast<float2*>(x_hat + row * N);
+    OutT* out_row = x_hat + row * N;
     for (int k = tid; k < M; k += kThreads) {
         int sidx = k ^ (k >> 5);
-        out_row_f2[k] = make_float2(scale * s_re[sidx], scale * s_im[sidx]);
+        store_pair_from_float2<OutT>(out_row, k, scale * s_re[sidx], scale * s_im[sidx]);
     }
 }
 
-template <typename OutT, int N, int R, int LogR>
+template <typename InT, typename OutT, int N, int R, int LogR>
 __global__ void half_bin_inv_smem_kernel(
-    const float* __restrict__ x_hat, OutT* __restrict__ y, int64_t B) {
+    const InT* __restrict__ x_hat, OutT* __restrict__ y, int64_t B) {
     constexpr int M = N / 2;
     constexpr int kThreads = 128;
     constexpr int kIter = R / 4;
@@ -562,11 +607,10 @@ __global__ void half_bin_inv_smem_kernel(
     __shared__ float s_im[R * 33];
 
     int tid = threadIdx.x;
-    const float2* in_row_f2 = reinterpret_cast<const float2*>(x_hat + row * N);
+    const InT* in_row = x_hat + row * N;
 
-    // Phase 1: 100% coalesced float2 load from x_hat, mapping k -> A[idx].
     for (int k = tid; k < M; k += kThreads) {
-        float2 pair = in_row_f2[k];
+        float2 pair = load_pair_as_float2<InT>(in_row, k);
         int idx;
         if ((k & 1) == 0) {
             idx = k >> 1;
@@ -581,7 +625,6 @@ __global__ void half_bin_inv_smem_kernel(
     }
     __syncthreads();
 
-    // Phase 2: 32 length-R inverse DIF FFTs along j1 + twiddle W_M^{-m1 * j0}.
     int sw_id = tid / R;
     int j1 = tid & (R - 1);
     constexpr int kNumSw = kThreads / R;
@@ -605,7 +648,6 @@ __global__ void half_bin_inv_smem_kernel(
     }
     __syncthreads();
 
-    // Phase 3: R length-32 inverse DIF FFTs along j0 into registers.
     int warp_id = tid >> 5;
     int j0 = tid & 31;
     float res_re[kIter], res_im[kIter];
@@ -620,8 +662,6 @@ __global__ void half_bin_inv_smem_kernel(
     }
     __syncthreads();
 
-    // Phase 4: Bank-conflict-free XOR scatter by out_j, then coalesced
-    // post-twiddle e^{-i * pi * idx / N} + store to y[idx], y[idx + M].
     int m0 = bitrev<5>(j0);
 #pragma unroll
     for (int it = 0; it < kIter; ++it) {
@@ -651,16 +691,15 @@ __global__ void half_bin_inv_smem_kernel(
 
 // =============================================================================
 // Direct Transpose-Fused Column Transform Kernels (Zero tmp.t().contiguous()!)
-// Transforms every column of [no, ni] contiguous FP32 in-place-safe SMEM tiles.
+// Transforms every column of [no, ni] in FP32 SMEM with fused FP32/BF16 epilogue.
 // =============================================================================
 
-// Sub-warp column transform for no in {8, 16, 32, 64} (TileC = 32, stride 33).
-template <int No, int LogM, bool Forward>
+template <typename OutT, int No, int LogM, bool Forward>
 __global__ void half_bin_col_subwarp_kernel(
-    const float* __restrict__ in, float* __restrict__ out, int64_t ni) {
+    const float* __restrict__ in, OutT* __restrict__ out, int64_t ni) {
     constexpr int M = No / 2;
     constexpr int kTileC = 32;
-    constexpr int kStride = 33;  // odd => zero bank conflicts along both rows & cols
+    constexpr int kStride = 33;
     constexpr int kThreads = 128;
 
     __shared__ float tile[No * kStride];
@@ -668,7 +707,6 @@ __global__ void half_bin_col_subwarp_kernel(
     int tid = threadIdx.x;
     int64_t c_base = static_cast<int64_t>(blockIdx.x) * kTileC;
 
-    // 100% coalesced load of [No, kTileC] tile.
     int col_load = tid & 31;
     int64_t gc = c_base + col_load;
     for (int r = tid >> 5; r < No; r += (kThreads >> 5)) {
@@ -676,7 +714,6 @@ __global__ void half_bin_col_subwarp_kernel(
     }
     __syncthreads();
 
-    // Transform each column in the tile using sub-warps of length M.
     int sw_id = tid / M;
     int j = tid & (M - 1);
     constexpr int kNumSw = kThreads / M;
@@ -735,23 +772,18 @@ __global__ void half_bin_col_subwarp_kernel(
     }
     __syncthreads();
 
-    // 100% coalesced store of [No, kTileC] tile.
     if (gc < ni) {
         for (int r = tid >> 5; r < No; r += (kThreads >> 5)) {
-            out[static_cast<int64_t>(r) * ni + gc] = tile[r * kStride + col_load];
+            store_from_float(out + static_cast<int64_t>(r) * ni + gc, tile[r * kStride + col_load]);
         }
     }
 }
 
-// Warp-register column transform for no in {128, 256, 512}:
-//   - no=128: R=2, TileC=32, stride=33 (16.5 KiB SMEM)
-//   - no=256: R=4, TileC=32, stride=33 (33.0 KiB SMEM)
-//   - no=512: R=8, TileC=16, stride=17 (34.8 KiB SMEM)
-template <int No, int R, int LogR, int TileC, bool Forward>
+template <typename OutT, int No, int R, int LogR, int TileC, bool Forward>
 __global__ void half_bin_col_warp_reg_kernel(
-    const float* __restrict__ in, float* __restrict__ out, int64_t ni) {
+    const float* __restrict__ in, OutT* __restrict__ out, int64_t ni) {
     constexpr int M = No / 2;
-    constexpr int kStride = TileC + 1;  // odd => zero bank conflicts
+    constexpr int kStride = TileC + 1;
     constexpr int kThreads = 128;
     static_assert(M == R * 32, "M must equal R * 32");
     static_assert(TileC == 16 || TileC == 32, "TileC must be 16 or 32");
@@ -761,7 +793,6 @@ __global__ void half_bin_col_warp_reg_kernel(
     int tid = threadIdx.x;
     int64_t c_base = static_cast<int64_t>(blockIdx.x) * TileC;
 
-    // 100% coalesced load.
     int col_load = tid & (TileC - 1);
     int row_init = tid / TileC;
     constexpr int kRowStep = kThreads / TileC;
@@ -771,7 +802,6 @@ __global__ void half_bin_col_warp_reg_kernel(
     }
     __syncthreads();
 
-    // 4 warps transform TileC columns (1 full warp per column, 100% in registers).
     int warp_id = tid >> 5;
     int j0 = tid & 31;
     int m0 = bitrev<5>(j0);
@@ -842,19 +872,16 @@ __global__ void half_bin_col_warp_reg_kernel(
     }
     __syncthreads();
 
-    // 100% coalesced store.
     if (gc < ni) {
         for (int r = row_init; r < No; r += kRowStep) {
-            out[static_cast<int64_t>(r) * ni + gc] = tile[r * kStride + col_load];
+            store_from_float(out + static_cast<int64_t>(r) * ni + gc, tile[r * kStride + col_load]);
         }
     }
 }
 
-// Column transform for no = 1024 (M = 512, TileC = 8 => 32B sector coalesced,
-// total static SMEM = 36,864 + 4,224 = 41,088 bytes < 48 KiB).
-template <bool Forward>
+template <typename OutT, bool Forward>
 __global__ void half_bin_col_n1024_kernel(
-    const float* __restrict__ in, float* __restrict__ out, int64_t ni) {
+    const float* __restrict__ in, OutT* __restrict__ out, int64_t ni) {
     constexpr int No = 1024;
     constexpr int M = 512;
     constexpr int R = 16;
@@ -870,7 +897,6 @@ __global__ void half_bin_col_n1024_kernel(
     int tid = threadIdx.x;
     int64_t c_base = static_cast<int64_t>(blockIdx.x) * kTileC;
 
-    // Coalesced load of [1024, 8] (8 floats = 1 exact 32-byte GPU sector).
     int col_load = tid & 7;
     int row_init = tid >> 3;
     int64_t gc = c_base + col_load;
@@ -889,7 +915,6 @@ __global__ void half_bin_col_n1024_kernel(
     for (int c = 0; c < kTileC; ++c) {
         if (c_base + c >= ni) break;
 
-        // Phase 1: Column -> s_re/s_im with pre-twiddle (fwd) or unpack (inv).
         if constexpr (Forward) {
             for (int idx = tid; idx < M; idx += kThreads) {
                 float x0 = tile[idx * kStride + c];
@@ -921,7 +946,6 @@ __global__ void half_bin_col_n1024_kernel(
         }
         __syncthreads();
 
-        // Phase 2: 32 length-16 DIF FFTs along j1 + twiddle W_512^{Sign * m1 * r0}.
         for (int r0 = sw_id; r0 < 32; r0 += (kThreads >> 4)) {
             float re = s_re[j1 * 33 + r0];
             float im = s_im[j1 * 33 + r0];
@@ -943,7 +967,6 @@ __global__ void half_bin_col_n1024_kernel(
         }
         __syncthreads();
 
-        // Phase 3: 16 length-32 DIF FFTs along j0 -> write back directly to tile[*][c].
 #pragma unroll
         for (int it = 0; it < 4; ++it) {
             int m1 = warp_id + it * 4;
@@ -974,18 +997,16 @@ __global__ void half_bin_col_n1024_kernel(
         __syncthreads();
     }
 
-    // Coalesced store of [1024, 8].
     if (gc < ni) {
         for (int r = row_init; r < No; r += (kThreads >> 3)) {
-            out[static_cast<int64_t>(r) * ni + gc] = tile[r * kStride + col_load];
+            store_from_float(out + static_cast<int64_t>(r) * ni + gc, tile[r * kStride + col_load]);
         }
     }
 }
 
 // =============================================================================
-// General-N Fallback Pre/Post Twiddle Kernels (for non-pow2 N or N > 1024)
-// Uses the exact same length-M = N/2 complex reduction via at::fft_ifft / fft_fft
-// with norm="ortho" (scale = 1/sqrt(M) = sqrt(2/N)), ZERO host syncs!
+// General-N Fallback Pre/Post Twiddle Kernels (non-pow2 N or N > 1024)
+// Supports fused FP32 or BF16 output epilogue!
 // =============================================================================
 
 template <typename InT>
@@ -1006,8 +1027,9 @@ __global__ void half_bin_fallback_fwd_pack_kernel(
     z[idx] = make_float2(fmaf(x0, c, -x1 * s), fmaf(x0, s, x1 * c));
 }
 
-static __global__ void half_bin_fallback_fwd_unpack_kernel(
-    const float2* __restrict__ A, float* __restrict__ x_hat, int64_t B, int64_t N) {
+template <typename OutT>
+__global__ void half_bin_fallback_fwd_unpack_kernel(
+    const float2* __restrict__ A, OutT* __restrict__ x_hat, int64_t B, int64_t N) {
     int64_t M = N >> 1;
     int64_t half_ceil = (M + 1) >> 1;
     int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1023,13 +1045,13 @@ static __global__ void half_bin_fallback_fwd_unpack_kernel(
         k = 2 * (M - 1 - m) + 1;
         v.y = -v.y;
     }
-    float* out_row = x_hat + b * N;
-    out_row[2 * k] = v.x;
-    out_row[2 * k + 1] = v.y;
+    OutT* out_row = x_hat + b * N;
+    store_pair_from_float2<OutT>(out_row, static_cast<int>(k), v.x, v.y);
 }
 
-static __global__ void half_bin_fallback_inv_pack_kernel(
-    const float* __restrict__ x_hat, float2* __restrict__ A, int64_t B, int64_t N) {
+template <typename InT>
+__global__ void half_bin_fallback_inv_pack_kernel(
+    const InT* __restrict__ x_hat, float2* __restrict__ A, int64_t B, int64_t N) {
     int64_t M = N >> 1;
     int64_t half_ceil = (M + 1) >> 1;
     int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1037,13 +1059,14 @@ static __global__ void half_bin_fallback_inv_pack_kernel(
     if (idx >= total) return;
     int64_t b = idx / M;
     int64_t m = idx - b * M;
-    const float* in_row = x_hat + b * N;
+    const InT* in_row = x_hat + b * N;
     if (m < half_ceil) {
         int64_t k = 2 * m;
-        A[idx] = make_float2(in_row[2 * k], in_row[2 * k + 1]);
+        A[idx] = load_pair_as_float2<InT>(in_row, static_cast<int>(k));
     } else {
         int64_t k = 2 * (M - 1 - m) + 1;
-        A[idx] = make_float2(in_row[2 * k], -in_row[2 * k + 1]);
+        float2 pair = load_pair_as_float2<InT>(in_row, static_cast<int>(k));
+        A[idx] = make_float2(pair.x, -pair.y);
     }
 }
 
@@ -1067,7 +1090,6 @@ __global__ void half_bin_fallback_inv_unpack_kernel(
     store_from_float(y_row + j + M, y1);
 }
 
-// Column-wise fallback pack/unpack along dim 0 of [no, ni] (zero transpose!).
 static __global__ void half_bin_fallback_col_fwd_pack_kernel(
     const float* __restrict__ in, float2* __restrict__ z, int64_t no, int64_t ni) {
     int64_t M = no >> 1;
@@ -1084,8 +1106,9 @@ static __global__ void half_bin_fallback_col_fwd_pack_kernel(
     z[idx] = make_float2(fmaf(x0, c, -x1 * s), fmaf(x0, s, x1 * c));
 }
 
-static __global__ void half_bin_fallback_col_fwd_unpack_kernel(
-    const float2* __restrict__ A, float* __restrict__ out, int64_t no, int64_t ni) {
+template <typename OutT>
+__global__ void half_bin_fallback_col_fwd_unpack_kernel(
+    const float2* __restrict__ A, OutT* __restrict__ out, int64_t no, int64_t ni) {
     int64_t M = no >> 1;
     int64_t half_ceil = (M + 1) >> 1;
     int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1101,8 +1124,8 @@ static __global__ void half_bin_fallback_col_fwd_unpack_kernel(
         k = 2 * (M - 1 - m) + 1;
         v.y = -v.y;
     }
-    out[(2 * k) * ni + col] = v.x;
-    out[(2 * k + 1) * ni + col] = v.y;
+    store_from_float(out + (2 * k) * ni + col, v.x);
+    store_from_float(out + (2 * k + 1) * ni + col, v.y);
 }
 
 static __global__ void half_bin_fallback_col_inv_pack_kernel(
@@ -1123,8 +1146,9 @@ static __global__ void half_bin_fallback_col_inv_pack_kernel(
     }
 }
 
-static __global__ void half_bin_fallback_col_inv_unpack_kernel(
-    const float2* __restrict__ u, float* __restrict__ out, int64_t no, int64_t ni) {
+template <typename OutT>
+__global__ void half_bin_fallback_col_inv_unpack_kernel(
+    const float2* __restrict__ u, OutT* __restrict__ out, int64_t no, int64_t ni) {
     int64_t M = no >> 1;
     int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     int64_t total = M * ni;
@@ -1135,14 +1159,12 @@ static __global__ void half_bin_fallback_col_inv_unpack_kernel(
     float ang = static_cast<float>(-(kPi / static_cast<double>(no)) * static_cast<double>(j));
     float s, c;
     sincosf(ang, &s, &c);
-    out[j * ni + col] = fmaf(v.x, c, -v.y * s);
-    out[(j + M) * ni + col] = fmaf(v.x, s, v.y * c);
+    store_from_float(out + j * ni + col, fmaf(v.x, c, -v.y * s));
+    store_from_float(out + (j + M) * ni + col, fmaf(v.x, s, v.y * c));
 }
 
-// Helper to align ATen's current CUDA stream with an explicit cudaStream_t
-// without incurring any overhead when stream already matches.
 struct ScopedStreamBind {
-    c10::optional<at::cuda::CUDAStreamGuard> guard;
+    std::optional<at::cuda::CUDAStreamGuard> guard;
     ScopedStreamBind(c10::DeviceIndex dev_idx, cudaStream_t stream) {
         auto cur = at::cuda::getCurrentCUDAStream(dev_idx);
         if (stream != cur.stream()) {
@@ -1160,7 +1182,7 @@ inline unsigned int checked_grid_1d(int64_t blocks) {
     return static_cast<unsigned int>(blocks);
 }
 
-template <typename InT>
+template <typename InT, typename OutT>
 inline void launch_spatial_to_spectral_typed(
     const at::Tensor& x, at::Tensor& x_hat, cudaStream_t stream) {
     int64_t B = x.size(0);
@@ -1168,54 +1190,54 @@ inline void launch_spatial_to_spectral_typed(
     if (B == 0) return;
 
     const InT* x_ptr = x.data_ptr<InT>();
-    float* out_ptr = x_hat.data_ptr<float>();
+    OutT* out_ptr = x_hat.data_ptr<OutT>();
 
     switch (N) {
         case 8: {
             unsigned int blocks = checked_grid_1d((B + 31) / 32);
-            half_bin_fwd_subwarp_kernel<InT, 8, 2><<<blocks, 128, 0, stream>>>(x_ptr, out_ptr, B);
+            half_bin_fwd_subwarp_kernel<InT, OutT, 8, 2><<<blocks, 128, 0, stream>>>(x_ptr, out_ptr, B);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 16: {
             unsigned int blocks = checked_grid_1d((B + 15) / 16);
-            half_bin_fwd_subwarp_kernel<InT, 16, 3><<<blocks, 128, 0, stream>>>(x_ptr, out_ptr, B);
+            half_bin_fwd_subwarp_kernel<InT, OutT, 16, 3><<<blocks, 128, 0, stream>>>(x_ptr, out_ptr, B);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 32: {
             unsigned int blocks = checked_grid_1d((B + 7) / 8);
-            half_bin_fwd_subwarp_kernel<InT, 32, 4><<<blocks, 128, 0, stream>>>(x_ptr, out_ptr, B);
+            half_bin_fwd_subwarp_kernel<InT, OutT, 32, 4><<<blocks, 128, 0, stream>>>(x_ptr, out_ptr, B);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 64: {
             unsigned int blocks = checked_grid_1d((B + 3) / 4);
-            half_bin_fwd_subwarp_kernel<InT, 64, 5><<<blocks, 128, 0, stream>>>(x_ptr, out_ptr, B);
+            half_bin_fwd_subwarp_kernel<InT, OutT, 64, 5><<<blocks, 128, 0, stream>>>(x_ptr, out_ptr, B);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 128: {
             unsigned int blocks = checked_grid_1d((B + 3) / 4);
-            half_bin_fwd_warp_reg_kernel<InT, 128, 2, 1><<<blocks, 128, 0, stream>>>(x_ptr, out_ptr, B);
+            half_bin_fwd_warp_reg_kernel<InT, OutT, 128, 2, 1><<<blocks, 128, 0, stream>>>(x_ptr, out_ptr, B);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 256: {
             unsigned int blocks = checked_grid_1d((B + 3) / 4);
-            half_bin_fwd_warp_reg_kernel<InT, 256, 4, 2><<<blocks, 128, 0, stream>>>(x_ptr, out_ptr, B);
+            half_bin_fwd_warp_reg_kernel<InT, OutT, 256, 4, 2><<<blocks, 128, 0, stream>>>(x_ptr, out_ptr, B);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 512: {
             unsigned int blocks = checked_grid_1d(B);
-            half_bin_fwd_smem_kernel<InT, 512, 8, 3><<<blocks, 128, 0, stream>>>(x_ptr, out_ptr, B);
+            half_bin_fwd_smem_kernel<InT, OutT, 512, 8, 3><<<blocks, 128, 0, stream>>>(x_ptr, out_ptr, B);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 1024: {
             unsigned int blocks = checked_grid_1d(B);
-            half_bin_fwd_smem_kernel<InT, 1024, 16, 4><<<blocks, 128, 0, stream>>>(x_ptr, out_ptr, B);
+            half_bin_fwd_smem_kernel<InT, OutT, 1024, 16, 4><<<blocks, 128, 0, stream>>>(x_ptr, out_ptr, B);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
@@ -1228,10 +1250,9 @@ inline void launch_spatial_to_spectral_typed(
             half_bin_fallback_fwd_pack_kernel<InT><<<blocks, kThreads, 0, stream>>>(
                 x_ptr, reinterpret_cast<float2*>(z.data_ptr<c10::complex<float>>()), B, N);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
-            // Positive-exponent length-M DFT scaled by 1/sqrt(M) = sqrt(2/N).
             auto A = at::fft_ifft(
-                z, c10::nullopt, /*dim=*/-1, c10::optional<c10::string_view>("ortho"));
-            half_bin_fallback_fwd_unpack_kernel<<<blocks, kThreads, 0, stream>>>(
+                z, c10::nullopt, /*dim=*/-1, c10::optional<c10::string_view>("ortho")).contiguous();
+            half_bin_fallback_fwd_unpack_kernel<OutT><<<blocks, kThreads, 0, stream>>>(
                 reinterpret_cast<const float2*>(A.data_ptr<c10::complex<float>>()), out_ptr, B, N);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
@@ -1239,62 +1260,62 @@ inline void launch_spatial_to_spectral_typed(
     }
 }
 
-template <typename OutT>
+template <typename InT, typename OutT>
 inline void launch_spectral_to_spatial_typed(
     const at::Tensor& x_hat, at::Tensor& y, cudaStream_t stream) {
     int64_t B = x_hat.size(0);
     int64_t N = x_hat.size(1);
     if (B == 0) return;
 
-    const float* in_ptr = x_hat.data_ptr<float>();
+    const InT* in_ptr = x_hat.data_ptr<InT>();
     OutT* y_ptr = y.data_ptr<OutT>();
 
     switch (N) {
         case 8: {
             unsigned int blocks = checked_grid_1d((B + 31) / 32);
-            half_bin_inv_subwarp_kernel<OutT, 8, 2><<<blocks, 128, 0, stream>>>(in_ptr, y_ptr, B);
+            half_bin_inv_subwarp_kernel<InT, OutT, 8, 2><<<blocks, 128, 0, stream>>>(in_ptr, y_ptr, B);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 16: {
             unsigned int blocks = checked_grid_1d((B + 15) / 16);
-            half_bin_inv_subwarp_kernel<OutT, 16, 3><<<blocks, 128, 0, stream>>>(in_ptr, y_ptr, B);
+            half_bin_inv_subwarp_kernel<InT, OutT, 16, 3><<<blocks, 128, 0, stream>>>(in_ptr, y_ptr, B);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 32: {
             unsigned int blocks = checked_grid_1d((B + 7) / 8);
-            half_bin_inv_subwarp_kernel<OutT, 32, 4><<<blocks, 128, 0, stream>>>(in_ptr, y_ptr, B);
+            half_bin_inv_subwarp_kernel<InT, OutT, 32, 4><<<blocks, 128, 0, stream>>>(in_ptr, y_ptr, B);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 64: {
             unsigned int blocks = checked_grid_1d((B + 3) / 4);
-            half_bin_inv_subwarp_kernel<OutT, 64, 5><<<blocks, 128, 0, stream>>>(in_ptr, y_ptr, B);
+            half_bin_inv_subwarp_kernel<InT, OutT, 64, 5><<<blocks, 128, 0, stream>>>(in_ptr, y_ptr, B);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 128: {
             unsigned int blocks = checked_grid_1d((B + 3) / 4);
-            half_bin_inv_warp_reg_kernel<OutT, 128, 2, 1><<<blocks, 128, 0, stream>>>(in_ptr, y_ptr, B);
+            half_bin_inv_warp_reg_kernel<InT, OutT, 128, 2, 1><<<blocks, 128, 0, stream>>>(in_ptr, y_ptr, B);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 256: {
             unsigned int blocks = checked_grid_1d((B + 3) / 4);
-            half_bin_inv_warp_reg_kernel<OutT, 256, 4, 2><<<blocks, 128, 0, stream>>>(in_ptr, y_ptr, B);
+            half_bin_inv_warp_reg_kernel<InT, OutT, 256, 4, 2><<<blocks, 128, 0, stream>>>(in_ptr, y_ptr, B);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 512: {
             unsigned int blocks = checked_grid_1d(B);
-            half_bin_inv_smem_kernel<OutT, 512, 8, 3><<<blocks, 128, 0, stream>>>(in_ptr, y_ptr, B);
+            half_bin_inv_smem_kernel<InT, OutT, 512, 8, 3><<<blocks, 128, 0, stream>>>(in_ptr, y_ptr, B);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 1024: {
             unsigned int blocks = checked_grid_1d(B);
-            half_bin_inv_smem_kernel<OutT, 1024, 16, 4><<<blocks, 128, 0, stream>>>(in_ptr, y_ptr, B);
+            half_bin_inv_smem_kernel<InT, OutT, 1024, 16, 4><<<blocks, 128, 0, stream>>>(in_ptr, y_ptr, B);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
@@ -1304,12 +1325,11 @@ inline void launch_spectral_to_spatial_typed(
             auto A = at::empty({B, M}, x_hat.options().dtype(at::kComplexFloat));
             constexpr int kThreads = 256;
             unsigned int blocks = checked_grid_1d((B * M + kThreads - 1) / kThreads);
-            half_bin_fallback_inv_pack_kernel<<<blocks, kThreads, 0, stream>>>(
+            half_bin_fallback_inv_pack_kernel<InT><<<blocks, kThreads, 0, stream>>>(
                 in_ptr, reinterpret_cast<float2*>(A.data_ptr<c10::complex<float>>()), B, N);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
-            // Negative-exponent length-M DFT scaled by 1/sqrt(M) = sqrt(2/N).
             auto u = at::fft_fft(
-                A, c10::nullopt, /*dim=*/-1, c10::optional<c10::string_view>("ortho"));
+                A, c10::nullopt, /*dim=*/-1, c10::optional<c10::string_view>("ortho")).contiguous();
             half_bin_fallback_inv_unpack_kernel<OutT><<<blocks, kThreads, 0, stream>>>(
                 reinterpret_cast<const float2*>(u.data_ptr<c10::complex<float>>()), y_ptr, B, N);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1318,65 +1338,70 @@ inline void launch_spectral_to_spatial_typed(
     }
 }
 
-template <bool Forward>
-inline void launch_col_half_bin_fp32(
+template <bool Forward, typename OutT>
+inline void launch_col_half_bin_typed(
     const at::Tensor& in, at::Tensor& out, cudaStream_t stream) {
     int64_t no = in.size(0);
     int64_t ni = in.size(1);
     if (no == 0 || ni == 0) return;
 
     const float* in_ptr = in.data_ptr<float>();
-    float* out_ptr = out.data_ptr<float>();
+    OutT* out_ptr = out.data_ptr<OutT>();
 
     switch (no) {
         case 8: {
             unsigned int blocks = checked_grid_1d((ni + 31) / 32);
-            half_bin_col_subwarp_kernel<8, 2, Forward><<<blocks, 128, 0, stream>>>(in_ptr, out_ptr, ni);
+            half_bin_col_subwarp_kernel<OutT, 8, 2, Forward><<<blocks, 128, 0, stream>>>(
+                in_ptr, out_ptr, ni);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 16: {
             unsigned int blocks = checked_grid_1d((ni + 31) / 32);
-            half_bin_col_subwarp_kernel<16, 3, Forward><<<blocks, 128, 0, stream>>>(in_ptr, out_ptr, ni);
+            half_bin_col_subwarp_kernel<OutT, 16, 3, Forward><<<blocks, 128, 0, stream>>>(
+                in_ptr, out_ptr, ni);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 32: {
             unsigned int blocks = checked_grid_1d((ni + 31) / 32);
-            half_bin_col_subwarp_kernel<32, 4, Forward><<<blocks, 128, 0, stream>>>(in_ptr, out_ptr, ni);
+            half_bin_col_subwarp_kernel<OutT, 32, 4, Forward><<<blocks, 128, 0, stream>>>(
+                in_ptr, out_ptr, ni);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 64: {
             unsigned int blocks = checked_grid_1d((ni + 31) / 32);
-            half_bin_col_subwarp_kernel<64, 5, Forward><<<blocks, 128, 0, stream>>>(in_ptr, out_ptr, ni);
+            half_bin_col_subwarp_kernel<OutT, 64, 5, Forward><<<blocks, 128, 0, stream>>>(
+                in_ptr, out_ptr, ni);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 128: {
             unsigned int blocks = checked_grid_1d((ni + 31) / 32);
-            half_bin_col_warp_reg_kernel<128, 2, 1, 32, Forward><<<blocks, 128, 0, stream>>>(
+            half_bin_col_warp_reg_kernel<OutT, 128, 2, 1, 32, Forward><<<blocks, 128, 0, stream>>>(
                 in_ptr, out_ptr, ni);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 256: {
             unsigned int blocks = checked_grid_1d((ni + 31) / 32);
-            half_bin_col_warp_reg_kernel<256, 4, 2, 32, Forward><<<blocks, 128, 0, stream>>>(
+            half_bin_col_warp_reg_kernel<OutT, 256, 4, 2, 32, Forward><<<blocks, 128, 0, stream>>>(
                 in_ptr, out_ptr, ni);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 512: {
             unsigned int blocks = checked_grid_1d((ni + 15) / 16);
-            half_bin_col_warp_reg_kernel<512, 8, 3, 16, Forward><<<blocks, 128, 0, stream>>>(
+            half_bin_col_warp_reg_kernel<OutT, 512, 8, 3, 16, Forward><<<blocks, 128, 0, stream>>>(
                 in_ptr, out_ptr, ni);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 1024: {
             unsigned int blocks = checked_grid_1d((ni + 7) / 8);
-            half_bin_col_n1024_kernel<Forward><<<blocks, 128, 0, stream>>>(in_ptr, out_ptr, ni);
+            half_bin_col_n1024_kernel<OutT, Forward><<<blocks, 128, 0, stream>>>(
+                in_ptr, out_ptr, ni);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
@@ -1392,7 +1417,7 @@ inline void launch_col_half_bin_fp32(
                 C10_CUDA_KERNEL_LAUNCH_CHECK();
                 auto A = at::fft_ifft(
                     buf, c10::nullopt, /*dim=*/0, c10::optional<c10::string_view>("ortho")).contiguous();
-                half_bin_fallback_col_fwd_unpack_kernel<<<blocks, kThreads, 0, stream>>>(
+                half_bin_fallback_col_fwd_unpack_kernel<OutT><<<blocks, kThreads, 0, stream>>>(
                     reinterpret_cast<const float2*>(A.data_ptr<c10::complex<float>>()), out_ptr, no, ni);
                 C10_CUDA_KERNEL_LAUNCH_CHECK();
             } else {
@@ -1401,7 +1426,7 @@ inline void launch_col_half_bin_fp32(
                 C10_CUDA_KERNEL_LAUNCH_CHECK();
                 auto u = at::fft_fft(
                     buf, c10::nullopt, /*dim=*/0, c10::optional<c10::string_view>("ortho")).contiguous();
-                half_bin_fallback_col_inv_unpack_kernel<<<blocks, kThreads, 0, stream>>>(
+                half_bin_fallback_col_inv_unpack_kernel<OutT><<<blocks, kThreads, 0, stream>>>(
                     reinterpret_cast<const float2*>(u.data_ptr<c10::complex<float>>()), out_ptr, no, ni);
                 C10_CUDA_KERNEL_LAUNCH_CHECK();
             }
@@ -1410,10 +1435,36 @@ inline void launch_col_half_bin_fp32(
     }
 }
 
+template <typename InT>
+inline void dispatch_spatial_to_spectral_out(
+    const at::Tensor& x, at::Tensor& x_hat, cudaStream_t stream) {
+    if (x_hat.scalar_type() == at::kFloat) {
+        launch_spatial_to_spectral_typed<InT, float>(x, x_hat, stream);
+    } else if (x_hat.scalar_type() == at::kBFloat16) {
+        launch_spatial_to_spectral_typed<InT, at::BFloat16>(x, x_hat, stream);
+    } else {
+        TORCH_CHECK(false, "spatial_to_spectral supports float32 or bfloat16 x_hat");
+    }
+}
+
+template <typename InT>
+inline void dispatch_spectral_to_spatial_out(
+    const at::Tensor& x_hat, at::Tensor& y, cudaStream_t stream) {
+    if (y.scalar_type() == at::kFloat) {
+        launch_spectral_to_spatial_typed<InT, float>(x_hat, y, stream);
+    } else if (y.scalar_type() == at::kBFloat16) {
+        launch_spectral_to_spatial_typed<InT, at::BFloat16>(x_hat, y, stream);
+    } else if (y.scalar_type() == at::kHalf) {
+        launch_spectral_to_spatial_typed<InT, at::Half>(x_hat, y, stream);
+    } else {
+        TORCH_CHECK(false, "spectral_to_spatial supports float32, bfloat16, or float16 y");
+    }
+}
+
 }  // namespace detail
 
 // =============================================================================
-// Public Half-Bin Transform Entry Points
+// Public Half-Bin Transform Entry Points (FP32 + Fused BF16 Epilogue)
 // =============================================================================
 
 inline void spatial_to_spectral(
@@ -1426,19 +1477,17 @@ inline void spatial_to_spectral(
                 "spatial_to_spectral requires contiguous [B, N] tensors");
     TORCH_CHECK(x.dim() == 2 && x_hat.dim() == 2 && x.sizes() == x_hat.sizes(),
                 "spatial_to_spectral requires matching 2D shapes [B, N]");
-    TORCH_CHECK(x_hat.scalar_type() == at::kFloat,
-                "spatial_to_spectral requires float32 x_hat");
     int64_t N = x.size(1);
     TORCH_CHECK(N >= 4 && (N % 2) == 0,
                 "spatial_to_spectral requires even N >= 4, got ", N);
 
     c10::cuda::CUDAGuard device_guard(x.device());
     if (x.scalar_type() == at::kFloat) {
-        detail::launch_spatial_to_spectral_typed<float>(x, x_hat, stream);
+        detail::dispatch_spatial_to_spectral_out<float>(x, x_hat, stream);
     } else if (x.scalar_type() == at::kBFloat16) {
-        detail::launch_spatial_to_spectral_typed<at::BFloat16>(x, x_hat, stream);
+        detail::dispatch_spatial_to_spectral_out<at::BFloat16>(x, x_hat, stream);
     } else if (x.scalar_type() == at::kHalf) {
-        detail::launch_spatial_to_spectral_typed<at::Half>(x, x_hat, stream);
+        detail::dispatch_spatial_to_spectral_out<at::Half>(x, x_hat, stream);
     } else {
         TORCH_CHECK(false, "spatial_to_spectral supports float32, bfloat16, or float16 x");
     }
@@ -1454,27 +1503,35 @@ inline void spectral_to_spatial(
                 "spectral_to_spatial requires contiguous [B, N] tensors");
     TORCH_CHECK(x_hat.dim() == 2 && y.dim() == 2 && x_hat.sizes() == y.sizes(),
                 "spectral_to_spatial requires matching 2D shapes [B, N]");
-    TORCH_CHECK(x_hat.scalar_type() == at::kFloat,
-                "spectral_to_spatial requires float32 x_hat");
     int64_t N = x_hat.size(1);
     TORCH_CHECK(N >= 4 && (N % 2) == 0,
                 "spectral_to_spatial requires even N >= 4, got ", N);
 
     c10::cuda::CUDAGuard device_guard(x_hat.device());
-    if (y.scalar_type() == at::kFloat) {
-        detail::launch_spectral_to_spatial_typed<float>(x_hat, y, stream);
-    } else if (y.scalar_type() == at::kBFloat16) {
-        detail::launch_spectral_to_spatial_typed<at::BFloat16>(x_hat, y, stream);
-    } else if (y.scalar_type() == at::kHalf) {
-        detail::launch_spectral_to_spatial_typed<at::Half>(x_hat, y, stream);
+    if (x_hat.scalar_type() == at::kFloat) {
+        detail::dispatch_spectral_to_spatial_out<float>(x_hat, y, stream);
+    } else if (x_hat.scalar_type() == at::kBFloat16) {
+        detail::dispatch_spectral_to_spatial_out<at::BFloat16>(x_hat, y, stream);
     } else {
-        TORCH_CHECK(false, "spectral_to_spatial supports float32, bfloat16, or float16 y");
+        TORCH_CHECK(false, "spectral_to_spatial supports float32 or bfloat16 x_hat");
     }
 }
 
-// Computes W = U_{no}^T @ W_hat @ U_{ni}:
-//   1) tmp = W_hat @ U_{ni}    (spectral_to_spatial along rows, dim 1 = ni)
-//   2) W   = U_{no}^T @ tmp    (transpose-fused spectral_to_spatial along cols, dim 0 = no)
+// Explicit convenience aliases matching half_bin_fwd / half_bin_inv naming.
+inline void half_bin_fwd(
+    const at::Tensor& x, at::Tensor& x_hat, cudaStream_t stream) {
+    spatial_to_spectral(x, x_hat, stream);
+}
+
+inline void half_bin_inv(
+    const at::Tensor& x_hat, at::Tensor& y, cudaStream_t stream) {
+    spectral_to_spatial(x_hat, y, stream);
+}
+
+// Computes W = U_{no}^T @ W_hat @ U_{ni} (supports square or rectangular [no, ni],
+// with fused FP32 or BF16 output epilogue on the final column write!):
+//   1) tmp = W_hat @ U_{ni}    (FP32 spectral_to_spatial along rows, dim 1 = ni)
+//   2) W   = U_{no}^T @ tmp    (transpose-fused spectral_to_spatial along cols -> FP32 or BF16)
 inline void spectral_weight_to_spatial(
     const at::Tensor& w_hat, at::Tensor& w, cudaStream_t stream) {
     TORCH_CHECK(w_hat.is_cuda() && w.is_cuda(),
@@ -1485,8 +1542,10 @@ inline void spectral_weight_to_spatial(
                 "spectral_weight_to_spatial requires contiguous [no, ni] tensors");
     TORCH_CHECK(w_hat.dim() == 2 && w.dim() == 2 && w_hat.sizes() == w.sizes(),
                 "spectral_weight_to_spatial requires matching 2D shapes [no, ni]");
-    TORCH_CHECK(w_hat.scalar_type() == at::kFloat && w.scalar_type() == at::kFloat,
-                "spectral_weight_to_spatial requires float32 tensors");
+    TORCH_CHECK(w_hat.scalar_type() == at::kFloat,
+                "spectral_weight_to_spatial requires float32 w_hat");
+    TORCH_CHECK(w.scalar_type() == at::kFloat || w.scalar_type() == at::kBFloat16,
+                "spectral_weight_to_spatial supports float32 or bfloat16 w");
     int64_t no = w_hat.size(0);
     int64_t ni = w_hat.size(1);
     TORCH_CHECK(no >= 4 && (no % 2) == 0 && ni >= 4 && (ni % 2) == 0,
@@ -1495,13 +1554,18 @@ inline void spectral_weight_to_spatial(
     c10::cuda::CUDAGuard device_guard(w_hat.device());
     detail::ScopedStreamBind bind(w_hat.device().index(), stream);
     auto tmp = at::empty({no, ni}, w_hat.options());
-    detail::launch_spectral_to_spatial_typed<float>(w_hat, tmp, stream);
-    detail::launch_col_half_bin_fp32<false>(tmp, w, stream);
+    detail::launch_spectral_to_spatial_typed<float, float>(w_hat, tmp, stream);
+    if (w.scalar_type() == at::kFloat) {
+        detail::launch_col_half_bin_typed<false, float>(tmp, w, stream);
+    } else {
+        detail::launch_col_half_bin_typed<false, at::BFloat16>(tmp, w, stream);
+    }
 }
 
-// Computes dW_hat = U_{no} @ dW @ U_{ni}^T:
-//   1) tmp    = dW @ U_{ni}^T  (spatial_to_spectral along rows, dim 1 = ni)
-//   2) dW_hat = U_{no} @ tmp   (transpose-fused spatial_to_spectral along cols, dim 0 = no)
+// Computes dW_hat = U_{no} @ dW @ U_{ni}^T (supports square or rectangular [no, ni],
+// with fused FP32 or BF16 output epilogue on the final column write!):
+//   1) tmp    = dW @ U_{ni}^T  (FP32 spatial_to_spectral along rows, dim 1 = ni)
+//   2) dW_hat = U_{no} @ tmp   (transpose-fused spatial_to_spectral along cols -> FP32 or BF16)
 inline void spatial_weight_to_spectral(
     const at::Tensor& dw, at::Tensor& dw_hat, cudaStream_t stream) {
     TORCH_CHECK(dw.is_cuda() && dw_hat.is_cuda(),
@@ -1512,8 +1576,10 @@ inline void spatial_weight_to_spectral(
                 "spatial_weight_to_spectral requires contiguous [no, ni] tensors");
     TORCH_CHECK(dw.dim() == 2 && dw_hat.dim() == 2 && dw.sizes() == dw_hat.sizes(),
                 "spatial_weight_to_spectral requires matching 2D shapes [no, ni]");
-    TORCH_CHECK(dw.scalar_type() == at::kFloat && dw_hat.scalar_type() == at::kFloat,
-                "spatial_weight_to_spectral requires float32 tensors");
+    TORCH_CHECK(dw.scalar_type() == at::kFloat,
+                "spatial_weight_to_spectral requires float32 dw");
+    TORCH_CHECK(dw_hat.scalar_type() == at::kFloat || dw_hat.scalar_type() == at::kBFloat16,
+                "spatial_weight_to_spectral supports float32 or bfloat16 dw_hat");
     int64_t no = dw.size(0);
     int64_t ni = dw.size(1);
     TORCH_CHECK(no >= 4 && (no % 2) == 0 && ni >= 4 && (ni % 2) == 0,
@@ -1522,8 +1588,12 @@ inline void spatial_weight_to_spectral(
     c10::cuda::CUDAGuard device_guard(dw.device());
     detail::ScopedStreamBind bind(dw.device().index(), stream);
     auto tmp = at::empty({no, ni}, dw.options());
-    detail::launch_spatial_to_spectral_typed<float>(dw, tmp, stream);
-    detail::launch_col_half_bin_fp32<true>(tmp, dw_hat, stream);
+    detail::launch_spatial_to_spectral_typed<float, float>(dw, tmp, stream);
+    if (dw_hat.scalar_type() == at::kFloat) {
+        detail::launch_col_half_bin_typed<true, float>(tmp, dw_hat, stream);
+    } else {
+        detail::launch_col_half_bin_typed<true, at::BFloat16>(tmp, dw_hat, stream);
+    }
 }
 
 }  // namespace split_fourier

@@ -19,24 +19,16 @@ namespace torchcst {
 namespace split_fourier {
 
 // =============================================================================
-// High-Throughput Spectral Weight Forward & Backward via Pure-FP32 Warp Factor
-// Generation + Native cuBLAS Tensor Core GEMM (cublasGemmEx)
-// =============================================================================
-// Architecture goals:
-//   1. Eliminate FP64 bottlenecks on 1:64-FP64 GPUs (RTX 3070/3090/4090/PRO 6000):
-//      - Lane 0 computes exact FP64 turn reduction ONCE per atom (3 FP64 ops
-//        amortized across 32 lanes * all M frequencies).
-//      - Double-float (tau_hi, tau_lo) + 1 FP32 sincosf per lane + pure FP32
-//        FMA complex recurrence across k += 32 gives < 1e-6 phase error even at
-//        |c| = 1e6 and n up to 4096+, with ZERO FP64 inside any frequency loop.
-//   2. Direct cublasGemmEx with native Tensor Cores and FP32 accumulation:
-//      - FP32_EXACT: CUBLAS_COMPUTE_32F_PEDANTIC (strict IEEE FP32, no TF32)
-//      - TF32:       CUBLAS_COMPUTE_32F_FAST_TF32 (native TF32 Tensor Cores)
-//      - BF16:       CUDA_R_16BF A/B -> CUDA_R_32F C (or CUDA_R_16BF C) with
-//                    CUBLAS_COMPUTE_32F (zero BF16->FP32 output cast kernel!)
-//   3. Chunked atom streaming caps transient memory while running in a single
-//      pass for typical shapes (n <= 512, A <= 4096).
-//   4. Zero atomics, zero host syncs -> 100% deterministic & CUDA-Graph safe.
+// v3 Turbo Spectral Weight Forward & Backward:
+//   - Fused 2D Dual-Axis Basis Generator (blockIdx.y=0 out axis, blockIdx.y=1 in axis)
+//     with vectorized STG.E.128 (float4) / STG.E.64 (4x bf16) stores and pure-FP32
+//     Dekker double-float step-64 recurrence (0 FP64 in frequency loop, ~1e-7 err).
+//   - Direct FP32 or BF16 factor output (eliminates FP32->BF16 factor casts!).
+//   - Direct cublasGemmEx with native Tensor Cores (FP32_EXACT / TF32 / BF16)
+//     writing FP32 or BF16 directly without redundant output cast kernels.
+//   - Vectorized float4 (LDG.E.128) fused dual-axis backward grad_p reduction
+//     (zero atomics, zero FP64 in loop, deterministic warp tree reduction).
+//   - Full rectangular (no != ni) support across all SM80..SM120a architectures.
 // =============================================================================
 
 namespace spectral_fast_detail {
@@ -58,51 +50,90 @@ struct ScopedStreamBind {
 };
 
 // -----------------------------------------------------------------------------
+// Coalesced warp-level atom parameter loader (lanes 0..4 issue parallel __ldg)
+// -----------------------------------------------------------------------------
+__device__ __forceinline__ void warp_load_atom_params(
+    const float* __restrict__ pa,
+    int lane,
+    float& amp,
+    float& co,
+    float& so,
+    float& ci,
+    float& si) {
+    float v = (lane < 5) ? __ldg(pa + lane) : 0.0f;
+    amp = __shfl_sync(0xFFFFFFFFu, v, 0);
+    co = __shfl_sync(0xFFFFFFFFu, v, 1);
+    so = __shfl_sync(0xFFFFFFFFu, v, 2);
+    ci = __shfl_sync(0xFFFFFFFFu, v, 3);
+    si = __shfl_sync(0xFFFFFFFFu, v, 4);
+}
+
+// -----------------------------------------------------------------------------
 // Lane-0 once-per-atom FP64 turn reduction -> warp-broadcast double-float &
-// 32-bin complex step (zero FP64 in any frequency loop!)
+// step-1 / step-64 complex increments (zero FP64 in any frequency loop!)
+// For M < 64 (n < 128), skips step1/step64 trig calls completely.
 // -----------------------------------------------------------------------------
 __device__ __forceinline__ void warp_prepare_axis_phase(
     float c,
     double inv_speed,
     int n,
+    bool need_step1,
+    bool need_step64,
     int lane,
     float& tau_hi,
     float& tau_lo,
-    float& step32_cos,
-    float& step32_sin) {
+    float& step1_cos,
+    float& step1_sin,
+    float& step64_cos,
+    float& step64_sin) {
     if (lane == 0) {
         double x0 = static_cast<double>(c) * inv_speed;
         double raw_tau = x0 / (2.0 * static_cast<double>(n));
         // Exact modulo-1 turn in [-0.5, 0.5] in FP64:
-        //   (2*k + 1) * pi / n * x0 == 2*pi * (2*k + 1) * raw_tau
-        //                           == 2*pi * (2*k + 1) * tau (mod 2*pi)
+        //   (2*k + 1) * (pi / n) * x0 == 2*pi * (2*k + 1) * tau (mod 2*pi)
         double tau = raw_tau - rint(raw_tau);
         tau_hi = static_cast<float>(tau);
         tau_lo = static_cast<float>(tau - static_cast<double>(tau_hi));
 
-        // 32-frequency complex step: delta_turns = 2 * 32 * tau = 64 * tau.
-        double step32_turns = 64.0 * tau;
-        float step32_ang = static_cast<float>((step32_turns - rint(step32_turns)) * kTwoPi);
-        sincosf(step32_ang, &step32_sin, &step32_cos);
+        if (need_step1) {
+            // Single-bin complex step (delta_k = 1 => delta_odd = 2):
+            double s1_turns = 2.0 * tau;
+            float s1_ang = static_cast<float>((s1_turns - rint(s1_turns)) * kTwoPi);
+            sincosf(s1_ang, &step1_sin, &step1_cos);
+        }
+        if (need_step64) {
+            // 64-bin complex step (32 quad pairs => delta_k = 64 => delta_odd = 128):
+            double s64_turns = 128.0 * tau;
+            float s64_ang = static_cast<float>((s64_turns - rint(s64_turns)) * kTwoPi);
+            sincosf(s64_ang, &step64_sin, &step64_cos);
+        }
     }
     tau_hi = __shfl_sync(0xFFFFFFFFu, tau_hi, 0);
     tau_lo = __shfl_sync(0xFFFFFFFFu, tau_lo, 0);
-    step32_cos = __shfl_sync(0xFFFFFFFFu, step32_cos, 0);
-    step32_sin = __shfl_sync(0xFFFFFFFFu, step32_sin, 0);
+    if (need_step1) {
+        step1_cos = __shfl_sync(0xFFFFFFFFu, step1_cos, 0);
+        step1_sin = __shfl_sync(0xFFFFFFFFu, step1_sin, 0);
+    }
+    if (need_step64) {
+        step64_cos = __shfl_sync(0xFFFFFFFFu, step64_cos, 0);
+        step64_sin = __shfl_sync(0xFFFFFFFFu, step64_sin, 0);
+    }
 }
 
-// Compute initial lane phasor at k = lane using Dekker double-float reduction
-// in pure FP32 (accurate to ~1 ULP for all lane in [0, 31], zero FP64).
-__device__ __forceinline__ void lane_init_phasor(
-    int lane, float tau_hi, float tau_lo, float& cr, float& ci) {
-    float odd = static_cast<float>(2 * lane + 1);
+// Dekker double-float initial phasor at odd frequency index `odd_idx = 2*k + 1`
+// in pure FP32 (~0.5 ULP accuracy for all odd_idx <= 125, zero FP64).
+__device__ __forceinline__ void lane_init_phasor_odd(
+    int odd_idx, float tau_hi, float tau_lo, float& cr, float& ci) {
+    float odd = static_cast<float>(odd_idx);
     float t_hi = odd * tau_hi;
     float t_rem = fmaf(odd, tau_hi, -t_hi) + odd * tau_lo;
     float t_red = (t_hi - rintf(t_hi)) + t_rem;
     sincosf(t_red * static_cast<float>(kTwoPi), &ci, &cr);
 }
 
-// Coalesced vectorized pair store helper for float / __nv_bfloat16.
+// -----------------------------------------------------------------------------
+// Vectorized Coalesced Stores: float2/bf16x2 (2 scalars) & float4/bf16x4 (4 scalars)
+// -----------------------------------------------------------------------------
 template <typename OutT>
 __device__ __forceinline__ void store_spectral_pair(
     OutT* __restrict__ row_ptr, int k, float v0, float v1);
@@ -119,7 +150,30 @@ __device__ __forceinline__ void store_spectral_pair<__nv_bfloat16>(
     reinterpret_cast<__nv_bfloat162*>(row_ptr)[k] = __floats2bfloat162_rn(v0, v1);
 }
 
-// Warp-level single-axis spectral basis writer for one atom.
+template <typename OutT>
+__device__ __forceinline__ void store_spectral_quad(
+    OutT* __restrict__ row_ptr, int p_idx, float a0, float a1, float b0, float b1);
+
+template <>
+__device__ __forceinline__ void store_spectral_quad<float>(
+    float* __restrict__ row_ptr, int p_idx, float a0, float a1, float b0, float b1) {
+    reinterpret_cast<float4*>(row_ptr)[p_idx] = make_float4(a0, a1, b0, b1);
+}
+
+template <>
+__device__ __forceinline__ void store_spectral_quad<__nv_bfloat16>(
+    __nv_bfloat16* __restrict__ row_ptr, int p_idx, float a0, float a1, float b0, float b1) {
+    __nv_bfloat162 lo = __floats2bfloat162_rn(a0, a1);
+    __nv_bfloat162 hi = __floats2bfloat162_rn(b0, b1);
+    uint2 packed;
+    packed.x = *reinterpret_cast<const uint32_t*>(&lo);
+    packed.y = *reinterpret_cast<const uint32_t*>(&hi);
+    reinterpret_cast<uint2*>(row_ptr)[p_idx] = packed;
+}
+
+// Warp-level single-axis spectral basis writer for one atom:
+//   - n >  64 (M >  32): 128-bit float4 / 64-bit 4xbf16 coalesced stores (step-64 loop if Q > 32)
+//   - n <= 64 (M <= 32): single-shot coalesced float2 / 2xbf16 stores (zero loop!)
 template <typename OutT>
 __device__ __forceinline__ void warp_write_axis_basis(
     float c,
@@ -129,9 +183,17 @@ __device__ __forceinline__ void warp_write_axis_basis(
     double inv_speed,
     int lane,
     OutT* __restrict__ out_row) {
+    const int M = n >> 1;
+    const int Q = n >> 2;
+    const bool use_quad = (M > 32);
+    const bool need_step64 = (Q > 32);
+
     float tau_hi = 0.0f, tau_lo = 0.0f;
-    float step32_cos = 1.0f, step32_sin = 0.0f;
-    warp_prepare_axis_phase(c, inv_speed, n, lane, tau_hi, tau_lo, step32_cos, step32_sin);
+    float step1_cos = 1.0f, step1_sin = 0.0f;
+    float step64_cos = 1.0f, step64_sin = 0.0f;
+    warp_prepare_axis_phase(
+        c, inv_speed, n, use_quad, need_step64, lane,
+        tau_hi, tau_lo, step1_cos, step1_sin, step64_cos, step64_sin);
 
     float g_lo = 0.0f, g_hi = 0.0f;
     if (lane == 0) {
@@ -142,18 +204,29 @@ __device__ __forceinline__ void warp_write_axis_basis(
     g_lo = __shfl_sync(0xFFFFFFFFu, g_lo, 0);
     g_hi = __shfl_sync(0xFFFFFFFFu, g_hi, 0);
 
-    const int M = n >> 1;
-    const int Q = n >> 2;
-    if (lane < M) {
-        float cr, ci;
-        lane_init_phasor(lane, tau_hi, tau_lo, cr, ci);
-        for (int k = lane; k < M; k += 32) {
-            float g = (k < Q) ? g_lo : g_hi;
-            store_spectral_pair<OutT>(out_row, k, g * cr, g * ci);
-            if (k + 32 < M) {
-                complex_step(cr, ci, step32_cos, step32_sin);
+    if (use_quad) {
+        if (lane < Q) {
+            float cr0, ci0;
+            lane_init_phasor_odd(4 * lane + 1, tau_hi, tau_lo, cr0, ci0);
+            for (int p_idx = lane; p_idx < Q; p_idx += 32) {
+                const int k0 = p_idx << 1;
+                const int k1 = k0 + 1;
+                const float cr1 = fmaf(cr0, step1_cos, -ci0 * step1_sin);
+                const float ci1 = fmaf(cr0, step1_sin, ci0 * step1_cos);
+                const float g0 = (k0 < Q) ? g_lo : g_hi;
+                const float g1 = (k1 < Q) ? g_lo : g_hi;
+                store_spectral_quad<OutT>(
+                    out_row, p_idx, g0 * cr0, g0 * ci0, g1 * cr1, g1 * ci1);
+                if (p_idx + 32 < Q) {
+                    complex_step(cr0, ci0, step64_cos, step64_sin);
+                }
             }
         }
+    } else if (lane < M) {
+        float cr, ci;
+        lane_init_phasor_odd(2 * lane + 1, tau_hi, tau_lo, cr, ci);
+        const float g = (lane < Q) ? g_lo : g_hi;
+        store_spectral_pair<OutT>(out_row, lane, g * cr, g * ci);
     }
 }
 
@@ -176,25 +249,25 @@ __global__ void generate_spectral_basis_chunk_kernel(
     if (local_a >= C) return;
 
     const int global_a = a0 + local_a;
-    float amp = 1.0f, c_val = 0.0f, s_val = 0.0f;
-    if (lane == 0) {
-        const float* pa = p + static_cast<int64_t>(global_a) * 5;
-        if constexpr (ScaleAmp) {
-            amp = pa[0];
-        }
-        c_val = pa[c_col];
-        s_val = pa[s_col];
-    }
+    const float* pa = p + static_cast<int64_t>(global_a) * 5;
+    float v = (lane < 5) ? __ldg(pa + lane) : 0.0f;
+    float amp = ScaleAmp ? __shfl_sync(0xFFFFFFFFu, v, 0) : 1.0f;
+    float c_val = __shfl_sync(0xFFFFFFFFu, v, c_col);
+    float s_val = __shfl_sync(0xFFFFFFFFu, v, s_col);
+
     OutT* out_row = out + static_cast<int64_t>(local_a) * n;
     warp_write_axis_basis<OutT>(c_val, s_val, amp, n, inv_speed, lane, out_row);
 }
 
 // -----------------------------------------------------------------------------
-// 2. Fused Dual-Axis Factor Generator Kernel (1 warp per atom, reads p ONCE)
-// Generates F_o[C, no] (optionally scaled by amp) and F_i[C, ni] in one launch.
+// 2. v3 Fused 2D Dual-Axis Factor Generator Kernel (SINGLE LAUNCH for both axes!)
+//    blockIdx.y == 0 -> output axis F_o[C, no] (optionally scaled by amp)
+//    blockIdx.y == 1 -> input  axis F_i[C, ni] (unscaled)
+//    Doubles CTA parallelism across SMs and eliminates rectangular (no != ni)
+//    tail imbalance while writing directly to float or __nv_bfloat16!
 // -----------------------------------------------------------------------------
-template <typename OutT, bool ScaleAmpO, int WarpsPerBlock = 4>
-__global__ void generate_spectral_basis_pair_kernel(
+template <typename OutT, bool ScaleAmpO = true, int WarpsPerBlock = 4>
+__global__ void build_spectral_basis_pair_kernel(
     const float* __restrict__ p,
     OutT* __restrict__ f_o,
     OutT* __restrict__ f_i,
@@ -209,29 +282,28 @@ __global__ void generate_spectral_basis_pair_kernel(
     const int local_a = static_cast<int>(blockIdx.x) * WarpsPerBlock + warp_id;
     if (local_a >= C) return;
 
+    const bool is_in_axis = (blockIdx.y != 0);
     const int global_a = a0 + local_a;
-    float amp = 1.0f, co = 0.0f, so = 0.0f, ci = 0.0f, si = 0.0f;
-    if (lane == 0) {
-        const float* pa = p + static_cast<int64_t>(global_a) * 5;
-        if constexpr (ScaleAmpO) {
-            amp = pa[0];
-        }
-        co = pa[1];
-        so = pa[2];
-        ci = pa[3];
-        si = pa[4];
-    }
+    const float* pa = p + static_cast<int64_t>(global_a) * 5;
 
-    warp_write_axis_basis<OutT>(
-        co, so, amp, no, inv_speed_o, lane, f_o + static_cast<int64_t>(local_a) * no);
-    warp_write_axis_basis<OutT>(
-        ci, si, 1.0f, ni, inv_speed_i, lane, f_i + static_cast<int64_t>(local_a) * ni);
+    // Parallel coalesced __ldg across lanes 0..4 (single 32B sector fetch per atom).
+    float v = (lane < 5) ? __ldg(pa + lane) : 0.0f;
+    float amp = (!is_in_axis && ScaleAmpO) ? __shfl_sync(0xFFFFFFFFu, v, 0) : 1.0f;
+    float c_val = __shfl_sync(0xFFFFFFFFu, v, is_in_axis ? 3 : 1);
+    float s_val = __shfl_sync(0xFFFFFFFFu, v, is_in_axis ? 4 : 2);
+
+    const int n = is_in_axis ? ni : no;
+    const double inv_speed = is_in_axis ? inv_speed_i : inv_speed_o;
+    OutT* out_row = (is_in_axis ? f_i : f_o) + static_cast<int64_t>(local_a) * n;
+
+    warp_write_axis_basis<OutT>(c_val, s_val, amp, n, inv_speed, lane, out_row);
 }
 
 // -----------------------------------------------------------------------------
-// 3. Fused 1-Warp-Per-Atom Backward Reduction Kernel (Zero Atomics, Zero FP64 in loop)
+// 3. v3 Fused Dual-Axis Backward Reduction Kernel (LDG.E.128 float4, Zero Atomics)
 // Given U_o[C, no] = F_i @ dW_hat^T and V_i[C, ni] = F_o @ dW_hat (both FP32),
-// regenerates pure-FP32 phasors in registers and reduces all 5 parameter grads.
+// regenerates pure-FP32 phasors in registers with float4 coalesced loads and
+// reduces all 5 parameter gradients in a single fused launch (square or rect).
 // -----------------------------------------------------------------------------
 __device__ __forceinline__ void warp_reduce_axis_grad(
     float c,
@@ -249,39 +321,78 @@ __device__ __forceinline__ void warp_reduce_axis_grad(
     float& g_hi,
     float& dg_lo,
     float& dg_hi) {
+    const int M = n >> 1;
+    const int Q = n >> 2;
+    const bool use_quad = (M > 32);
+    const bool need_step64 = (Q > 32);
+
     float tau_hi = 0.0f, tau_lo = 0.0f;
-    float step32_cos = 1.0f, step32_sin = 0.0f;
-    warp_prepare_axis_phase(c, inv_speed, n, lane, tau_hi, tau_lo, step32_cos, step32_sin);
+    float step1_cos = 1.0f, step1_sin = 0.0f;
+    float step64_cos = 1.0f, step64_sin = 0.0f;
+    warp_prepare_axis_phase(
+        c, inv_speed, n, use_quad, need_step64, lane,
+        tau_hi, tau_lo, step1_cos, step1_sin, step64_cos, step64_sin);
 
     if (lane == 0) {
         split_fourier_band_gains_and_ds(s, n, g_lo, g_hi, dg_lo, dg_hi);
     }
 
-    const int M = n >> 1;
-    const int Q = n >> 2;
     float r_lo = 0.0f, r_hi = 0.0f, q_lo = 0.0f, q_hi = 0.0f;
 
-    if (lane < M) {
+    if (use_quad) {
+        if (lane < Q) {
+            float cr0, ci0;
+            lane_init_phasor_odd(4 * lane + 1, tau_hi, tau_lo, cr0, ci0);
+            const float4* __restrict__ v4 = reinterpret_cast<const float4*>(vec_row);
+            for (int p_idx = lane; p_idx < Q; p_idx += 32) {
+                const float4 u4 = __ldg(v4 + p_idx);
+                const float cr1 = fmaf(cr0, step1_cos, -ci0 * step1_sin);
+                const float ci1 = fmaf(cr0, step1_sin, ci0 * step1_cos);
+
+                // dot   = u_re * cos + u_im * sin
+                // cross = u_im * cos - u_re * sin = d/dtheta (dot)
+                const float dot0 = fmaf(u4.x, cr0, u4.y * ci0);
+                const float cross0 = fmaf(u4.y, cr0, -u4.x * ci0);
+                const float dot1 = fmaf(u4.z, cr1, u4.w * ci1);
+                const float cross1 = fmaf(u4.w, cr1, -u4.z * ci1);
+
+                const int k0 = p_idx << 1;
+                const int k1 = k0 + 1;
+                const float fk0 = static_cast<float>(2 * k0 + 1);
+                const float fk1 = fk0 + 2.0f;
+
+                if (k1 < Q) {
+                    r_lo += dot0 + dot1;
+                    q_lo = fmaf(fk0, cross0, fmaf(fk1, cross1, q_lo));
+                } else if (k0 >= Q) {
+                    r_hi += dot0 + dot1;
+                    q_hi = fmaf(fk0, cross0, fmaf(fk1, cross1, q_hi));
+                } else {
+                    // Odd Q split bin (e.g. n = 140 where Q = 35): k0 == Q - 1, k1 == Q.
+                    r_lo += dot0;
+                    q_lo = fmaf(fk0, cross0, q_lo);
+                    r_hi += dot1;
+                    q_hi = fmaf(fk1, cross1, q_hi);
+                }
+
+                if (p_idx + 32 < Q) {
+                    complex_step(cr0, ci0, step64_cos, step64_sin);
+                }
+            }
+        }
+    } else if (lane < M) {
         float cr, ci;
-        lane_init_phasor(lane, tau_hi, tau_lo, cr, ci);
-        const float2* __restrict__ v2 = reinterpret_cast<const float2*>(vec_row);
-        for (int k = lane; k < M; k += 32) {
-            float2 u = v2[k];
-            // dot   = u_re * cos(theta) + u_im * sin(theta)
-            // cross = u_im * cos(theta) - u_re * sin(theta) = d/dtheta (dot)
-            float dot = fmaf(u.x, cr, u.y * ci);
-            float cross = fmaf(u.y, cr, -u.x * ci);
-            float fk = static_cast<float>(2 * k + 1);
-            if (k < Q) {
-                r_lo += dot;
-                q_lo = fmaf(fk, cross, q_lo);
-            } else {
-                r_hi += dot;
-                q_hi = fmaf(fk, cross, q_hi);
-            }
-            if (k + 32 < M) {
-                complex_step(cr, ci, step32_cos, step32_sin);
-            }
+        lane_init_phasor_odd(2 * lane + 1, tau_hi, tau_lo, cr, ci);
+        const float2 u = __ldg(reinterpret_cast<const float2*>(vec_row) + lane);
+        const float dot = fmaf(u.x, cr, u.y * ci);
+        const float cross = fmaf(u.y, cr, -u.x * ci);
+        const float fk = static_cast<float>(2 * lane + 1);
+        if (lane < Q) {
+            r_lo = dot;
+            q_lo = fk * cross;
+        } else {
+            r_hi = dot;
+            q_hi = fk * cross;
         }
     }
 
@@ -323,14 +434,7 @@ __global__ void spectral_fast_bwd_reduce_kernel(
 
     const int global_a = a0 + local_a;
     float amp = 0.0f, co = 0.0f, so = 0.0f, ci = 0.0f, si = 0.0f;
-    if (lane == 0) {
-        const float* pa = p + static_cast<int64_t>(global_a) * 5;
-        amp = pa[0];
-        co = pa[1];
-        so = pa[2];
-        ci = pa[3];
-        si = pa[4];
-    }
+    warp_load_atom_params(p + static_cast<int64_t>(global_a) * 5, lane, amp, co, so, ci, si);
 
     float R_lo_o = 0.0f, R_hi_o = 0.0f, Q_lo_o = 0.0f, Q_hi_o = 0.0f;
     float g_lo_o = 0.0f, g_hi_o = 0.0f, dg_lo_o = 0.0f, dg_hi_o = 0.0f;
@@ -352,11 +456,11 @@ __global__ void spectral_fast_bwd_reduce_kernel(
 
     if (lane == 0) {
         // Exact gradients (handles amp == 0 cleanly: da remains exact, d_{c,s} == 0).
-        float da = fmaf(g_lo_o, R_lo_o, g_hi_o * R_hi_o);
-        float d_co = amp * fmaf(g_lo_o, Q_lo_o, g_hi_o * Q_hi_o);
-        float d_so = amp * fmaf(dg_lo_o, R_lo_o, dg_hi_o * R_hi_o);
-        float d_ci = amp * fmaf(g_lo_i, Q_lo_i, g_hi_i * Q_hi_i);
-        float d_si = amp * fmaf(dg_lo_i, R_lo_i, dg_hi_i * R_hi_i);
+        const float da = fmaf(g_lo_o, R_lo_o, g_hi_o * R_hi_o);
+        const float d_co = amp * fmaf(g_lo_o, Q_lo_o, g_hi_o * Q_hi_o);
+        const float d_so = amp * fmaf(dg_lo_o, R_lo_o, dg_hi_o * R_hi_o);
+        const float d_ci = amp * fmaf(g_lo_i, Q_lo_i, g_hi_i * Q_hi_i);
+        const float d_si = amp * fmaf(dg_lo_i, R_lo_i, dg_hi_i * R_hi_i);
 
         float* gp = grad_p + static_cast<int64_t>(global_a) * 5;
         gp[0] = da;
@@ -368,6 +472,8 @@ __global__ void spectral_fast_bwd_reduce_kernel(
 }
 
 inline int choose_atom_chunk(int atoms, int no, int ni) {
+    // Bound transient factor buffers to <= ~2M elements per larger axis
+    // (single pass for n <= 512, A <= 4096; smoothly chunked for larger widths).
     int max_n = std::max(no, ni);
     int cap = std::max(128, (2 * 1024 * 1024) / max_n);
     return std::min(atoms, cap);
@@ -375,8 +481,8 @@ inline int choose_atom_chunk(int atoms, int no, int ni) {
 
 }  // namespace spectral_fast_detail
 
+using spectral_fast_detail::build_spectral_basis_pair_kernel;
 using spectral_fast_detail::generate_spectral_basis_chunk_kernel;
-using spectral_fast_detail::generate_spectral_basis_pair_kernel;
 using spectral_fast_detail::spectral_fast_bwd_reduce_kernel;
 
 // =============================================================================
@@ -509,7 +615,9 @@ inline void cublas_gemm_ex_f32_out(
 // =============================================================================
 
 // Computes W_hat[no, ni] = sum_{a=0}^{A-1} amp_a * F_o_hat[a] @ F_i_hat[a]^T
-// directly into contiguous FP32 w_hat (overwrites w_hat via beta=0 on chunk 0).
+// into contiguous w_hat[no, ni] (FP32, or BF16 when prec == BF16).
+// When w_hat is BF16 and single-chunk, cuBLAS accumulates all atoms in FP32
+// internally and writes BF16 directly with zero extra cast kernel.
 inline void launch_spectral_fast_forward(
     const at::Tensor& p,
     at::Tensor& w_hat,
@@ -521,16 +629,19 @@ inline void launch_spectral_fast_forward(
                 p.scalar_type() == at::kFloat,
                 "launch_spectral_fast_forward requires contiguous FP32 p[A, 5]");
     TORCH_CHECK(w_hat.is_cuda() && w_hat.is_contiguous() && w_hat.dim() == 2 &&
-                w_hat.size(0) == no && w_hat.size(1) == ni &&
-                w_hat.scalar_type() == at::kFloat,
-                "launch_spectral_fast_forward requires contiguous FP32 w_hat[no, ni]");
+                w_hat.size(0) == no && w_hat.size(1) == ni,
+                "launch_spectral_fast_forward requires contiguous w_hat[no, ni]");
+    const bool out_bf16 = (w_hat.scalar_type() == at::kBFloat16);
+    TORCH_CHECK(w_hat.scalar_type() == at::kFloat || (out_bf16 && prec == PrecisionMode::BF16),
+                "launch_spectral_fast_forward requires FP32 w_hat (or BF16 w_hat in BF16 mode)");
 
     const int atoms = static_cast<int>(p.size(0));
     if (atoms == 0) {
+        size_t elem_bytes = out_bf16 ? 2u : 4u;
         C10_CUDA_CHECK(cudaMemsetAsync(
-            w_hat.data_ptr<float>(),
+            w_hat.data_ptr(),
             0,
-            static_cast<size_t>(no) * static_cast<size_t>(ni) * sizeof(float),
+            static_cast<size_t>(no) * static_cast<size_t>(ni) * elem_bytes,
             stream));
         return;
     }
@@ -539,30 +650,50 @@ inline void launch_spectral_fast_forward(
     const double inv_speed_o = split_fourier_inv_speed(no);
     const double inv_speed_i = split_fourier_inv_speed(ni);
     const int chunk_cap = spectral_fast_detail::choose_atom_chunk(atoms, no, ni);
+    const bool single_chunk = (chunk_cap >= atoms);
     const bool is_bf16 = (prec == PrecisionMode::BF16);
     auto factor_opts = p.options().dtype(is_bf16 ? at::kBFloat16 : at::kFloat);
+
+    // If multi-chunk with BF16 w_hat, accumulate partial sums in FP32 to avoid
+    // multi-chunk BF16 rounding drift, then copy-cast once at the end.
+    const bool direct_bf16_out = (out_bf16 && single_chunk);
+    at::Tensor w_hat_acc;
+    void* c_ptr = nullptr;
+    cudaDataType_t c_type = CUDA_R_32F;
+    if (direct_bf16_out) {
+        c_ptr = w_hat.data_ptr<at::BFloat16>();
+        c_type = CUDA_R_16BF;
+    } else if (out_bf16) {
+        w_hat_acc = at::empty({no, ni}, p.options().dtype(at::kFloat));
+        c_ptr = w_hat_acc.data_ptr<float>();
+        c_type = CUDA_R_32F;
+    } else {
+        c_ptr = w_hat.data_ptr<float>();
+        c_type = CUDA_R_32F;
+    }
 
     at::Tensor f_o = at::empty({chunk_cap, no}, factor_opts);
     at::Tensor f_i = at::empty({chunk_cap, ni}, factor_opts);
 
     const float* p_ptr = p.data_ptr<float>();
-    float* w_hat_ptr = w_hat.data_ptr<float>();
 
     for (int a0 = 0; a0 < atoms; a0 += chunk_cap) {
         const int cur_c = std::min(chunk_cap, atoms - a0);
         constexpr int kWarpsPerBlock = 4;
-        const unsigned int blocks = static_cast<unsigned int>((cur_c + kWarpsPerBlock - 1) / kWarpsPerBlock);
+        const unsigned int blocks_x =
+            static_cast<unsigned int>((cur_c + kWarpsPerBlock - 1) / kWarpsPerBlock);
+        const dim3 grid(blocks_x, 2u, 1u);
 
         if (is_bf16) {
             auto* fo_ptr = reinterpret_cast<__nv_bfloat16*>(f_o.data_ptr<at::BFloat16>());
             auto* fi_ptr = reinterpret_cast<__nv_bfloat16*>(f_i.data_ptr<at::BFloat16>());
-            spectral_fast_detail::generate_spectral_basis_pair_kernel<__nv_bfloat16, true, kWarpsPerBlock>
-                <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+            spectral_fast_detail::build_spectral_basis_pair_kernel<__nv_bfloat16, true, kWarpsPerBlock>
+                <<<grid, kWarpsPerBlock * 32, 0, stream>>>(
                     p_ptr, fo_ptr, fi_ptr, a0, cur_c, no, ni, inv_speed_o, inv_speed_i);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
 
             // W_hat[no, ni] = F_o[cur_c, no]^T @ F_i[cur_c, ni] + beta * W_hat
-            cublas_gemm_ex_f32_out(
+            cublas_gemm_ex_raw(
                 /*trans_a=*/true,
                 /*trans_b=*/false,
                 /*M=*/no,
@@ -572,9 +703,10 @@ inline void launch_spectral_fast_forward(
                 /*lda=*/no,
                 /*B_ptr=*/fi_ptr,
                 /*ldb=*/ni,
-                /*C_ptr=*/w_hat_ptr,
+                /*C_ptr=*/c_ptr,
                 /*ldc=*/ni,
                 prec,
+                c_type,
                 /*alpha=*/1.0f,
                 /*beta=*/(a0 == 0) ? 0.0f : 1.0f,
                 dev_idx,
@@ -582,12 +714,12 @@ inline void launch_spectral_fast_forward(
         } else {
             float* fo_ptr = f_o.data_ptr<float>();
             float* fi_ptr = f_i.data_ptr<float>();
-            spectral_fast_detail::generate_spectral_basis_pair_kernel<float, true, kWarpsPerBlock>
-                <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+            spectral_fast_detail::build_spectral_basis_pair_kernel<float, true, kWarpsPerBlock>
+                <<<grid, kWarpsPerBlock * 32, 0, stream>>>(
                     p_ptr, fo_ptr, fi_ptr, a0, cur_c, no, ni, inv_speed_o, inv_speed_i);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
 
-            cublas_gemm_ex_f32_out(
+            cublas_gemm_ex_raw(
                 /*trans_a=*/true,
                 /*trans_b=*/false,
                 /*M=*/no,
@@ -597,18 +729,26 @@ inline void launch_spectral_fast_forward(
                 /*lda=*/no,
                 /*B_ptr=*/fi_ptr,
                 /*ldb=*/ni,
-                /*C_ptr=*/w_hat_ptr,
+                /*C_ptr=*/c_ptr,
                 /*ldc=*/ni,
                 prec,
+                c_type,
                 /*alpha=*/1.0f,
                 /*beta=*/(a0 == 0) ? 0.0f : 1.0f,
                 dev_idx,
                 stream);
         }
     }
+
+    if (out_bf16 && !direct_bf16_out) {
+        spectral_fast_detail::ScopedStreamBind bind(dev_idx, stream);
+        w_hat.copy_(w_hat_acc);
+    }
 }
 
 // Computes exact atom gradients grad_p[A, 5] given spectral cotangent dW_hat[no, ni].
+// Accepts FP32 dW_hat in all modes, AND directly accepts BF16 dW_hat in BF16 mode
+// (eliminating the FP32->BF16 cast kernel when produced by BF16 half-bin epilogue!).
 // Overwrites all A rows of grad_p directly (no pre-zeroing required).
 inline void launch_spectral_fast_backward(
     const at::Tensor& p,
@@ -622,9 +762,12 @@ inline void launch_spectral_fast_backward(
                 p.scalar_type() == at::kFloat,
                 "launch_spectral_fast_backward requires contiguous FP32 p[A, 5]");
     TORCH_CHECK(dw_hat.is_cuda() && dw_hat.is_contiguous() && dw_hat.dim() == 2 &&
-                dw_hat.size(0) == no && dw_hat.size(1) == ni &&
-                dw_hat.scalar_type() == at::kFloat,
-                "launch_spectral_fast_backward requires contiguous FP32 dw_hat[no, ni]");
+                dw_hat.size(0) == no && dw_hat.size(1) == ni,
+                "launch_spectral_fast_backward requires contiguous dw_hat[no, ni]");
+    const bool is_bf16 = (prec == PrecisionMode::BF16);
+    TORCH_CHECK(dw_hat.scalar_type() == at::kFloat ||
+                (is_bf16 && dw_hat.scalar_type() == at::kBFloat16),
+                "launch_spectral_fast_backward requires FP32 dw_hat (or BF16 dw_hat in BF16 mode)");
     TORCH_CHECK(grad_p.is_cuda() && grad_p.is_contiguous() && grad_p.dim() == 2 &&
                 grad_p.size(0) == p.size(0) && grad_p.size(1) == 5 &&
                 grad_p.scalar_type() == at::kFloat,
@@ -643,18 +786,21 @@ inline void launch_spectral_fast_backward(
 
     const int chunk_cap = spectral_fast_detail::choose_atom_chunk(atoms, no, ni);
     const bool single_chunk = (chunk_cap >= atoms);
-    const bool is_bf16 = (prec == PrecisionMode::BF16);
 
     auto f32_opts = p.options().dtype(at::kFloat);
     auto factor_opts = p.options().dtype(is_bf16 ? at::kBFloat16 : at::kFloat);
 
-    // Cast dw_hat ONCE outside chunk loop for BF16 (tiny: <= 512 KiB at n=512).
+    // Zero-cast when dw_hat is already BF16; otherwise cast once outside chunk loop.
     at::Tensor dw_hat_gemm;
     const void* dw_hat_ptr = nullptr;
     if (is_bf16) {
-        spectral_fast_detail::ScopedStreamBind bind(dev_idx, stream);
-        dw_hat_gemm = dw_hat.to(at::kBFloat16).contiguous();
-        dw_hat_ptr = dw_hat_gemm.data_ptr<at::BFloat16>();
+        if (dw_hat.scalar_type() == at::kBFloat16) {
+            dw_hat_ptr = dw_hat.data_ptr<at::BFloat16>();
+        } else {
+            spectral_fast_detail::ScopedStreamBind bind(dev_idx, stream);
+            dw_hat_gemm = dw_hat.to(at::kBFloat16).contiguous();
+            dw_hat_ptr = dw_hat_gemm.data_ptr<at::BFloat16>();
+        }
     } else {
         dw_hat_ptr = dw_hat.data_ptr<float>();
     }
@@ -665,7 +811,9 @@ inline void launch_spectral_fast_backward(
     if (single_chunk) {
         // Single-pass path with early buffer release to minimize peak transient VRAM.
         constexpr int kWarpsPerBlock = 4;
-        const unsigned int blocks = static_cast<unsigned int>((atoms + kWarpsPerBlock - 1) / kWarpsPerBlock);
+        const unsigned int blocks_x =
+            static_cast<unsigned int>((atoms + kWarpsPerBlock - 1) / kWarpsPerBlock);
+        const dim3 pair_grid(blocks_x, 2u, 1u);
 
         at::Tensor f_o = at::empty({atoms, no}, factor_opts);
         at::Tensor f_i = at::empty({atoms, ni}, factor_opts);
@@ -675,8 +823,8 @@ inline void launch_spectral_fast_backward(
         if (is_bf16) {
             auto* fo_bf = reinterpret_cast<__nv_bfloat16*>(f_o.data_ptr<at::BFloat16>());
             auto* fi_bf = reinterpret_cast<__nv_bfloat16*>(f_i.data_ptr<at::BFloat16>());
-            spectral_fast_detail::generate_spectral_basis_pair_kernel<__nv_bfloat16, false, kWarpsPerBlock>
-                <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+            spectral_fast_detail::build_spectral_basis_pair_kernel<__nv_bfloat16, false, kWarpsPerBlock>
+                <<<pair_grid, kWarpsPerBlock * 32, 0, stream>>>(
                     p_ptr, fo_bf, fi_bf, 0, atoms, no, ni, inv_speed_o, inv_speed_i);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             fo_ptr = fo_bf;
@@ -684,8 +832,8 @@ inline void launch_spectral_fast_backward(
         } else {
             float* fo_f = f_o.data_ptr<float>();
             float* fi_f = f_i.data_ptr<float>();
-            spectral_fast_detail::generate_spectral_basis_pair_kernel<float, false, kWarpsPerBlock>
-                <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+            spectral_fast_detail::build_spectral_basis_pair_kernel<float, false, kWarpsPerBlock>
+                <<<pair_grid, kWarpsPerBlock * 32, 0, stream>>>(
                     p_ptr, fo_f, fi_f, 0, atoms, no, ni, inv_speed_o, inv_speed_i);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             fo_ptr = fo_f;
@@ -736,7 +884,7 @@ inline void launch_spectral_fast_backward(
         dw_hat_gemm.reset();
 
         spectral_fast_detail::spectral_fast_bwd_reduce_kernel<kWarpsPerBlock>
-            <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+            <<<blocks_x, kWarpsPerBlock * 32, 0, stream>>>(
                 p_ptr,
                 u_o.data_ptr<float>(),
                 v_i.data_ptr<float>(),
@@ -765,15 +913,17 @@ inline void launch_spectral_fast_backward(
     for (int a0 = 0; a0 < atoms; a0 += chunk_cap) {
         const int cur_c = std::min(chunk_cap, atoms - a0);
         constexpr int kWarpsPerBlock = 4;
-        const unsigned int blocks = static_cast<unsigned int>((cur_c + kWarpsPerBlock - 1) / kWarpsPerBlock);
+        const unsigned int blocks_x =
+            static_cast<unsigned int>((cur_c + kWarpsPerBlock - 1) / kWarpsPerBlock);
+        const dim3 pair_grid(blocks_x, 2u, 1u);
 
         const void* fo_ptr = nullptr;
         const void* fi_ptr = nullptr;
         if (is_bf16) {
             auto* fo_bf = reinterpret_cast<__nv_bfloat16*>(f_o.data_ptr<at::BFloat16>());
             auto* fi_bf = reinterpret_cast<__nv_bfloat16*>(f_i.data_ptr<at::BFloat16>());
-            spectral_fast_detail::generate_spectral_basis_pair_kernel<__nv_bfloat16, false, kWarpsPerBlock>
-                <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+            spectral_fast_detail::build_spectral_basis_pair_kernel<__nv_bfloat16, false, kWarpsPerBlock>
+                <<<pair_grid, kWarpsPerBlock * 32, 0, stream>>>(
                     p_ptr, fo_bf, fi_bf, a0, cur_c, no, ni, inv_speed_o, inv_speed_i);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             fo_ptr = fo_bf;
@@ -781,8 +931,8 @@ inline void launch_spectral_fast_backward(
         } else {
             float* fo_f = f_o.data_ptr<float>();
             float* fi_f = f_i.data_ptr<float>();
-            spectral_fast_detail::generate_spectral_basis_pair_kernel<float, false, kWarpsPerBlock>
-                <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+            spectral_fast_detail::build_spectral_basis_pair_kernel<float, false, kWarpsPerBlock>
+                <<<pair_grid, kWarpsPerBlock * 32, 0, stream>>>(
                     p_ptr, fo_f, fi_f, a0, cur_c, no, ni, inv_speed_o, inv_speed_i);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             fo_ptr = fo_f;
@@ -828,7 +978,7 @@ inline void launch_spectral_fast_backward(
             stream);
 
         spectral_fast_detail::spectral_fast_bwd_reduce_kernel<kWarpsPerBlock>
-            <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+            <<<blocks_x, kWarpsPerBlock * 32, 0, stream>>>(
                 p_ptr,
                 uo_ptr,
                 vi_ptr,

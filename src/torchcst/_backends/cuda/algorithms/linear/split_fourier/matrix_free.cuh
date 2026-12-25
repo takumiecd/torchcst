@@ -1,6 +1,6 @@
 #pragma once
 
-// Matrix-free bounded-chunk Split Fourier forward and backward CUDA kernels.
+// Matrix-free bounded-chunk Split Fourier forward and backward CUDA kernels (v3 Turbo).
 //
 // Operates strictly in the interleaved spectral domain without ever
 // materializing W[no, ni], dW[no, ni], full F[A, n], or full H[B, A].
@@ -9,10 +9,16 @@
 // paired with direct cublasGemmEx Tensor Cores:
 //   - FP32_EXACT : CUBLAS_COMPUTE_32F_PEDANTIC (strict IEEE FP32)
 //   - TF32       : CUBLAS_COMPUTE_32F_FAST_TF32 (SM80+ TF32 Tensor Cores)
-//   - BF16       : CUDA_R_16BF inputs with CUBLAS_COMPUTE_32F (SM80+ BF16 Tensor Cores)
+//   - BF16       : CUDA_R_16BF direct basis output & inputs with CUBLAS_COMPUTE_32F
 //
-// Workspace stays strictly bounded (~2-4 MiB for chunk basis/U/V + <= 512 KiB
-// for a single reused H/G scratch buffer) and 100% CUDA Graph capturable.
+// v3 Turbo upgrades:
+//   - Rectangular-aware chunk sizing budgeted on (no + ni) (not 2*max(no, ni)),
+//     aligned to multiples of 32 for peak cuBLAS Tensor Core tile efficiency on
+//     MLP shapes (512x2048, 2048x512, 128x384, 16x8, non-pow2 multiples of 4).
+//   - 2 MiB reused H/G scratch buffer keeps B <= 1536 (at C <= 256) in a single
+//     microbatch (up to 3x fewer cuBLAS GEMMs per chunk).
+//   - Zero-modulo 2D grid-stride amp scaling kernel and __ldg BF16 cast kernel.
+//   - 100% CUDA Graph capturable (zero host syncs, zero dynamic allocations inside loops).
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -34,10 +40,10 @@
 namespace torchcst::split_fourier {
 namespace mf_detail {
 
-constexpr int kWarpsPerBlock = 4;  // 128 threads = 4 warps = 4 atoms per CTA
-constexpr int kMaxChunkBasisFloats = 262144;  // 1 MiB per axis chunk (<= 2-4 MiB total)
-constexpr int kMaxHgFloats = 131072;          // <= 512 KiB reused H/G scratch
-constexpr int64_t kMaxCachedBf16Bytes = 4LL * 1024LL * 1024LL;
+constexpr int kWarpsPerBlock = 4;                  // 128 threads = 4 warps = 4 atoms per CTA
+constexpr int kMaxChunkBasisPairFloats = 524288;   // <= 2 MiB combined (F_i + F_o), <= 2 MiB (U + V)
+constexpr int kMaxHgFloats = 524288;               // <= 2 MiB (FP32) / 1 MiB (BF16) reused H/G scratch
+constexpr int64_t kMaxCachedBf16Bytes = 8LL * 1024LL * 1024LL;
 
 inline c10::cuda::CUDAStream wrap_cuda_stream(cudaStream_t stream, c10::DeviceIndex dev) {
     auto cur = c10::cuda::getCurrentCUDAStream(dev);
@@ -156,11 +162,11 @@ __device__ __forceinline__ void store_spectral_pair(
 
 // -----------------------------------------------------------------------------
 // Kernel 1: Generate bounded spectral basis chunk F_chunk[c_cur, n]
-// 1 warp per atom, pure-FP32 recurrence with vectorized coalesced stores.
+// 1 warp per atom, pure-FP32 recurrence with direct float2 / bf16x2 stores.
 // -----------------------------------------------------------------------------
 
 template <typename ElemT, bool ScaleAmp>
-__global__ __launch_bounds__(128) void mf_gen_basis_kernel(
+__global__ __launch_bounds__(128, 8) void mf_gen_basis_kernel(
     const float* __restrict__ p,
     ElemT* __restrict__ f_out,
     int c_cur,
@@ -224,9 +230,10 @@ __global__ __launch_bounds__(128) void mf_gen_basis_kernel(
 //
 // Exact d_amp = sum_m U_chunk[a, m] * F_o[a, m] = sum_b H[b, a] * G[b, a]
 // (exact even when amp_a == 0, while d_co/d_so/d_ci/d_si are exact 0.0f).
+// Handles arbitrary square and rectangular (no, ni) >= 8 divisible by 4.
 // -----------------------------------------------------------------------------
 
-__global__ __launch_bounds__(128) void mf_reduce_uv_grad_p_kernel(
+__global__ __launch_bounds__(128, 6) void mf_reduce_uv_grad_p_kernel(
     const float* __restrict__ u_chunk,  // [c_cur, no] = sum_b H_chunk^T @ dY_hat
     const float* __restrict__ v_chunk,  // [c_cur, ni] = sum_b G_chunk^T @ X_hat
     const float* __restrict__ p,        // [A, 5]
@@ -351,7 +358,7 @@ __global__ __launch_bounds__(128) void mf_reduce_uv_grad_p_kernel(
 }
 
 // -----------------------------------------------------------------------------
-// Small utility kernels: BF16 cast and in-place column amp scaling
+// Utility kernels: vectorized BF16 cast and zero-modulo 2D column amp scaling
 // -----------------------------------------------------------------------------
 
 __global__ void mf_cast_f32_to_bf16_kernel(
@@ -359,7 +366,7 @@ __global__ void mf_cast_f32_to_bf16_kernel(
     const int64_t idx = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) * 2;
     if (idx + 1 < numel) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-        const float2 v = *reinterpret_cast<const float2*>(src + idx);
+        const float2 v = __ldg(reinterpret_cast<const float2*>(src + idx));
         *reinterpret_cast<__nv_bfloat162*>(dst + idx) = __floats2bfloat162_rn(v.x, v.y);
 #else
         (void)src;
@@ -367,27 +374,34 @@ __global__ void mf_cast_f32_to_bf16_kernel(
 #endif
     } else if (idx < numel) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-        dst[idx] = __float2bfloat16_rn(src[idx]);
+        dst[idx] = __float2bfloat16_rn(__ldg(src + idx));
 #endif
     }
 }
 
+// 2D zero-modulo in-place column scaling: mat[row, col] *= p[a0 + col, 0]
 template <typename ElemT>
 __global__ void mf_scale_cols_amp_inplace_kernel(
     ElemT* __restrict__ mat, const float* __restrict__ p, int b_cur, int c_cur, int a0) {
-    const int64_t total = int64_t(b_cur) * c_cur;
-    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= total) {
+    const int col = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                    static_cast<int>(threadIdx.x);
+    if (col >= c_cur) {
         return;
     }
-    const int col = static_cast<int>(idx % c_cur);
-    const float amp = p[int64_t(a0 + col) * 5];
-    if constexpr (std::is_same_v<ElemT, float>) {
-        mat[idx] *= amp;
-    } else {
+    const float amp = __ldg(p + int64_t(a0 + col) * 5);
+    const int row_start = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.y) +
+                          static_cast<int>(threadIdx.y);
+    const int row_step = static_cast<int>(gridDim.y) * static_cast<int>(blockDim.y);
+
+    for (int row = row_start; row < b_cur; row += row_step) {
+        const int64_t idx = int64_t(row) * c_cur + col;
+        if constexpr (std::is_same_v<ElemT, float>) {
+            mat[idx] *= amp;
+        } else {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-        mat[idx] = __float2bfloat16_rn(__bfloat162float(mat[idx]) * amp);
+            mat[idx] = __float2bfloat16_rn(__bfloat162float(mat[idx]) * amp);
 #endif
+        }
     }
 }
 
@@ -410,10 +424,11 @@ inline void launch_cast_f32_to_bf16(
 template <typename ElemT>
 inline void launch_scale_cols_amp_inplace(
     ElemT* mat, const float* p, int b_cur, int c_cur, int a0, cudaStream_t stream) {
-    const int64_t total = int64_t(b_cur) * c_cur;
-    const int block = 256;
-    const int grid = static_cast<int>((total + block - 1) / block);
-    mf_scale_cols_amp_inplace_kernel<ElemT><<<grid, block, 0, stream>>>(mat, p, b_cur, c_cur, a0);
+    const dim3 block(32, 8);
+    const int grid_x = (c_cur + 31) / 32;
+    const int grid_y = std::min((b_cur + 7) / 8, 32768);
+    mf_scale_cols_amp_inplace_kernel<ElemT><<<dim3(grid_x, grid_y), block, 0, stream>>>(
+        mat, p, b_cur, c_cur, a0);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -577,13 +592,19 @@ inline void gemm_rm_tn(
         tag);
 }
 
+// Rectangular-aware chunk sizing budgeted on (no + ni) so combined (F_i + F_o)
+// stays <= 2 MiB (<= 1 MiB in BF16) and Tensor Core chunks align to multiples of 32.
 inline void choose_chunk_schedule(
     int B, int A, int no, int ni, int& b_micro, int& c_chunk) {
-    const int max_n = std::max(no, ni);
-    const int c_cap = std::max(32, std::min(256, kMaxChunkBasisFloats / std::max(1, max_n)));
+    const int sum_n = std::max(1, no + ni);
+    int c_cap = std::max(32, std::min(512, kMaxChunkBasisPairFloats / sum_n));
+    c_cap = std::max(32, c_cap & ~31);
     c_chunk = std::min(A, c_cap);
-    const int b_cap = std::max(64, kMaxHgFloats / std::max(1, c_chunk));
-    b_micro = std::min(B, b_cap);
+    int b_cap = std::max(64, kMaxHgFloats / std::max(1, c_chunk));
+    if (b_cap < B && b_cap >= 64) {
+        b_cap &= ~63;
+    }
+    b_micro = std::min(B, std::max(1, b_cap));
 }
 
 }  // namespace mf_detail
@@ -797,8 +818,9 @@ inline void launch_matrix_free_backward(
     at::Tensor u_buf = compute_dp ? at::empty({c_chunk, no}, f32_opts) : at::Tensor();
     at::Tensor v_buf = compute_dp ? at::empty({c_chunk, ni}, f32_opts) : at::Tensor();
 
-    const bool cache_all_bf16 =
-        use_bf16 && (int64_t(B) * (ni + no) * 2 <= mf_detail::kMaxCachedBf16Bytes);
+    const int64_t bf16_total_bytes =
+        int64_t(B) * (no + (compute_dp ? ni : 0)) * 2;
+    const bool cache_all_bf16 = use_bf16 && (bf16_total_bytes <= mf_detail::kMaxCachedBf16Bytes);
     at::Tensor dy_bf16_buf;
     at::Tensor x_bf16_buf;
     if (use_bf16) {

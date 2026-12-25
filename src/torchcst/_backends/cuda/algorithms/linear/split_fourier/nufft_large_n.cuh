@@ -1,27 +1,30 @@
 #pragma once
 
 // 1D Exponential-of-Semicircle (ES / Barnett-FINUFFT) large-N fast path for
-// Split Fourier Linear forward and backward passes.
+// Split Fourier Linear forward and backward passes (v3 Turbo).
 //
 // Complexity: O(B * (n log n + A * W)) with W = 8 (independent of n per atom),
 // achieving ~3e-7 .. 6e-7 (< 1e-6) relative L2 error in FP32 across all
-// n >= 32 (divisible by 4), arbitrary centers c (including exact integer sites
-// and large |c|), and exact zero-amplitude behavior.
+// n >= 32 (divisible by 4), square and rectangular (no, ni), arbitrary centers
+// (including exact integer sites and |c| = 1e5), and exact amp == 0 behavior.
 //
-// Round-2 performance architecture:
+// v3 Turbo architecture (SM80 / SM86 / SM89 Ada L4 / SM90a / SM100a / SM120a):
 //   - NEVER materializes W[no, ni], dW[no, ni], F[A, n], OR H[B, A].
-//   - 1 quarter-warp (8 lanes = W) per atom, 16 atoms per 128-thread CTA:
-//     computes ES weights, grid indices, band gains, and centering phases
-//     EXACTLY ONCE per atom in registers, then reuses them across all B_micro
-//     batch rows (4x-12x less trig/exp work vs v1).
-//   - L2-tiled staggered batch traversal (kBTile = 32) eliminates cross-SM
-//     atomicAdd contention on grid_out / grid_dx while keeping active working
-//     set inside L2 cache, with 2x batch unrolling for higher MLP.
-//   - Full-grid coalesced Type-2 pack kernels eliminate cudaMemsetAsync passes;
-//     when no == ni in backward, batches dy_hat + x_hat + both derivatives into
-//     ONE single cuFFT call (only 4 cuFFT calls per full fwd+bwd step!).
-//   - B_micro up to 32 MiB grid scratch keeps B <= 128 (at n <= 2048) and
-//     B <= 64 (at n <= 4096) in a SINGLE microbatch with ZERO grad_p atomics.
+//   - CUDA-Graph-safe cached per-device hardware query (totalGlobalMem, L2 size,
+//     SM count cached once in static atomics; NEVER calls cudaMemGetInfo!).
+//   - Adaptive scratch budget (48 MiB on <=10 GB, 128 MiB on 12-28 GB e.g. L4,
+//     192 MiB on >=28 GB e.g. A100/H100/RTX PRO 6000) keeps N=16384, B=128 in
+//     ONE single microbatch with ZERO grad_p atomics (eliminating the v2 4.2x
+//     microbatch cliff!). Clean multiple-of-16 microbatches when B is huge.
+//   - Dynamic L2-resident staggered batch tiling (b_tile = 64 by default, or
+//     32 only when max(no, ni) > 8192 && b_cur > 64 && L2 < 64 MiB, never < 32)
+//     with bitwise masking (& (b_tile - 1)) on full tiles and 2x forward MLP.
+//   - 2D grid-stride Type-2 pack & Type-1 unpack kernels eliminate ALL 64-bit
+//     integer divides/modulos for both pow2 and non-pow2 L, with zero-memset
+//     full-grid packing and generalized dual-axis 4-in-1 batched cuFFT whenever
+//     nf_out == nf_in (covering all square no == ni AND 3:4 rectangular pairs).
+//   - Compact 2-stage __ldg prefetching (F_out+F_in, then Fd_out+Fd_in) in
+//     nufft_bwd_fused_kernel overlaps L2/DRAM fetches without register spills.
 //   - Delegates small axes (no < 32 or ni < 32) cleanly to matrix_free.cuh.
 
 #include <ATen/ATen.h>
@@ -33,6 +36,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 
@@ -45,8 +49,65 @@ namespace nufft_detail {
 constexpr int kEsWidth = 8;           // W = 8 (matches 8-lane quarter-warp)
 constexpr float kEsBetaF = 18.4f;     // Barnett optimal beta = 2.30 * W for sigma >= 2
 constexpr int kAtomsPerBlock = 16;    // 128 threads = 16 quarter-warps = 16 atoms per CTA
-constexpr int kBTile = 32;            // L2-resident staggered batch tile size
-constexpr int64_t kMaxGridScratchBytes = 32LL * 1024LL * 1024LL;
+constexpr int kMaxCachedDevices = 64;
+
+struct DeviceHwInfo {
+    int64_t total_global_mem;
+    int l2_cache_bytes;
+    int sm_count;
+};
+
+// CUDA-Graph-safe cached per-device hardware query.
+// Populated once per device index during warmup/first call; subsequent calls
+// (including during CUDA Graph capture/replay) perform only relaxed/acquire
+// atomic loads with ZERO CUDA runtime calls and NEVER call cudaMemGetInfo.
+inline DeviceHwInfo get_device_hw_info(int device_index) {
+    static std::atomic<int> initialized[kMaxCachedDevices];
+    static int64_t cached_mem[kMaxCachedDevices];
+    static int cached_l2[kMaxCachedDevices];
+    static int cached_sm[kMaxCachedDevices];
+
+    if (device_index >= 0 && device_index < kMaxCachedDevices) {
+        if (initialized[device_index].load(std::memory_order_acquire) == 2) {
+            return DeviceHwInfo{
+                cached_mem[device_index],
+                cached_l2[device_index],
+                cached_sm[device_index],
+            };
+        }
+    }
+
+    int64_t total_mem = 8LL * 1024LL * 1024LL * 1024LL;
+    int l2_bytes = 4 * 1024 * 1024;
+    int sm_count = 46;
+
+    int attr_val = 0;
+    if (cudaDeviceGetAttribute(&attr_val, cudaDevAttrL2CacheSize, device_index) == cudaSuccess &&
+        attr_val > 0) {
+        l2_bytes = attr_val;
+    }
+    if (cudaDeviceGetAttribute(&attr_val, cudaDevAttrMultiProcessorCount, device_index) ==
+            cudaSuccess &&
+        attr_val > 0) {
+        sm_count = attr_val;
+    }
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, device_index) == cudaSuccess && prop.totalGlobalMem > 0) {
+        total_mem = static_cast<int64_t>(prop.totalGlobalMem);
+    }
+
+    if (device_index >= 0 && device_index < kMaxCachedDevices) {
+        int expected = 0;
+        if (initialized[device_index].compare_exchange_strong(
+                expected, 1, std::memory_order_acq_rel)) {
+            cached_mem[device_index] = total_mem;
+            cached_l2[device_index] = l2_bytes;
+            cached_sm[device_index] = sm_count;
+            initialized[device_index].store(2, std::memory_order_release);
+        }
+    }
+    return DeviceHwInfo{total_mem, l2_bytes, sm_count};
+}
 
 inline int next_pow2(int v) {
     int p = 1;
@@ -104,6 +165,7 @@ __device__ __forceinline__ void compute_es_lane(
     const float u_frac = static_cast<float>(u64 - u_floor_d);
 
     // Support W = 8, half-width = 4.0f -> z = (q - 3 - u_frac) / 4 in (-1, 1]
+    // nf is always a power of 2 >= 32, so bitmask & (nf - 1) replaces modulo.
     const int t_q = u_floor - 3 + q;
     idx_q = (t_q + nf) & (nf - 1);
     const float z = (static_cast<float>(q - 3) - u_frac) * 0.25f;
@@ -123,7 +185,7 @@ __device__ __forceinline__ void compute_es_lane(
 }
 
 // -----------------------------------------------------------------------------
-// Small GPU utility kernels: inv_psi(m), zero-memset Type-2 pack, Type-1 unpack
+// Small GPU utility kernels: inv_psi(m), zero-div 2D Type-2 pack, Type-1 unpack
 // -----------------------------------------------------------------------------
 
 __global__ void compute_inv_psi_kernel(float* __restrict__ inv_psi, int L, int nf) {
@@ -184,7 +246,7 @@ __global__ void compute_inv_psi_kernel(float* __restrict__ inv_psi, int L, int n
     inv_psi[idx] = static_cast<float>(1.0 / sum);
 }
 
-// Full-grid coalesced Type-2 pack: writes ALL [b_cur, 2, nf] bins directly
+// 2D zero-divide coalesced Type-2 pack: writes ALL [b_cur, 2, nf] bins directly
 // (zero-filling unused middle frequencies) -> eliminates cudaMemsetAsync pass!
 template <bool WithDeriv>
 __global__ void nufft_pack_type2_full_kernel(
@@ -194,19 +256,17 @@ __global__ void nufft_pack_type2_full_kernel(
     int b_cur,
     int n,
     int nf) {
+    const int bin = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                    static_cast<int>(threadIdx.x);
+    if (bin >= nf) {
+        return;
+    }
     const int L = n >> 2;
     const int k_mid = L >> 1;
     const int pos_end = L - k_mid;
     const int neg_start = nf - k_mid;
-    const int64_t total = int64_t(b_cur) * 2 * nf;
-    const int64_t tid = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (tid >= total) {
-        return;
-    }
-    const int bin = static_cast<int>(tid & (nf - 1));
-    const int64_t row = tid / nf;
-    const int band = static_cast<int>(row & 1);
-    const int b = static_cast<int>(row >> 1);
+    const int total_rows = b_cur * 2;
+    const int64_t plane = int64_t(total_rows) * nf;
 
     int m = 0;
     int idx = -1;
@@ -219,79 +279,124 @@ __global__ void nufft_pack_type2_full_kernel(
     }
 
     if (idx >= 0) {
-        const int k = band * L + idx;
         const float inv_p = __ldg(inv_psi + idx);
-        const float2 v = __ldg(reinterpret_cast<const float2*>(v_hat + int64_t(b) * n) + k);
-        grid_all[tid] = make_float2(v.x * inv_p, -v.y * inv_p);
-        if constexpr (WithDeriv) {
-            const float mf = static_cast<float>(m) * inv_p;
-            grid_all[tid + total] = make_float2(mf * v.y, mf * v.x);
+        const float mf = static_cast<float>(m) * inv_p;
+        for (int row = static_cast<int>(blockIdx.y); row < total_rows;
+             row += static_cast<int>(gridDim.y)) {
+            const int band = row & 1;
+            const int b = row >> 1;
+            const int k = band * L + idx;
+            const float2 v = __ldg(reinterpret_cast<const float2*>(v_hat + int64_t(b) * n) + k);
+            const int64_t out_off = int64_t(row) * nf + bin;
+            grid_all[out_off] = make_float2(v.x * inv_p, -v.y * inv_p);
+            if constexpr (WithDeriv) {
+                grid_all[out_off + plane] = make_float2(mf * v.y, mf * v.x);
+            }
         }
     } else {
-        grid_all[tid] = make_float2(0.0f, 0.0f);
-        if constexpr (WithDeriv) {
-            grid_all[tid + total] = make_float2(0.0f, 0.0f);
+        const float2 z = make_float2(0.0f, 0.0f);
+        for (int row = static_cast<int>(blockIdx.y); row < total_rows;
+             row += static_cast<int>(gridDim.y)) {
+            const int64_t out_off = int64_t(row) * nf + bin;
+            grid_all[out_off] = z;
+            if constexpr (WithDeriv) {
+                grid_all[out_off + plane] = z;
+            }
         }
     }
 }
 
-// Dual-axis Type-2 pack when no == ni && compute_dp: packs dy_hat (+ deriv) into
-// [0..2*b_cur, 2, nf] and x_hat (+ deriv) into [2*b_cur..4*b_cur, 2, nf] in ONE launch,
-// enabling ONE single batched cuFFT call for all 4 backward grids!
+// Generalized dual-axis 2D Type-2 pack when nf_out == nf_in && compute_dp
+// (handles ALL square no == ni AND rectangular pairs sharing nf, e.g. 384x512, 1536x2048):
+// packs dy_hat (+ deriv) into [0..2*b_cur, 2, nf] and x_hat (+ deriv) into
+// [2*b_cur..4*b_cur, 2, nf] in ONE launch for ONE single batched cuFFT call!
 __global__ void nufft_pack_type2_dual_full_kernel(
     const float* __restrict__ dy_hat,
     const float* __restrict__ x_hat,
-    const float* __restrict__ inv_psi,
+    const float* __restrict__ inv_psi_o,
+    const float* __restrict__ inv_psi_i,
     float2* __restrict__ grid_both,
     int b_cur,
-    int n,
+    int no,
+    int ni,
     int nf) {
-    const int L = n >> 2;
-    const int k_mid = L >> 1;
-    const int pos_end = L - k_mid;
-    const int neg_start = nf - k_mid;
-    const int64_t plane = int64_t(b_cur) * 2 * nf;
-    const int64_t tid = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (tid >= plane) {
+    const int bin = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                    static_cast<int>(threadIdx.x);
+    if (bin >= nf) {
         return;
     }
-    const int bin = static_cast<int>(tid & (nf - 1));
-    const int64_t row = tid / nf;
-    const int band = static_cast<int>(row & 1);
-    const int b = static_cast<int>(row >> 1);
 
-    int m = 0;
-    int idx = -1;
-    if (bin < pos_end) {
-        m = bin;
-        idx = bin + k_mid;
-    } else if (bin >= neg_start) {
-        m = bin - nf;
-        idx = bin - nf + k_mid;
+    const int Lo = no >> 2;
+    const int ko_mid = Lo >> 1;
+    const int pos_end_o = Lo - ko_mid;
+    const int neg_start_o = nf - ko_mid;
+
+    const int Li = ni >> 2;
+    const int ki_mid = Li >> 1;
+    const int pos_end_i = Li - ki_mid;
+    const int neg_start_i = nf - ki_mid;
+
+    const int total_rows = b_cur * 2;
+    const int64_t plane = int64_t(total_rows) * nf;
+
+    int mo = 0;
+    int idx_o = -1;
+    if (bin < pos_end_o) {
+        mo = bin;
+        idx_o = bin + ko_mid;
+    } else if (bin >= neg_start_o) {
+        mo = bin - nf;
+        idx_o = bin - nf + ko_mid;
     }
 
-    if (idx >= 0) {
-        const int k = band * L + idx;
-        const float inv_p = __ldg(inv_psi + idx);
-        const float mf = static_cast<float>(m) * inv_p;
+    int mi = 0;
+    int idx_i = -1;
+    if (bin < pos_end_i) {
+        mi = bin;
+        idx_i = bin + ki_mid;
+    } else if (bin >= neg_start_i) {
+        mi = bin - nf;
+        idx_i = bin - nf + ki_mid;
+    }
 
-        const float2 dy = __ldg(reinterpret_cast<const float2*>(dy_hat + int64_t(b) * n) + k);
-        grid_both[tid] = make_float2(dy.x * inv_p, -dy.y * inv_p);
-        grid_both[tid + plane] = make_float2(mf * dy.y, mf * dy.x);
+    const float inv_po = (idx_o >= 0) ? __ldg(inv_psi_o + idx_o) : 0.0f;
+    const float mfo = static_cast<float>(mo) * inv_po;
+    const float inv_pi = (idx_i >= 0) ? __ldg(inv_psi_i + idx_i) : 0.0f;
+    const float mfi = static_cast<float>(mi) * inv_pi;
+    const float2 zero2 = make_float2(0.0f, 0.0f);
 
-        const float2 x = __ldg(reinterpret_cast<const float2*>(x_hat + int64_t(b) * n) + k);
-        grid_both[tid + 2 * plane] = make_float2(x.x * inv_p, -x.y * inv_p);
-        grid_both[tid + 3 * plane] = make_float2(mf * x.y, mf * x.x);
-    } else {
-        const float2 z = make_float2(0.0f, 0.0f);
-        grid_both[tid] = z;
-        grid_both[tid + plane] = z;
-        grid_both[tid + 2 * plane] = z;
-        grid_both[tid + 3 * plane] = z;
+    for (int row = static_cast<int>(blockIdx.y); row < total_rows;
+         row += static_cast<int>(gridDim.y)) {
+        const int band = row & 1;
+        const int b = row >> 1;
+        const int64_t out_off = int64_t(row) * nf + bin;
+
+        if (idx_o >= 0) {
+            const int ko = band * Lo + idx_o;
+            const float2 dy =
+                __ldg(reinterpret_cast<const float2*>(dy_hat + int64_t(b) * no) + ko);
+            grid_both[out_off] = make_float2(dy.x * inv_po, -dy.y * inv_po);
+            grid_both[out_off + plane] = make_float2(mfo * dy.y, mfo * dy.x);
+        } else {
+            grid_both[out_off] = zero2;
+            grid_both[out_off + plane] = zero2;
+        }
+
+        if (idx_i >= 0) {
+            const int ki = band * Li + idx_i;
+            const float2 x =
+                __ldg(reinterpret_cast<const float2*>(x_hat + int64_t(b) * ni) + ki);
+            grid_both[out_off + 2 * plane] = make_float2(x.x * inv_pi, -x.y * inv_pi);
+            grid_both[out_off + 3 * plane] = make_float2(mfi * x.y, mfi * x.x);
+        } else {
+            grid_both[out_off + 2 * plane] = zero2;
+            grid_both[out_off + 3 * plane] = zero2;
+        }
     }
 }
 
-// Unpack spec[B_cur, 2, Nf] -> out_hat[B_cur, n] with deconvolution by inv_psi[idx]
+// 2D zero-divide Type-1 unpack: spec[B_cur, 2, Nf] -> out_hat[B_cur, n]
+// Eliminates all % L and / L divisions for both pow2 and non-pow2 L!
 __global__ void nufft_unpack_type1_kernel(
     const float2* __restrict__ spec,
     const float* __restrict__ inv_psi,
@@ -300,33 +405,34 @@ __global__ void nufft_unpack_type1_kernel(
     int n,
     int nf) {
     const int L = n >> 2;
-    const int k_mid = L >> 1;
-    const int64_t total = int64_t(b_cur) * 2 * L;
-    const int64_t tid = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (tid >= total) {
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                    static_cast<int>(threadIdx.x);
+    if (idx >= L) {
         return;
     }
-    const int idx = static_cast<int>(tid % L);
-    const int64_t tmp = tid / L;
-    const int band = static_cast<int>(tmp & 1);
-    const int b = static_cast<int>(tmp >> 1);
-
-    const int k = band * L + idx;
+    const int k_mid = L >> 1;
     const int m = idx - k_mid;
     const int bin = (m + nf) & (nf - 1);
     const float inv_p = __ldg(inv_psi + idx);
+    const int total_rows = b_cur * 2;
 
-    const float2 val = __ldg(spec + (int64_t(b) * 2 + band) * nf + bin);
-    reinterpret_cast<float2*>(out_hat + int64_t(b) * n)[k] =
-        make_float2(val.x * inv_p, val.y * inv_p);
+    for (int row = static_cast<int>(blockIdx.y); row < total_rows;
+         row += static_cast<int>(gridDim.y)) {
+        const int band = row & 1;
+        const int b = row >> 1;
+        const int k = band * L + idx;
+        const float2 val = __ldg(spec + int64_t(row) * nf + bin);
+        reinterpret_cast<float2*>(out_hat + int64_t(b) * n)[k] =
+            make_float2(val.x * inv_p, val.y * inv_p);
+    }
 }
 
 // -----------------------------------------------------------------------------
 // Fused Forward Kernel: 1 quarter-warp (8 lanes = W) per atom, 16 atoms per CTA!
 //
 // Computes ES weights/indices/phases ONCE per atom in registers, then traverses
-// all b in [b_start, b_end) in L2-resident staggered tiles of 32 (2x unrolled),
-// eliminating cross-SM atomicAdd contention and redundant ES evaluations.
+// all b in [b_start, b_end) in L2-resident staggered tiles of b_tile (32 or 64,
+// 2x unrolled), using bitmask & (b_tile - 1) on full tiles.
 // -----------------------------------------------------------------------------
 
 __global__ __launch_bounds__(128) void nufft_fwd_interp_spread_kernel(
@@ -341,7 +447,8 @@ __global__ __launch_bounds__(128) void nufft_fwd_interp_spread_kernel(
     int nf_in,
     double inv_speed_o,
     double inv_speed_i,
-    int b_per_block) {
+    int b_per_block,
+    int b_tile) {
     const int tid = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
@@ -390,13 +497,14 @@ __global__ __launch_bounds__(128) void nufft_fwd_interp_spread_kernel(
     const float spread1_im = (amp * go_hi) * po1_im * wo;
 
     const int stagger_seed = static_cast<int>(blockIdx.x) * 7 + warp_id * 3 + g;
+    const int b_tile_mask = b_tile - 1;
     const int64_t in_stride = int64_t(2) * nf_in;
     const int64_t out_stride_f = int64_t(4) * nf_out;
     const int64_t out_band1_f = int64_t(2) * nf_out;
 
-    for (int tile0 = b_start; tile0 < b_end; tile0 += kBTile) {
-        const int tile_len = min(kBTile, b_end - tile0);
-        int off = stagger_seed % tile_len;
+    for (int tile0 = b_start; tile0 < b_end; tile0 += b_tile) {
+        const int tile_len = min(b_tile, b_end - tile0);
+        int off = (tile_len == b_tile) ? (stagger_seed & b_tile_mask) : (stagger_seed % tile_len);
         int step = 0;
 
         // 2x unrolled staggered batch traversal for higher L2 MLP & zero contention
@@ -468,10 +576,11 @@ __global__ __launch_bounds__(128) void nufft_fwd_interp_spread_kernel(
 // -----------------------------------------------------------------------------
 // Fused Backward Kernel: 1 quarter-warp (8 lanes = W) per atom, 16 atoms per CTA!
 //
-// Computes ES weights/indices/phases ONCE per atom in registers, reuses them
-// across all b in [b_start, b_end) in staggered L2 tiles, accumulates grad_p
-// in lane q == 0 with ZERO cross-quarter-warp shuffles and ZERO grad_p atomics
-// whenever grid_b == 1!
+// Computes ES weights/indices/phases ONCE per atom in registers, uses compact
+// 2-stage __ldg prefetching (F_out+F_in, then Fd_out+Fd_in) to avoid register
+// spilling on sm_86/sm_89, traverses L2-resident staggered tiles (b_tile in
+// {32, 64}), and accumulates grad_p in lane q == 0 with ZERO grad_p atomics
+// when grid_b == 1!
 // -----------------------------------------------------------------------------
 
 template <bool ComputeDx, bool ComputeDp>
@@ -490,6 +599,7 @@ __global__ __launch_bounds__(128) void nufft_bwd_fused_kernel(
     double inv_speed_o,
     double inv_speed_i,
     int b_per_block,
+    int b_tile,
     bool accum_direct,
     bool use_atomic_gp) {
     const int tid = static_cast<int>(threadIdx.x);
@@ -559,6 +669,7 @@ __global__ __launch_bounds__(128) void nufft_bwd_fused_kernel(
     float acc_si = 0.0f;
 
     const int stagger_seed = static_cast<int>(blockIdx.x) * 7 + warp_id * 3 + g;
+    const int b_tile_mask = b_tile - 1;
     const int64_t out_stride = int64_t(2) * nf_out;
     const int64_t in_stride = int64_t(2) * nf_in;
     const int64_t out_deriv_off = int64_t(b_cur) * out_stride;
@@ -566,19 +677,29 @@ __global__ __launch_bounds__(128) void nufft_bwd_fused_kernel(
     const int64_t dx_stride_f = int64_t(4) * nf_in;
     const int64_t dx_band1_f = int64_t(2) * nf_in;
 
-    for (int tile0 = b_start; tile0 < b_end; tile0 += kBTile) {
-        const int tile_len = min(kBTile, b_end - tile0);
-        int off = stagger_seed % tile_len;
+    for (int tile0 = b_start; tile0 < b_end; tile0 += b_tile) {
+        const int tile_len = min(b_tile, b_end - tile0);
+        int off = (tile_len == b_tile) ? (stagger_seed & b_tile_mask) : (stagger_seed % tile_len);
 
         for (int step = 0; step < tile_len; ++step) {
             const int b = tile0 + off;
             if (++off == tile_len) off = 0;
 
-            // 1. Interpolate G[b, a] from F_out
+            // Stage 1 prefetch: overlap F_out and F_in loads without inflating live registers
             const int64_t row_o = int64_t(b) * out_stride + idx_o;
             const float2 fo0 = __ldg(f_out_all + row_o);
             const float2 fo1 = __ldg(f_out_all + row_o + nf_out);
 
+            int64_t row_i = 0;
+            float2 fi0 = make_float2(0.0f, 0.0f);
+            float2 fi1 = make_float2(0.0f, 0.0f);
+            if constexpr (ComputeDp) {
+                row_i = int64_t(b) * in_stride + idx_i;
+                fi0 = __ldg(f_in_all + row_i);
+                fi1 = __ldg(f_in_all + row_i + nf_in);
+            }
+
+            // 1. Reduce G[b, a] from F_out
             const float to0_re = qwarp_sum(fo0.x * wo, qmask);
             const float to0_im = qwarp_sum(fo0.y * wo, qmask);
             const float to1_re = qwarp_sum(fo1.x * wo, qmask);
@@ -587,7 +708,7 @@ __global__ __launch_bounds__(128) void nufft_bwd_fused_kernel(
             const float so1_re = fmaf(to1_re, po1_re, -to1_im * po1_im);
             const float g_ba = fmaf(go_lo, so0_re, go_hi * so1_re);
 
-            // 2. Spread G[b, a] * amp into grid_dx (for dX_hat)
+            // 2. Fire-and-forget spread of G[b, a] * amp into grid_dx (for dX_hat)
             if constexpr (ComputeDx) {
                 if (nonzero_amp) {
                     const int64_t dx0 = int64_t(b) * dx_stride_f + int64_t(idx_i) * 2;
@@ -598,12 +719,8 @@ __global__ __launch_bounds__(128) void nufft_bwd_fused_kernel(
                 }
             }
 
-            // 3. Interpolate H[b, a] and exact spectral derivatives for grad_p
+            // 3. Reduce H[b, a] and exact spectral derivatives for grad_p
             if constexpr (ComputeDp) {
-                const int64_t row_i = int64_t(b) * in_stride + idx_i;
-                const float2 fi0 = __ldg(f_in_all + row_i);
-                const float2 fi1 = __ldg(f_in_all + row_i + nf_in);
-
                 const float ti0_re = qwarp_sum(fi0.x * wi, qmask);
                 const float ti0_im = qwarp_sum(fi0.y * wi, qmask);
                 const float ti1_re = qwarp_sum(fi1.x * wi, qmask);
@@ -617,6 +734,7 @@ __global__ __launch_bounds__(128) void nufft_bwd_fused_kernel(
                 }
 
                 if (nonzero_amp) {
+                    // Stage 2 prefetch: Fd_out + Fd_in reuse dead fo/fi registers (zero spills!)
                     const float2 fdo0 = __ldg(f_out_all + row_o + out_deriv_off);
                     const float2 fdo1 = __ldg(f_out_all + row_o + out_deriv_off + nf_out);
                     const float2 fdi0 = __ldg(f_in_all + row_i + in_deriv_off);
@@ -694,7 +812,7 @@ __global__ __launch_bounds__(128) void nufft_bwd_fused_kernel(
 }
 
 // -----------------------------------------------------------------------------
-// Host helpers for NUFFT Type-2 / Type-1 stages
+// Host helpers for NUFFT Type-2 / Type-1 stages & adaptive L2/VRAM scheduling
 // -----------------------------------------------------------------------------
 
 inline at::Tensor make_inv_psi(
@@ -720,10 +838,10 @@ inline at::Tensor run_type2_fft(
     const int batch_fft = WithDeriv ? (2 * b_cur) : b_cur;
     at::Tensor grid_all = at::empty({batch_fft, 2, nf}, c64_opts);
 
-    const int64_t total = int64_t(b_cur) * 2 * nf;
     const int block = 256;
-    const int grid = static_cast<int>((total + block - 1) / block);
-    nufft_pack_type2_full_kernel<WithDeriv><<<grid, block, 0, stream>>>(
+    const int grid_x = (nf + block - 1) / block;
+    const int grid_y = std::min(b_cur * 2, 32768);
+    nufft_pack_type2_full_kernel<WithDeriv><<<dim3(grid_x, grid_y), block, 0, stream>>>(
         v_hat_ptr,
         inv_psi.data_ptr<float>(),
         reinterpret_cast<float2*>(grid_all.data_ptr()),
@@ -732,6 +850,7 @@ inline at::Tensor run_type2_fft(
         nf);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
+    // Uses PyTorch's per-device LRU cached cuFFT plans & caching-allocator workspace.
     at::Tensor f_grid = at::fft_ifft(
         grid_all, static_cast<int64_t>(nf), /*dim=*/-1, c10::string_view("forward"));
     if (!f_grid.is_contiguous()) {
@@ -743,24 +862,28 @@ inline at::Tensor run_type2_fft(
 inline at::Tensor run_type2_dual_fft(
     const float* dy_hat_ptr,
     const float* x_hat_ptr,
-    const at::Tensor& inv_psi,
+    const at::Tensor& inv_psi_o,
+    const at::Tensor& inv_psi_i,
     int b_cur,
-    int n,
+    int no,
+    int ni,
     int nf,
     const at::TensorOptions& c64_opts,
     cudaStream_t stream) {
     at::Tensor grid_both = at::empty({4 * b_cur, 2, nf}, c64_opts);
 
-    const int64_t plane = int64_t(b_cur) * 2 * nf;
     const int block = 256;
-    const int grid = static_cast<int>((plane + block - 1) / block);
-    nufft_pack_type2_dual_full_kernel<<<grid, block, 0, stream>>>(
+    const int grid_x = (nf + block - 1) / block;
+    const int grid_y = std::min(b_cur * 2, 32768);
+    nufft_pack_type2_dual_full_kernel<<<dim3(grid_x, grid_y), block, 0, stream>>>(
         dy_hat_ptr,
         x_hat_ptr,
-        inv_psi.data_ptr<float>(),
+        inv_psi_o.data_ptr<float>(),
+        inv_psi_i.data_ptr<float>(),
         reinterpret_cast<float2*>(grid_both.data_ptr()),
         b_cur,
-        n,
+        no,
+        ni,
         nf);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
@@ -787,10 +910,10 @@ inline void run_type1_ifft_unpack(
     }
 
     const int L = n >> 2;
-    const int64_t total = int64_t(b_cur) * 2 * L;
     const int block = 256;
-    const int grid = static_cast<int>((total + block - 1) / block);
-    nufft_unpack_type1_kernel<<<grid, block, 0, stream>>>(
+    const int grid_x = (L + block - 1) / block;
+    const int grid_y = std::min(b_cur * 2, 32768);
+    nufft_unpack_type1_kernel<<<dim3(grid_x, grid_y), block, 0, stream>>>(
         reinterpret_cast<const float2*>(spec.data_ptr()),
         inv_psi.data_ptr<float>(),
         out_hat_ptr,
@@ -800,20 +923,54 @@ inline void run_type1_ifft_unpack(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-inline int choose_nufft_grid_b(int A, int b_cur) {
+inline int choose_nufft_grid_b(int A, int b_cur, int sm_count) {
     const int grid_a = (A + kAtomsPerBlock - 1) / kAtomsPerBlock;
-    if (grid_a >= 128 || b_cur <= 16) {
+    const int min_blocks_no_split = std::max(96, 2 * sm_count);
+    if (grid_a >= min_blocks_no_split || b_cur <= 16) {
         return 1;
     }
     const int max_b_splits = (b_cur + 15) / 16;
-    const int desired = std::max(1, 256 / std::max(1, grid_a));
+    const int target_blocks = std::max(128, 4 * sm_count);
+    const int desired = std::max(1, target_blocks / std::max(1, grid_a));
     return std::min(max_b_splits, desired);
 }
 
-inline int choose_nufft_b_micro(int B, int64_t bytes_per_b) {
-    const int b_micro = static_cast<int>(
-        std::max<int64_t>(1, kMaxGridScratchBytes / std::max<int64_t>(1, bytes_per_b)));
-    return std::min(B, b_micro);
+// Adaptive VRAM-aware scratch budget (100% CUDA Graph safe via cached totalGlobalMem):
+//   - >= 28 GiB (A100/H100/RTX PRO 6000/B200): 192 MiB -> N=16384, B<=256 in 1 microbatch!
+//   - >= 12 GiB (Ada L4/RTX 3090/4090/T4)    : 128 MiB -> N=16384, B<=128 in 1 microbatch!
+//   -  < 12 GiB (8 GB cards e.g. RTX 3070)   :  48 MiB -> N=16384, B<=64  in 1 microbatch!
+inline int choose_nufft_b_micro(int B, int64_t bytes_per_b, const DeviceHwInfo& hw) {
+    constexpr int64_t kGiB = 1024LL * 1024LL * 1024LL;
+    constexpr int64_t kMiB = 1024LL * 1024LL;
+    int64_t budget = 48LL * kMiB;
+    if (hw.total_global_mem >= 28LL * kGiB) {
+        budget = 192LL * kMiB;
+    } else if (hw.total_global_mem >= 12LL * kGiB) {
+        budget = 128LL * kMiB;
+    }
+    const int64_t raw_b = std::max<int64_t>(1, budget / std::max<int64_t>(1, bytes_per_b));
+    if (raw_b >= B) {
+        return B;
+    }
+    // Round down to a clean multiple of 16 when multi-microbatching so cuFFT
+    // uses clean batch plans rather than awkward prime counts like 51.
+    int b_micro = static_cast<int>(raw_b);
+    if (b_micro >= 16) {
+        b_micro &= ~15;
+    }
+    return std::max(1, std::min(B, b_micro));
+}
+
+// Dynamic L2-resident power-of-2 batch tile size in {32, 64} (never < 32 so
+// atomicAdd stagger stays wide and overhead stays minimal on small-L2 GPUs
+// like RTX 3070). Drops to 32 only when max(no, ni) > 8192 (i.e. 2*max_n > 16384),
+// b_cur > 64, and L2 < 64 MiB (e.g. Ada L4 48 MiB L2 at N=16384, B=128).
+inline int choose_nufft_b_tile(int b_cur, int max_n, const DeviceHwInfo& hw) {
+    constexpr int kL2LargeBytes = 64 * 1024 * 1024;
+    if (max_n > 8192 && b_cur > 64 && hw.l2_cache_bytes < kL2LargeBytes) {
+        return 32;
+    }
+    return 64;
 }
 
 }  // namespace nufft_detail
@@ -862,9 +1019,10 @@ inline void launch_nufft_forward(
         return;
     }
 
+    const int dev_idx = x_hat.device().index();
     c10::cuda::CUDAGuard device_guard(x_hat.device());
-    c10::cuda::CUDAStreamGuard stream_guard(
-        nufft_detail::wrap_cuda_stream(stream, x_hat.device().index()));
+    c10::cuda::CUDAStreamGuard stream_guard(nufft_detail::wrap_cuda_stream(stream, dev_idx));
+    const nufft_detail::DeviceHwInfo hw = nufft_detail::get_device_hw_info(dev_idx);
 
     const int nf_in = nufft_detail::nufft_grid_size(ni);
     const int nf_out = nufft_detail::nufft_grid_size(no);
@@ -879,7 +1037,8 @@ inline void launch_nufft_forward(
         (no == ni) ? inv_psi_in : nufft_detail::make_inv_psi(no, nf_out, f32_opts, stream);
 
     const int64_t bytes_per_b = 16LL * (static_cast<int64_t>(nf_in) + nf_out);
-    const int b_micro = nufft_detail::choose_nufft_b_micro(B, bytes_per_b);
+    const int b_micro = nufft_detail::choose_nufft_b_micro(B, bytes_per_b, hw);
+    const int max_n = std::max(no, ni);
 
     const float* x_ptr = x_hat.data_ptr<float>();
     const float* p_ptr = p.data_ptr<float>();
@@ -887,6 +1046,7 @@ inline void launch_nufft_forward(
 
     for (int b0 = 0; b0 < B; b0 += b_micro) {
         const int b_cur = std::min(b_micro, B - b0);
+        const int b_tile = nufft_detail::choose_nufft_b_tile(b_cur, max_n, hw);
 
         at::Tensor f_in = nufft_detail::run_type2_fft</*WithDeriv=*/false>(
             x_ptr + int64_t(b0) * ni, inv_psi_in, b_cur, ni, nf_in, c64_opts, stream);
@@ -897,7 +1057,7 @@ inline void launch_nufft_forward(
             static_cast<size_t>(b_cur) * 2 * nf_out * sizeof(float2), stream));
 
         const int grid_a = (A + nufft_detail::kAtomsPerBlock - 1) / nufft_detail::kAtomsPerBlock;
-        const int grid_b = nufft_detail::choose_nufft_grid_b(A, b_cur);
+        const int grid_b = nufft_detail::choose_nufft_grid_b(A, b_cur, hw.sm_count);
         const int b_per_block = (b_cur + grid_b - 1) / grid_b;
         const dim3 grid(grid_a, grid_b);
         const dim3 block(nufft_detail::kAtomsPerBlock * 8);
@@ -914,7 +1074,8 @@ inline void launch_nufft_forward(
             nf_in,
             inv_speed_o,
             inv_speed_i,
-            b_per_block);
+            b_per_block,
+            b_tile);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
 
         f_in.reset();
@@ -994,9 +1155,10 @@ inline void launch_nufft_backward(
         return;
     }
 
+    const int dev_idx = x_hat.device().index();
     c10::cuda::CUDAGuard device_guard(x_hat.device());
-    c10::cuda::CUDAStreamGuard stream_guard(
-        nufft_detail::wrap_cuda_stream(stream, x_hat.device().index()));
+    c10::cuda::CUDAStreamGuard stream_guard(nufft_detail::wrap_cuda_stream(stream, dev_idx));
+    const nufft_detail::DeviceHwInfo hw = nufft_detail::get_device_hw_info(dev_idx);
 
     const int nf_in = nufft_detail::nufft_grid_size(ni);
     const int nf_out = nufft_detail::nufft_grid_size(no);
@@ -1013,10 +1175,11 @@ inline void launch_nufft_backward(
     const int64_t bytes_per_b =
         (compute_dp ? 32LL : 16LL) * nf_out +
         ((compute_dp ? 32LL : 0LL) + (compute_dx ? 16LL : 0LL)) * nf_in;
-    const int b_micro = nufft_detail::choose_nufft_b_micro(B, bytes_per_b);
+    const int b_micro = nufft_detail::choose_nufft_b_micro(B, bytes_per_b, hw);
+    const int max_n = std::max(no, ni);
 
     const int grid_a = (A + nufft_detail::kAtomsPerBlock - 1) / nufft_detail::kAtomsPerBlock;
-    const int grid_b_max = nufft_detail::choose_nufft_grid_b(A, b_micro);
+    const int grid_b_max = nufft_detail::choose_nufft_grid_b(A, b_micro, hw.sm_count);
     const bool use_atomic_gp = compute_dp && (grid_b_max > 1);
 
     if (use_atomic_gp) {
@@ -1032,6 +1195,7 @@ inline void launch_nufft_backward(
 
     for (int b0 = 0; b0 < B; b0 += b_micro) {
         const int b_cur = std::min(b_micro, B - b0);
+        const int b_tile = nufft_detail::choose_nufft_b_tile(b_cur, max_n, hw);
         const bool accum_direct = (b0 > 0);
 
         at::Tensor f_both;
@@ -1040,13 +1204,16 @@ inline void launch_nufft_backward(
         const float2* fo_ptr = nullptr;
         const float2* fi_ptr = nullptr;
 
-        if (compute_dp && no == ni) {
-            // Single batched cuFFT call for F_out, Fd_out, F_in, Fd_in!
+        if (compute_dp && nf_out == nf_in) {
+            // Single batched cuFFT call for F_out, Fd_out, F_in, Fd_in
+            // (covers all square no == ni AND rectangular pairs sharing nf!)
             f_both = nufft_detail::run_type2_dual_fft(
                 dy_ptr + int64_t(b0) * no,
                 x_ptr + int64_t(b0) * ni,
+                inv_psi_out,
                 inv_psi_in,
                 b_cur,
+                no,
                 ni,
                 nf_in,
                 c64_opts,
@@ -1075,7 +1242,7 @@ inline void launch_nufft_backward(
                 static_cast<size_t>(b_cur) * 2 * nf_in * sizeof(float2), stream));
         }
 
-        const int grid_b = nufft_detail::choose_nufft_grid_b(A, b_cur);
+        const int grid_b = nufft_detail::choose_nufft_grid_b(A, b_cur, hw.sm_count);
         const int b_per_block = (b_cur + grid_b - 1) / grid_b;
         const dim3 grid(grid_a, grid_b);
         const dim3 block(nufft_detail::kAtomsPerBlock * 8);
@@ -1085,15 +1252,15 @@ inline void launch_nufft_backward(
         if (compute_dx && compute_dp) {
             nufft_detail::nufft_bwd_fused_kernel<true, true><<<grid, block, 0, stream>>>(
                 fo_ptr, fi_ptr, p_ptr, dx_grid_f, gp_ptr, b_cur, A, no, ni, nf_out, nf_in,
-                inv_speed_o, inv_speed_i, b_per_block, accum_direct, use_atomic_gp);
+                inv_speed_o, inv_speed_i, b_per_block, b_tile, accum_direct, use_atomic_gp);
         } else if (compute_dx) {
             nufft_detail::nufft_bwd_fused_kernel<true, false><<<grid, block, 0, stream>>>(
                 fo_ptr, nullptr, p_ptr, dx_grid_f, nullptr, b_cur, A, no, ni, nf_out, nf_in,
-                inv_speed_o, inv_speed_i, b_per_block, false, false);
+                inv_speed_o, inv_speed_i, b_per_block, b_tile, false, false);
         } else {
             nufft_detail::nufft_bwd_fused_kernel<false, true><<<grid, block, 0, stream>>>(
                 fo_ptr, fi_ptr, p_ptr, nullptr, gp_ptr, b_cur, A, no, ni, nf_out, nf_in,
-                inv_speed_o, inv_speed_i, b_per_block, accum_direct, use_atomic_gp);
+                inv_speed_o, inv_speed_i, b_per_block, b_tile, accum_direct, use_atomic_gp);
         }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
 

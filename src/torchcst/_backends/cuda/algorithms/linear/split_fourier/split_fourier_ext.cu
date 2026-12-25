@@ -1,4 +1,4 @@
-// PyBind11 CUDA extension for Split Fourier Linear forward/backward paths.
+// PyBind11 CUDA extension for Split Fourier Linear forward/backward paths (v3 Turbo).
 // All device launches execute asynchronously on the current CUDA stream without
 // host synchronization, keeping every path compatible with CUDA Graph capture.
 
@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <string>
 #include <tuple>
 #include <utility>
 
@@ -28,6 +29,7 @@ namespace {
 
 using torchcst::split_fourier::PrecisionMode;
 using torchcst::split_fourier::cublas_gemm_ex_raw;
+using torchcst::split_fourier::current_sm_arch;
 using torchcst::split_fourier::launch_matrix_free_backward;
 using torchcst::split_fourier::launch_matrix_free_forward;
 using torchcst::split_fourier::launch_nufft_backward;
@@ -38,6 +40,7 @@ using torchcst::split_fourier::launch_spectral_fast_backward;
 using torchcst::split_fourier::launch_spectral_fast_forward;
 using torchcst::split_fourier::launch_spectral_weight_backward;
 using torchcst::split_fourier::launch_spectral_weight_forward;
+using torchcst::split_fourier::normalize_sm_arch;
 using torchcst::split_fourier::spatial_to_spectral;
 using torchcst::split_fourier::spatial_weight_to_spectral;
 using torchcst::split_fourier::spectral_to_spatial;
@@ -99,6 +102,23 @@ inline at::Tensor cast_if_needed(const at::Tensor& t, c10::ScalarType dtype) {
         return t.t().to(dtype).t();
     }
     return t.to(dtype);
+}
+
+// Harmonic-mean spectral vs spatial crossover for arbitrary rectangular (no, ni):
+//   Spectral FFT elements: B * (no + ni)
+//   Spatial  FFT elements: 2 * no * ni
+// Reduces cleanly to B < n / 2 when no == ni == n.
+inline bool prefer_spectral_space_mm(int64_t batch, int no, int ni, bool return_weight) {
+    if (return_weight) {
+        return false;
+    }
+    const int64_t lhs = batch * static_cast<int64_t>(no + ni);
+    const int64_t rhs = static_cast<int64_t>(no) * static_cast<int64_t>(ni);
+    return lhs < rhs;
+}
+
+inline bool is_power_of_two_fast_fft(int n) {
+    return n >= 8 && n <= 1024 && ((n & (n - 1)) == 0);
 }
 
 // Inspect a 2D tensor's row-major / pure-transpose layout without copying.
@@ -210,7 +230,105 @@ inline at::Tensor guarded_mm(
 }
 
 // -----------------------------------------------------------------------------
-// 1. Spectral-Weight Path (Turbo cuBLAS + Zero-FP64-Loop Basis Pipeline)
+// Architecture-Aware AUTO Dispatch Heuristic (SM80/86, SM89, SM90a, SM100a, SM120a)
+// -----------------------------------------------------------------------------
+// Grounded in multi-GPU empirical profiles across Ampere, Ada L4, Hopper, Blackwell:
+//   1. spatial_direct beats spectral_fast_gemm at small widths (<= 256, B >= 256;
+//      down to B >= 128 on Blackwell sm_120a or non-pow2 widths avoiding cuFFT).
+//   2. matrix_free wins for very wide exact mode (>= 2048 exceeding exact dense
+//      budget, or large widths >= 1024 with small B where O(B*A*(no+ni)) < O(A*no*ni)).
+//   3. spectral_fast_gemm dominates medium widths (<= 1024, or small B <= 512).
+
+enum class AutoMode : int {
+    SPECTRAL_WEIGHT = 0,
+    SPATIAL_DIRECT = 1,
+    MATRIX_FREE = 2,
+};
+
+inline AutoMode select_auto_mode_for_sm(
+    int no,
+    int ni,
+    int64_t batch,
+    int64_t atoms,
+    PrecisionMode prec,
+    bool retain_weight,
+    int sm_arch
+) {
+    (void)atoms;
+    (void)prec;
+    const int sm = normalize_sm_arch(sm_arch);
+    const int max_n = std::max(no, ni);
+    const int64_t w_elems = static_cast<int64_t>(no) * static_cast<int64_t>(ni);
+    const int64_t w_bytes_f32 = w_elems * 4LL;
+    const bool fast_fft_both = is_power_of_two_fast_fft(no) && is_power_of_two_fast_fft(ni);
+
+    // 1. Small widths: spatial_direct avoids 2D half-bin FFT overhead completely.
+    if (sm >= 1200) {
+        // SM120a (Workstation/GeForce Blackwell, 96-128 MB L2 + GDDR7):
+        // spatial_direct dominates up through max_n <= 256.
+        const int64_t min_b = fast_fft_both ? 128LL : 64LL;
+        if (max_n <= 256 && batch >= min_b) {
+            return AutoMode::SPATIAL_DIRECT;
+        }
+    } else if (sm == 900 || sm == 1000 || sm == 1010 || sm == 1030) {
+        // SM90a / SM100a (Hopper / Datacenter Blackwell): massive cuBLAS Tensor Core
+        // throughput favors spectral_fast_gemm at n=256; spatial_direct wins at <= 128
+        // (or non-pow2 <= 256).
+        if ((max_n <= 128 && batch >= 256LL) ||
+            (!fast_fft_both && max_n <= 256 && batch >= 128LL)) {
+            return AutoMode::SPATIAL_DIRECT;
+        }
+    } else if (sm == 890) {
+        // SM89 (Ada Lovelace L4 / RTX 4090 / 6000 Ada, 48-96 MB L2):
+        const int64_t min_b = fast_fft_both ? 256LL : 128LL;
+        if (max_n <= 256 && batch >= min_b) {
+            return AutoMode::SPATIAL_DIRECT;
+        }
+    } else {
+        // SM80 / SM86 / SM87 (Ampere A100 / RTX 3090 / 3070):
+        const int64_t min_b = fast_fft_both ? 256LL : 128LL;
+        if (max_n <= 256 && batch >= min_b) {
+            return AutoMode::SPATIAL_DIRECT;
+        }
+    }
+
+    // 2. Very wide exact mode or small-batch wide regime -> matrix_free (zero dense W).
+    if (!retain_weight) {
+        // Datacenter HBM GPUs (SM80, SM90a, SM100a) tolerate a 16 MiB transient W;
+        // consumer/workstation/L4 GPUs (SM86, SM89, SM120a) switch to matrix_free at > 8 MiB.
+        const bool datacenter_hbm =
+            (sm == 800 || sm == 900 || sm == 1000 || sm == 1010 || sm == 1030);
+        const int64_t exact_w_budget_bytes =
+            datacenter_hbm ? (16LL * 1024LL * 1024LL) : (8LL * 1024LL * 1024LL);
+
+        if (max_n >= 2048 && w_bytes_f32 > exact_w_budget_bytes) {
+            return AutoMode::MATRIX_FREE;
+        }
+        // FLOP crossover for wide shapes (square or rectangular):
+        // O(2 * B * A * (no + ni)) < O(A * no * ni) <=> 2 * B * (no + ni) < no * ni.
+        if (max_n >= 1024 && (2LL * batch * static_cast<int64_t>(no + ni) < w_elems)) {
+            return AutoMode::MATRIX_FREE;
+        }
+    }
+
+    // 3. Medium widths (<= 1024) and wide-large-batch shapes -> spectral_fast_gemm.
+    return AutoMode::SPECTRAL_WEIGHT;
+}
+
+inline const char* auto_mode_name(AutoMode mode) {
+    switch (mode) {
+        case AutoMode::SPATIAL_DIRECT:
+            return "spatial_direct";
+        case AutoMode::MATRIX_FREE:
+            return "matrix_free";
+        case AutoMode::SPECTRAL_WEIGHT:
+        default:
+            return "spectral_weight";
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 1. Spectral-Weight Path (v3 Turbo: Fused 2D Dual-Axis Basis + Fused BF16 Epilogue)
 // -----------------------------------------------------------------------------
 
 at::Tensor spectral_weight_make_w(const at::Tensor& p, int no, int ni, int prec_mode) {
@@ -248,15 +366,18 @@ std::tuple<at::Tensor, std::optional<at::Tensor>> spectral_weight_linear_fwd(
 
     const int64_t batch = x.size(0);
     auto f32_opts = p.options().dtype(torch::kFloat32);
+    auto bf16_opts = p.options().dtype(torch::kBFloat16);
+    const bool is_bf16 = (prec == PrecisionMode::BF16);
 
-    at::Tensor w_hat = at::empty({no, ni}, f32_opts);
-    launch_spectral_fast_forward(p, w_hat, no, ni, prec, stream);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-
-    const bool use_spectral_mm = (!return_weight) && (batch < std::min(no, ni) / 2);
+    const bool use_spectral_mm = prefer_spectral_space_mm(batch, no, ni, return_weight);
     if (use_spectral_mm) {
-        // spatial_to_spectral accepts FP32 or BF16 x directly (zero pre-cast).
-        at::Tensor x_hat = at::empty({batch, ni}, f32_opts);
+        // In BF16 mode, fuse BF16 output directly into BOTH launch_spectral_fast_forward
+        // and spatial_to_spectral -> ZERO cast kernels on the entire spectral forward path!
+        at::Tensor w_hat = at::empty({no, ni}, is_bf16 ? bf16_opts : f32_opts);
+        launch_spectral_fast_forward(p, w_hat, no, ni, prec, stream);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        at::Tensor x_hat = at::empty({batch, ni}, is_bf16 ? bf16_opts : f32_opts);
         spatial_to_spectral(x, x_hat, stream);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
 
@@ -271,13 +392,26 @@ std::tuple<at::Tensor, std::optional<at::Tensor>> spectral_weight_linear_fwd(
         return std::make_tuple(std::move(y), std::nullopt);
     }
 
+    at::Tensor w_hat = at::empty({no, ni}, f32_opts);
+    launch_spectral_fast_forward(p, w_hat, no, ni, prec, stream);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    if (is_bf16 && !return_weight) {
+        // Fused BF16 epilogue in spectral_weight_to_spatial eliminates w.to(bf16) cast!
+        at::Tensor w_bf16 = at::empty({no, ni}, bf16_opts);
+        spectral_weight_to_spatial(w_hat, w_bf16, stream);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        w_hat.reset();
+
+        at::Tensor y = guarded_mm(x, w_bf16.t(), prec, x.scalar_type());
+        return std::make_tuple(std::move(y), std::nullopt);
+    }
+
     at::Tensor w = at::empty({no, ni}, f32_opts);
     spectral_weight_to_spatial(w_hat, w, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     w_hat.reset();
 
-    // guarded_mm writes directly into x.scalar_type() via cublasGemmEx
-    // (for BF16, casts w once and avoids any BF16->FP32 output cast kernel).
     at::Tensor y = guarded_mm(x, w.t(), prec, x.scalar_type());
     if (return_weight) {
         return std::make_tuple(std::move(y), std::optional<at::Tensor>(std::move(w)));
@@ -314,6 +448,8 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> spectral_weight
     const int64_t batch = x.size(0);
     const int64_t atoms = p.size(0);
     auto f32_opts = p.options().dtype(torch::kFloat32);
+    auto bf16_opts = p.options().dtype(torch::kBFloat16);
+    const bool is_bf16 = (prec == PrecisionMode::BF16);
 
     std::optional<at::Tensor> dx_opt = std::nullopt;
     std::optional<at::Tensor> dp_opt = std::nullopt;
@@ -323,21 +459,21 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> spectral_weight
         TORCH_CHECK(
             w.is_cuda() && w.is_contiguous() && w.dim() == 2 &&
                 w.size(0) == no && w.size(1) == ni &&
-                w.scalar_type() == torch::kFloat32 && w.device() == p.device(),
-            "optional_w must be a contiguous float32 CUDA tensor of shape [no, ni]"
+                (w.scalar_type() == torch::kFloat32 ||
+                 (is_bf16 && w.scalar_type() == torch::kBFloat16)) &&
+                w.device() == p.device(),
+            "optional_w must be a contiguous float32 (or bfloat16 in BF16 mode) CUDA tensor [no, ni]"
         );
-        // For BF16 when computing both dx and dp, cast dy ONCE and reuse.
         at::Tensor dy_gemm =
-            (prec == PrecisionMode::BF16 && compute_dx && compute_dp)
-                ? cast_if_needed(dy, torch::kBFloat16)
-                : dy;
+            (is_bf16 && compute_dx && compute_dp) ? cast_if_needed(dy, torch::kBFloat16) : dy;
         if (compute_dx) {
             dx_opt = guarded_mm(dy_gemm, w, prec, x.scalar_type());
         }
         if (compute_dp) {
             at::Tensor dw = guarded_mm(dy_gemm.t(), x, prec, torch::kFloat32);
             dy_gemm.reset();
-            at::Tensor dw_hat = at::empty({no, ni}, f32_opts);
+            // Fused BF16 epilogue writes dw_hat directly in BF16 -> zero cast before cuBLAS!
+            at::Tensor dw_hat = at::empty({no, ni}, is_bf16 ? bf16_opts : f32_opts);
             spatial_weight_to_spectral(dw, dw_hat, stream);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             dw.reset();
@@ -350,23 +486,20 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> spectral_weight
         return std::make_tuple(std::move(dx_opt), std::move(dp_opt));
     }
 
-    const bool use_spectral_mm = (batch < std::min(no, ni) / 2);
+    const bool use_spectral_mm = prefer_spectral_space_mm(batch, no, ni, /*return_weight=*/false);
     if (use_spectral_mm) {
-        at::Tensor dy_hat = at::empty({batch, no}, f32_opts);
+        // Fused BF16 output directly from spatial_to_spectral eliminates dy_hat.to(bf16)
+        // and x_hat.to(bf16) round-trips completely!
+        at::Tensor dy_hat = at::empty({batch, no}, is_bf16 ? bf16_opts : f32_opts);
         spatial_to_spectral(dy, dy_hat, stream);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
 
-        at::Tensor dy_hat_gemm =
-            (prec == PrecisionMode::BF16 && compute_dx && compute_dp)
-                ? cast_if_needed(dy_hat, torch::kBFloat16)
-                : dy_hat;
-
         if (compute_dx) {
-            at::Tensor w_hat = at::empty({no, ni}, f32_opts);
+            at::Tensor w_hat = at::empty({no, ni}, is_bf16 ? bf16_opts : f32_opts);
             launch_spectral_fast_forward(p, w_hat, no, ni, prec, stream);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
 
-            at::Tensor dx_hat = guarded_mm(dy_hat_gemm, w_hat, prec, torch::kFloat32);
+            at::Tensor dx_hat = guarded_mm(dy_hat, w_hat, prec, torch::kFloat32);
             w_hat.reset();
 
             at::Tensor dx = at::empty({batch, ni}, x.options());
@@ -375,12 +508,14 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> spectral_weight
             dx_opt = std::move(dx);
         }
         if (compute_dp) {
-            at::Tensor x_hat = at::empty({batch, ni}, f32_opts);
+            at::Tensor x_hat = at::empty({batch, ni}, is_bf16 ? bf16_opts : f32_opts);
             spatial_to_spectral(x, x_hat, stream);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
 
-            at::Tensor dw_hat = guarded_mm(dy_hat_gemm.t(), x_hat, prec, torch::kFloat32);
-            dy_hat_gemm.reset();
+            // Write dw_hat directly in BF16 when prec==BF16 (FP32 internal TC accumulation,
+            // zero cast before launch_spectral_fast_backward!).
+            at::Tensor dw_hat =
+                guarded_mm(dy_hat.t(), x_hat, prec, is_bf16 ? torch::kBFloat16 : torch::kFloat32);
             dy_hat.reset();
             x_hat.reset();
 
@@ -393,18 +528,16 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> spectral_weight
     }
 
     // Spatial path with transient recomputed W (zero retained dense W across layers).
-    // Cast dy ONCE for BF16 when both dx and dp are requested.
     at::Tensor dy_gemm =
-        (prec == PrecisionMode::BF16 && compute_dx && compute_dp)
-            ? cast_if_needed(dy, torch::kBFloat16)
-            : dy;
+        (is_bf16 && compute_dx && compute_dp) ? cast_if_needed(dy, torch::kBFloat16) : dy;
 
     if (compute_dx) {
         at::Tensor w_hat = at::empty({no, ni}, f32_opts);
         launch_spectral_fast_forward(p, w_hat, no, ni, prec, stream);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
 
-        at::Tensor w = at::empty({no, ni}, f32_opts);
+        // Fused BF16 epilogue eliminates w.to(bf16) cast!
+        at::Tensor w = at::empty({no, ni}, is_bf16 ? bf16_opts : f32_opts);
         spectral_weight_to_spatial(w_hat, w, stream);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         w_hat.reset();
@@ -415,7 +548,8 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> spectral_weight
     if (compute_dp) {
         at::Tensor dw = guarded_mm(dy_gemm.t(), x, prec, torch::kFloat32);
         dy_gemm.reset();
-        at::Tensor dw_hat = at::empty({no, ni}, f32_opts);
+        // Fused BF16 epilogue writes dw_hat directly in BF16 -> zero cast before cuBLAS!
+        at::Tensor dw_hat = at::empty({no, ni}, is_bf16 ? bf16_opts : f32_opts);
         spatial_weight_to_spectral(dw, dw_hat, stream);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         dw.reset();
@@ -502,7 +636,9 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> spatial_direct_
             TORCH_CHECK(
                 w.is_cuda() && w.is_contiguous() && w.dim() == 2 &&
                     w.size(0) == no && w.size(1) == ni &&
-                    w.scalar_type() == torch::kFloat32 && w.device() == p.device(),
+                    (w.scalar_type() == torch::kFloat32 ||
+                     (prec == PrecisionMode::BF16 && w.scalar_type() == torch::kBFloat16)) &&
+                    w.device() == p.device(),
                 "optional_w must be a contiguous float32 CUDA tensor of shape [no, ni]"
             );
             dx_opt = guarded_mm(dy_gemm, w, prec, x.scalar_type());
@@ -716,19 +852,108 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_linear_bw
 }
 
 // -----------------------------------------------------------------------------
-// 5. Debug & Architecture Helpers
+// 5. Arch-Aware AUTO Dispatch Entry Points
+// -----------------------------------------------------------------------------
+
+std::string select_auto_mode(
+    int no,
+    int ni,
+    int64_t batch,
+    int64_t atoms,
+    int prec_mode,
+    bool retain_weight,
+    int sm_arch
+) {
+    check_dims(no, ni);
+    PrecisionMode prec = parse_precision(prec_mode);
+    int resolved_sm = (sm_arch < 0) ? current_sm_arch(-1) : sm_arch;
+    return std::string(auto_mode_name(
+        select_auto_mode_for_sm(no, ni, batch, atoms, prec, retain_weight, resolved_sm)));
+}
+
+std::tuple<at::Tensor, std::optional<at::Tensor>> auto_linear_fwd(
+    const at::Tensor& x,
+    const at::Tensor& p,
+    int no,
+    int ni,
+    int prec_mode,
+    bool retain_weight
+) {
+    check_dims(no, ni);
+    check_params(p);
+    check_input_matrix(x, p, ni, "x");
+    PrecisionMode prec = parse_precision(prec_mode);
+    int sm = current_sm_arch(p.device().index());
+    AutoMode mode = select_auto_mode_for_sm(no, ni, x.size(0), p.size(0), prec, retain_weight, sm);
+    if (mode == AutoMode::SPATIAL_DIRECT) {
+        return spatial_direct_linear_fwd(x, p, no, ni, prec_mode, retain_weight);
+    }
+    if (mode == AutoMode::MATRIX_FREE) {
+        at::Tensor y = matrix_free_linear_fwd(x, p, no, ni, prec_mode);
+        return std::make_tuple(std::move(y), std::nullopt);
+    }
+    return spectral_weight_linear_fwd(x, p, no, ni, prec_mode, retain_weight);
+}
+
+std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> auto_linear_bwd(
+    const at::Tensor& x,
+    const at::Tensor& dy,
+    const at::Tensor& p,
+    int no,
+    int ni,
+    bool compute_dx,
+    bool compute_dp,
+    int prec_mode,
+    std::optional<at::Tensor> optional_w
+) {
+    check_dims(no, ni);
+    check_params(p);
+    check_input_matrix(x, p, ni, "x");
+    check_input_matrix(dy, p, no, "dy");
+    PrecisionMode prec = parse_precision(prec_mode);
+    const bool retain_weight = optional_w.has_value();
+    int sm = current_sm_arch(p.device().index());
+    AutoMode mode = select_auto_mode_for_sm(no, ni, x.size(0), p.size(0), prec, retain_weight, sm);
+    if (mode == AutoMode::SPATIAL_DIRECT) {
+        return spatial_direct_linear_bwd(
+            x, dy, p, no, ni, compute_dx, compute_dp, prec_mode, std::move(optional_w));
+    }
+    if (mode == AutoMode::MATRIX_FREE) {
+        return matrix_free_linear_bwd(x, dy, p, no, ni, compute_dx, compute_dp, prec_mode);
+    }
+    return spectral_weight_linear_bwd(
+        x, dy, p, no, ni, compute_dx, compute_dp, prec_mode, std::move(optional_w));
+}
+
+// -----------------------------------------------------------------------------
+// 6. Debug & Architecture Helpers
 // -----------------------------------------------------------------------------
 
 at::Tensor debug_spatial_to_spectral(const at::Tensor& x) {
     TORCH_CHECK(
         x.is_cuda() && x.is_contiguous() && x.dim() == 2 &&
-            x.scalar_type() == torch::kFloat32 &&
+            (x.scalar_type() == torch::kFloat32 || x.scalar_type() == torch::kBFloat16) &&
             x.size(1) >= 8 && (x.size(1) % 4 == 0),
-        "expected contiguous float32 CUDA tensor of shape [B, n] with n >= 8 and n % 4 == 0"
+        "expected contiguous float32/bfloat16 CUDA tensor of shape [B, n] with n >= 8 and n % 4 == 0"
     );
     c10::cuda::CUDAGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    at::Tensor x_hat = at::empty_like(x);
+    at::Tensor x_hat = at::empty_like(x, x.options().dtype(torch::kFloat32));
+    spatial_to_spectral(x, x_hat, stream);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return x_hat;
+}
+
+at::Tensor debug_spatial_to_spectral_bf16(const at::Tensor& x) {
+    TORCH_CHECK(
+        x.is_cuda() && x.is_contiguous() && x.dim() == 2 &&
+            (x.scalar_type() == torch::kFloat32 || x.scalar_type() == torch::kBFloat16) &&
+            x.size(1) >= 8 && (x.size(1) % 4 == 0),
+        "expected contiguous float32/bfloat16 CUDA tensor of shape [B, n] with n >= 8 and n % 4 == 0"
+    );
+    c10::cuda::CUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    at::Tensor x_hat = at::empty_like(x, x.options().dtype(torch::kBFloat16));
     spatial_to_spectral(x, x_hat, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return x_hat;
@@ -737,13 +962,13 @@ at::Tensor debug_spatial_to_spectral(const at::Tensor& x) {
 at::Tensor debug_spectral_to_spatial(const at::Tensor& x_hat) {
     TORCH_CHECK(
         x_hat.is_cuda() && x_hat.is_contiguous() && x_hat.dim() == 2 &&
-            x_hat.scalar_type() == torch::kFloat32 &&
+            (x_hat.scalar_type() == torch::kFloat32 || x_hat.scalar_type() == torch::kBFloat16) &&
             x_hat.size(1) >= 8 && (x_hat.size(1) % 4 == 0),
-        "expected contiguous float32 CUDA tensor of shape [B, n] with n >= 8 and n % 4 == 0"
+        "expected contiguous float32/bfloat16 CUDA tensor of shape [B, n] with n >= 8 and n % 4 == 0"
     );
     c10::cuda::CUDAGuard device_guard(x_hat.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    at::Tensor y = at::empty_like(x_hat);
+    at::Tensor y = at::empty_like(x_hat, x_hat.options().dtype(torch::kFloat32));
     spectral_to_spatial(x_hat, y, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return y;
@@ -769,8 +994,10 @@ at::Tensor debug_spectral_weight_bwd(
     TORCH_CHECK(
         dw_hat.is_cuda() && dw_hat.is_contiguous() && dw_hat.dim() == 2 &&
             dw_hat.size(0) == no && dw_hat.size(1) == ni &&
-            dw_hat.scalar_type() == torch::kFloat32 && dw_hat.device() == p.device(),
-        "expected contiguous float32 CUDA tensor dw_hat[no, ni]"
+            (dw_hat.scalar_type() == torch::kFloat32 ||
+             (prec_mode == 2 && dw_hat.scalar_type() == torch::kBFloat16)) &&
+            dw_hat.device() == p.device(),
+        "expected contiguous float32 (or bfloat16 in BF16 mode) CUDA tensor dw_hat[no, ni]"
     );
     PrecisionMode prec = parse_precision(prec_mode);
     c10::cuda::CUDAGuard device_guard(p.device());
@@ -933,7 +1160,43 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("nufft_linear_fwd", &nufft_linear_fwd);
     m.def("nufft_linear_bwd", &nufft_linear_bwd);
 
+    m.def(
+        "select_auto_mode",
+        &select_auto_mode,
+        py::arg("no"),
+        py::arg("ni"),
+        py::arg("batch"),
+        py::arg("atoms"),
+        py::arg("prec_mode"),
+        py::arg("retain_weight") = false,
+        py::arg("sm_arch") = -1
+    );
+    m.def(
+        "auto_linear_fwd",
+        &auto_linear_fwd,
+        py::arg("x"),
+        py::arg("p"),
+        py::arg("no"),
+        py::arg("ni"),
+        py::arg("prec_mode"),
+        py::arg("retain_weight") = false
+    );
+    m.def(
+        "auto_linear_bwd",
+        &auto_linear_bwd,
+        py::arg("x"),
+        py::arg("dy"),
+        py::arg("p"),
+        py::arg("no"),
+        py::arg("ni"),
+        py::arg("compute_dx"),
+        py::arg("compute_dp"),
+        py::arg("prec_mode"),
+        py::arg("optional_w") = std::nullopt
+    );
+
     m.def("debug_spatial_to_spectral", &debug_spatial_to_spectral);
+    m.def("debug_spatial_to_spectral_bf16", &debug_spatial_to_spectral_bf16);
     m.def("debug_spectral_to_spatial", &debug_spectral_to_spatial);
     m.def("debug_spectral_weight", &debug_spectral_weight);
     m.def("debug_spectral_weight_bwd", &debug_spectral_weight_bwd);

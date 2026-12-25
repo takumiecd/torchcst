@@ -27,10 +27,13 @@ enum class PrecisionMode : int {
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
 // SM120a+: Workstation / GeForce Blackwell (RTX PRO 6000, RTX 5090).
+// 100 KB SMEM/SM, 1536 threads/SM, 1:64 FP64, 96-128 MB L2.
 // Has TMA (cp.async.bulk) and warp-level mma.sync, NO TMEM and NO tcgen05.
 struct ArchTraits {
     static constexpr int kArch = __CUDA_ARCH__;
     static constexpr int kSmemBytes = 98304;
+    static constexpr int kMaxThreadsPerSm = 1536;
+    static constexpr int kFp64Ratio = 64;
     static constexpr bool kHasCpAsync = true;
     static constexpr bool kHasMmaSync = true;
     static constexpr bool kHasWgmma = false;
@@ -41,10 +44,12 @@ struct ArchTraits {
 };
 #elif defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ == 1000) || (__CUDA_ARCH__ == 1010) || (__CUDA_ARCH__ == 1030))
 // SM100a / SM101a / SM103a: Datacenter Blackwell (B200 / GB200).
-// Has TMA + 5th-gen Tensor Core tcgen05/TMEM when arch-accelerated feature macro is enabled.
+// 228 KB SMEM/SM, 2048 threads/SM, TMA + 5th-gen tcgen05/TMEM.
 struct ArchTraits {
     static constexpr int kArch = __CUDA_ARCH__;
     static constexpr int kSmemBytes = 229376;
+    static constexpr int kMaxThreadsPerSm = 2048;
+    static constexpr int kFp64Ratio = 2;
     static constexpr bool kHasCpAsync = true;
     static constexpr bool kHasMmaSync = true;
     static constexpr bool kHasWgmma = false;
@@ -59,10 +64,12 @@ struct ArchTraits {
 };
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
 // SM90a: Hopper (H100 / H200).
-// Has TMA + warpgroup WGMMA when sm_90a feature macro is enabled.
+// 228 KB SMEM/SM, 2048 threads/SM, TMA + warpgroup WGMMA.
 struct ArchTraits {
     static constexpr int kArch = 900;
     static constexpr int kSmemBytes = 229376;
+    static constexpr int kMaxThreadsPerSm = 2048;
+    static constexpr int kFp64Ratio = 2;
     static constexpr bool kHasCpAsync = true;
     static constexpr bool kHasMmaSync = true;
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -76,10 +83,13 @@ struct ArchTraits {
     static constexpr int kL2SwizzleGroupM = 8;
 };
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890)
-// SM89: Ada Lovelace (RTX 4090 / RTX 6000 Ada / L4) with 48-96 MB L2.
+// SM89: Ada Lovelace (L4 / RTX 4090 / RTX 6000 Ada).
+// 100 KB SMEM/SM, 1536 threads/SM, 1:64 FP64, large 48-96 MB L2.
 struct ArchTraits {
     static constexpr int kArch = 890;
     static constexpr int kSmemBytes = 98304;
+    static constexpr int kMaxThreadsPerSm = 1536;
+    static constexpr int kFp64Ratio = 64;
     static constexpr bool kHasCpAsync = true;
     static constexpr bool kHasMmaSync = true;
     static constexpr bool kHasWgmma = false;
@@ -90,9 +100,12 @@ struct ArchTraits {
 };
 #elif defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ == 860) || (__CUDA_ARCH__ == 870))
 // SM86 / SM87: Ampere consumer / workstation / Jetson (RTX 3090 / 3070 / Orin).
+// 100 KB SMEM/SM, 1536 threads/SM, 1:64 FP64.
 struct ArchTraits {
     static constexpr int kArch = __CUDA_ARCH__;
     static constexpr int kSmemBytes = 98304;
+    static constexpr int kMaxThreadsPerSm = 1536;
+    static constexpr int kFp64Ratio = 64;
     static constexpr bool kHasCpAsync = true;
     static constexpr bool kHasMmaSync = true;
     static constexpr bool kHasWgmma = false;
@@ -103,9 +116,12 @@ struct ArchTraits {
 };
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800)
 // SM80: Ampere datacenter (A100 / A30).
+// 164 KB SMEM/SM, 2048 threads/SM, 1:2 FP64.
 struct ArchTraits {
     static constexpr int kArch = 800;
     static constexpr int kSmemBytes = 163840;
+    static constexpr int kMaxThreadsPerSm = 2048;
+    static constexpr int kFp64Ratio = 2;
     static constexpr bool kHasCpAsync = true;
     static constexpr bool kHasMmaSync = true;
     static constexpr bool kHasWgmma = false;
@@ -123,6 +139,8 @@ struct ArchTraits {
     static constexpr int kArch = 0;
 #endif
     static constexpr int kSmemBytes = 49152;
+    static constexpr int kMaxThreadsPerSm = 1024;
+    static constexpr int kFp64Ratio = 32;
     static constexpr bool kHasCpAsync = false;
     static constexpr bool kHasMmaSync = false;
     static constexpr bool kHasWgmma = false;
@@ -202,11 +220,50 @@ inline int sm_max_smem_bytes(int sm) {
     return 49152;
 }
 
+inline int sm_max_threads_per_sm(int sm) {
+    int n = normalize_sm_arch(sm);
+    if (n >= 1200) return 1536;
+    if (n >= 900) return 2048;
+    if (n == 800) return 2048;
+    if (n >= 860) return 1536;
+    return 1024;
+}
+
+inline bool sm_is_low_fp64_ratio(int sm) {
+    int n = normalize_sm_arch(sm);
+    // SM80 (A100), SM90 (H100), and SM100/101/103 (B200) have 1:2 FP64.
+    // SM86/87 (RTX 30xx), SM89 (Ada L4/4090/6000 Ada), and SM120+ (RTX PRO 6000/5090) have 1:64 FP64.
+    return !(n == 800 || n == 900 || n == 1000 || n == 1010 || n == 1030);
+}
+
 inline int sm_l2_swizzle_group_m(int sm) {
     int n = normalize_sm_arch(sm);
     if (n >= 1200) return 12;
     if (n >= 890) return 8;
     return 4;
+}
+
+// Safe L2-resident Split-K partial workspace budget (bytes) to keep reduction
+// entirely inside L2 cache across Ada L4 (48 MiB), A100 (40 MiB), H100 (50 MiB),
+// B200 / RTX PRO 6000 (96-128 MiB), and Ampere consumer (4-6 MiB).
+inline int64_t sm_l2_workspace_budget_bytes(int sm) {
+    int n = normalize_sm_arch(sm);
+    if (n >= 1200) return 24LL << 20;
+    if (n >= 900) return 24LL << 20;
+    if (n == 890) return 16LL << 20;
+    if (n == 800) return 16LL << 20;
+    if (n >= 860) return 4LL << 20;
+    return 2LL << 20;
+}
+
+// Block size for 1-thread-per-atom FP64 range-reduction precompute kernels:
+// spreading across more SMs (64 threads/block) yields 3-4x faster precompute on
+// 1:64-FP64 GPUs (Ada L4, RTX 3070/3090, RTX PRO 6000) for typical A <= 4096.
+inline int sm_precompute_block_size(int sm, int atoms) {
+    if (atoms <= 2048 || (sm_is_low_fp64_ratio(sm) && atoms <= 4096)) {
+        return 64;
+    }
+    return 128;
 }
 
 // -----------------------------------------------------------------------------

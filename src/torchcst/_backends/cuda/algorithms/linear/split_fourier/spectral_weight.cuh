@@ -44,14 +44,25 @@ inline int get_device_sm_count(int dev) {
     return sm_count > 0 ? sm_count : 64;
 }
 
-inline int choose_fwd_split_k(int grid_m, int grid_n, int atoms, int sm_count) {
+inline int choose_fwd_split_k(
+    int grid_m,
+    int grid_n,
+    int atoms,
+    int64_t numel,
+    size_t elem_bytes,
+    int sm_count,
+    int sm_arch
+) {
     const int num_tiles = grid_m * grid_n;
     const int target_ctas = 2 * sm_count;
-    constexpr int kMinAtomsPerSlice = 64;
-    const int max_split_k = std::min(
-        atoms,
-        std::min(16, std::max(1, (atoms + kMinAtomsPerSlice - 1) / kMinAtomsPerSlice))
-    );
+    const bool small_matrix = (numel <= 128LL * 128LL);
+    const int min_atoms_per_slice = small_matrix ? 32 : 64;
+    const int hard_cap = small_matrix ? 24 : 16;
+    const int64_t l2_budget = sm_l2_workspace_budget_bytes(sm_arch);
+    const int64_t slice_bytes = std::max<int64_t>(1, numel * static_cast<int64_t>(elem_bytes));
+    const int mem_cap = static_cast<int>(std::max<int64_t>(1, l2_budget / slice_bytes));
+    const int atom_cap = std::max(1, (atoms + min_atoms_per_slice - 1) / min_atoms_per_slice);
+    const int max_split_k = std::min(atoms, std::min(hard_cap, std::min(mem_cap, atom_cap)));
     if (num_tiles >= target_ctas || max_split_k <= 1) {
         return 1;
     }
@@ -61,7 +72,8 @@ inline int choose_fwd_split_k(int grid_m, int grid_n, int atoms, int sm_count) {
 
 inline int choose_bwd_split_t(int grid_a, int num_tiles_o, int num_tiles_i, int sm_count) {
     const int base_ctas = 2 * grid_a;
-    const int max_split_t = std::min(8, std::min(num_tiles_o, num_tiles_i));
+    // Allow Split-T across the longer axis for rectangular shapes (idle slices early-zero-return).
+    const int max_split_t = std::min(8, std::max(num_tiles_o, num_tiles_i));
     if (base_ctas >= sm_count || max_split_t <= 1) {
         return 1;
     }
@@ -74,7 +86,7 @@ inline int choose_bwd_split_t(int grid_a, int num_tiles_o, int num_tiles_i, int 
 // Deterministic fixed-order Split-K / Split-T slice reduction kernels
 // -----------------------------------------------------------------------------
 
-__global__ void reduce_split_k_slices_f4_kernel(
+__global__ __launch_bounds__(256, 4) void reduce_split_k_slices_f4_kernel(
     const float* __restrict__ partials,
     float* __restrict__ out,
     int64_t num_vec4,
@@ -95,7 +107,7 @@ __global__ void reduce_split_k_slices_f4_kernel(
 }
 
 template <typename scalar_t>
-__global__ void reduce_split_k_slices_kernel(
+__global__ __launch_bounds__(256, 4) void reduce_split_k_slices_kernel(
     const scalar_t* __restrict__ partials,
     scalar_t* __restrict__ out,
     int64_t numel,
@@ -119,36 +131,31 @@ inline void launch_reduce_split_slices(
     cudaStream_t stream
 ) {
     if (numel <= 0 || num_slices <= 1) return;
-    constexpr int kThreads = 256;
     if constexpr (std::is_same_v<scalar_t, float>) {
         if ((numel & 3) == 0 &&
             (reinterpret_cast<uintptr_t>(partials) & 15u) == 0u &&
             (reinterpret_cast<uintptr_t>(out) & 15u) == 0u) {
             const int64_t num_vec4 = numel >> 2;
-            const unsigned int blocks = static_cast<unsigned int>((num_vec4 + kThreads - 1) / kThreads);
-            reduce_split_k_slices_f4_kernel<<<blocks, kThreads, 0, stream>>>(
+            const int threads = (num_vec4 <= 4096) ? 64 : 256;
+            const unsigned int blocks = static_cast<unsigned int>((num_vec4 + threads - 1) / threads);
+            reduce_split_k_slices_f4_kernel<<<blocks, threads, 0, stream>>>(
                 partials, out, num_vec4, num_slices
             );
             return;
         }
     }
-    const unsigned int blocks = static_cast<unsigned int>((numel + kThreads - 1) / kThreads);
-    reduce_split_k_slices_kernel<scalar_t><<<blocks, kThreads, 0, stream>>>(
+    const int threads = (numel <= 4096) ? 64 : 256;
+    const unsigned int blocks = static_cast<unsigned int>((numel + threads - 1) / threads);
+    reduce_split_k_slices_kernel<scalar_t><<<blocks, threads, 0, stream>>>(
         partials, out, numel, num_slices
     );
 }
 
 // -----------------------------------------------------------------------------
 // Precomputed SoA per-atom spectral metadata (15 planes x 128B-aligned stride)
-// Computed ONCE per launch in ~2-3 us so ALL FP32/TF32/BF16/WGMMA/TCGen05
-// forward & backward inner loops execute with ZERO FP64 instructions, ZERO
-// s_meta SMEM traffic in forward, and only 2 __syncthreads() per K-tile!
-//
-// Phase accuracy guarantee:
-//   tau = x0 / (2*n), reduced modulo 1 in FP64 -> tau_red in [-0.5, 0.5],
-//   split into double-float (tau_hi, tau_lo). Pure FP32
-//   fmaf(m, tau_hi, -rintf(m * tau_hi)) + m * tau_lo retains full 24-bit
-//   phase accuracy (< 2.5e-7) up to n = 16384 and |c| = 1e6 with zero FP64!
+// Computed ONCE per launch with 64-thread blocks on 1:64-FP64 GPUs so ALL
+// FP32/TF32/BF16/WGMMA/TCGen05 forward & backward inner loops execute with
+// ZERO FP64 instructions, ZERO s_meta SMEM in forward, and 2 barriers/K-tile!
 // -----------------------------------------------------------------------------
 
 enum SpectralMetaPlane : int {
@@ -195,7 +202,7 @@ struct SpectralBwdAtomSmem {
     float g_hi_i;
 };
 
-__global__ void precompute_spectral_atom_phases_kernel(
+__global__ __launch_bounds__(128, 4) void precompute_spectral_atom_phases_kernel(
     const float* __restrict__ p,
     float* __restrict__ meta,
     int64_t stride,
@@ -270,14 +277,15 @@ inline at::Tensor precompute_spectral_meta(
     int ni,
     double inv_ho,
     double inv_hi,
+    int sm_arch,
     cudaStream_t stream,
     SpectralMetaSoA& out_view
 ) {
     const int64_t stride = (static_cast<int64_t>(atoms) + 31) & ~int64_t{31};
     at::Tensor meta_buf = at::empty({kNumSpectralMetaPlanes, stride}, p_c.options());
-    constexpr int kThreads = 256;
-    const unsigned int blocks = static_cast<unsigned int>((atoms + kThreads - 1) / kThreads);
-    precompute_spectral_atom_phases_kernel<<<blocks, kThreads, 0, stream>>>(
+    const int threads = sm_precompute_block_size(sm_arch, atoms);
+    const unsigned int blocks = static_cast<unsigned int>((atoms + threads - 1) / threads);
+    precompute_spectral_atom_phases_kernel<<<blocks, threads, 0, stream>>>(
         p_c.data_ptr<float>(),
         meta_buf.data_ptr<float>(),
         stride,
@@ -369,12 +377,13 @@ __device__ __forceinline__ void load_bwd_meta_tile_16(
     }
 }
 
-// Pure-FP32 in-register backward reduction for MMA accumulator pair (kf0, kf0 + 4).
+// Pure-FP32 in-register backward reduction for MMA accumulator pair (kf0, kf0 + 4)
+// using hoisted 4-step phasor (dr4, di4).
 __device__ __forceinline__ void reduce_spectral_atom_pair_f32(
     float tau_hi,
     float tau_lo,
-    float dr,
-    float di,
+    float dr4,
+    float di4,
     float gl,
     float gh,
     int kf0,
@@ -407,10 +416,6 @@ __device__ __forceinline__ void reduce_spectral_atom_pair_f32(
     }
     const int kf1 = kf0 + 4;
     if (kf1 < out_half) {
-        const float dr2 = fmaf(dr, dr, -di * di);
-        const float di2 = 2.0f * dr * di;
-        const float dr4 = fmaf(dr2, dr2, -di2 * di2);
-        const float di4 = 2.0f * dr2 * di2;
         complex_step(cr, ci, dr4, di4);
         const float g = (kf1 < out_quarter) ? gl : gh;
         const float dg = (kf1 < out_quarter) ? dgl : dgh;
@@ -455,11 +460,11 @@ __device__ __forceinline__ void complex_step_f64(double& cr, double& ci, double 
 
 // =============================================================================
 // FORWARD KERNEL 1A: FP32_EXACT Zero-FP64 Register-Blocked Tiled GEMM
-// Only 2 __syncthreads() per K-tile; coalesced SoA meta loads straight to regs!
 // =============================================================================
 
 template <int BM, int BN, int BK, int TM, int TN>
-__global__ void spectral_weight_fwd_exact_f32_kernel(
+__global__ __launch_bounds__((BM / TM) * (BN / TN), (BM == 64 && BN == 64) ? 4 : 8)
+void spectral_weight_fwd_exact_f32_kernel(
     SpectralMetaSoA meta,
     float* __restrict__ w_out,
     int atoms,
@@ -509,13 +514,12 @@ __global__ void spectral_weight_fwd_exact_f32_kernel(
 
     for (int a0 = a_start; a0 < a_end; a0 += BK) {
         if constexpr (BM == 64 && BN == 64) {
-            // 256 threads: 0..127 fill sA, 128..255 fill sB; a_loc = tid & 15 for unit-stride SoA!
             if (tid < 128) {
                 const int a_loc = tid & 15;
-                const int f_grp = tid >> 4;  // 0..7 -> 4 freqs = 8 rows
+                const int f_grp = tid >> 4;
                 const int ag = a0 + a_loc;
                 const int k_start = (row_block >> 1) + f_grp * 4;
-                if (ag < a_end) {
+                if (ag < a_end && k_start < no_half) {
                     const float th = meta.load(kTauHiO, ag);
                     const float tl = meta.load(kTauLoO, ag);
                     const float dr = meta.load(kCosStepO, ag);
@@ -548,7 +552,7 @@ __global__ void spectral_weight_fwd_exact_f32_kernel(
                 const int f_grp = t2 >> 4;
                 const int ag = a0 + a_loc;
                 const int k_start = (col_block >> 1) + f_grp * 4;
-                if (ag < a_end) {
+                if (ag < a_end && k_start < ni_half) {
                     const float th = meta.load(kTauHiI, ag);
                     const float tl = meta.load(kTauLoI, ag);
                     const float dr = meta.load(kCosStepI, ag);
@@ -577,67 +581,64 @@ __global__ void spectral_weight_fwd_exact_f32_kernel(
                 }
             }
         } else {
-            // BM == 32 && BN == 32 (64 threads): a_loc = tid & 15, f_grp = tid >> 4 (0..3).
             const int a_loc = tid & 15;
             const int f_grp = tid >> 4;
             const int ag = a0 + a_loc;
-            if (ag < a_end) {
-                {
-                    const float th = meta.load(kTauHiO, ag);
-                    const float tl = meta.load(kTauLoO, ag);
-                    const float dr = meta.load(kCosStepO, ag);
-                    const float di = meta.load(kSinStepO, ag);
-                    const float gl = meta.load(kAmpGLoO, ag);
-                    const float gh = meta.load(kAmpGHiO, ag);
-                    const int k_start = (row_block >> 1) + f_grp * 4;
-                    float cr, ci;
-                    spectral_phase_init_f32(th, tl, k_start, cr, ci);
-                    #pragma unroll
-                    for (int dk = 0; dk < 4; ++dk) {
-                        const int k = k_start + dk;
-                        const int rl = f_grp * 8 + dk * 2;
-                        if (k < no_half) {
-                            const float g = (k < no_quarter) ? gl : gh;
-                            sA[a_loc][rl] = g * cr;
-                            sA[a_loc][rl + 1] = g * ci;
-                        } else {
-                            sA[a_loc][rl] = 0.0f;
-                            sA[a_loc][rl + 1] = 0.0f;
-                        }
-                        if (dk < 3) complex_step(cr, ci, dr, di);
+            const int ko_start = (row_block >> 1) + f_grp * 4;
+            const int ki_start = (col_block >> 1) + f_grp * 4;
+            if (ag < a_end && ko_start < no_half) {
+                const float th = meta.load(kTauHiO, ag);
+                const float tl = meta.load(kTauLoO, ag);
+                const float dr = meta.load(kCosStepO, ag);
+                const float di = meta.load(kSinStepO, ag);
+                const float gl = meta.load(kAmpGLoO, ag);
+                const float gh = meta.load(kAmpGHiO, ag);
+                float cr, ci;
+                spectral_phase_init_f32(th, tl, ko_start, cr, ci);
+                #pragma unroll
+                for (int dk = 0; dk < 4; ++dk) {
+                    const int k = ko_start + dk;
+                    const int rl = f_grp * 8 + dk * 2;
+                    if (k < no_half) {
+                        const float g = (k < no_quarter) ? gl : gh;
+                        sA[a_loc][rl] = g * cr;
+                        sA[a_loc][rl + 1] = g * ci;
+                    } else {
+                        sA[a_loc][rl] = 0.0f;
+                        sA[a_loc][rl + 1] = 0.0f;
                     }
-                }
-                {
-                    const float th = meta.load(kTauHiI, ag);
-                    const float tl = meta.load(kTauLoI, ag);
-                    const float dr = meta.load(kCosStepI, ag);
-                    const float di = meta.load(kSinStepI, ag);
-                    const float gl = meta.load(kGLoI, ag);
-                    const float gh = meta.load(kGHiI, ag);
-                    const int k_start = (col_block >> 1) + f_grp * 4;
-                    float cr, ci;
-                    spectral_phase_init_f32(th, tl, k_start, cr, ci);
-                    #pragma unroll
-                    for (int dk = 0; dk < 4; ++dk) {
-                        const int k = k_start + dk;
-                        const int cl = f_grp * 8 + dk * 2;
-                        if (k < ni_half) {
-                            const float g = (k < ni_quarter) ? gl : gh;
-                            sB[a_loc][cl] = g * cr;
-                            sB[a_loc][cl + 1] = g * ci;
-                        } else {
-                            sB[a_loc][cl] = 0.0f;
-                            sB[a_loc][cl + 1] = 0.0f;
-                        }
-                        if (dk < 3) complex_step(cr, ci, dr, di);
-                    }
+                    if (dk < 3) complex_step(cr, ci, dr, di);
                 }
             } else {
                 #pragma unroll
-                for (int r = 0; r < 8; ++r) {
-                    sA[a_loc][f_grp * 8 + r] = 0.0f;
-                    sB[a_loc][f_grp * 8 + r] = 0.0f;
+                for (int r = 0; r < 8; ++r) sA[a_loc][f_grp * 8 + r] = 0.0f;
+            }
+            if (ag < a_end && ki_start < ni_half) {
+                const float th = meta.load(kTauHiI, ag);
+                const float tl = meta.load(kTauLoI, ag);
+                const float dr = meta.load(kCosStepI, ag);
+                const float di = meta.load(kSinStepI, ag);
+                const float gl = meta.load(kGLoI, ag);
+                const float gh = meta.load(kGHiI, ag);
+                float cr, ci;
+                spectral_phase_init_f32(th, tl, ki_start, cr, ci);
+                #pragma unroll
+                for (int dk = 0; dk < 4; ++dk) {
+                    const int k = ki_start + dk;
+                    const int cl = f_grp * 8 + dk * 2;
+                    if (k < ni_half) {
+                        const float g = (k < ni_quarter) ? gl : gh;
+                        sB[a_loc][cl] = g * cr;
+                        sB[a_loc][cl + 1] = g * ci;
+                    } else {
+                        sB[a_loc][cl] = 0.0f;
+                        sB[a_loc][cl + 1] = 0.0f;
+                    }
+                    if (dk < 3) complex_step(cr, ci, dr, di);
                 }
+            } else {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) sB[a_loc][f_grp * 8 + c] = 0.0f;
             }
         }
         __syncthreads();
@@ -838,11 +839,12 @@ __global__ void spectral_weight_fwd_exact_f64_kernel(
 
 // =============================================================================
 // FORWARD KERNEL 2: TF32 Tensor Core (Hopper WGMMA m64n64k8 + sm_80+ m16n8k8)
-// ZERO FP64, ZERO s_meta SMEM, only 2 __syncthreads() & 1 pure-FP32 sincosf/K!
+// Supports ALL 4 tile shapes: 32x32, 32x64, 64x32, 64x64!
 // =============================================================================
 
 template <int BM, int BN>
-__global__ void spectral_weight_fwd_tf32_kernel(
+__global__ __launch_bounds__(128, (BM == 64 && BN == 64) ? 4 : 6)
+void spectral_weight_fwd_tf32_kernel(
     SpectralMetaSoA meta,
     float* __restrict__ w_out,
     int atoms,
@@ -852,9 +854,10 @@ __global__ void spectral_weight_fwd_tf32_kernel(
     int grid_n,
     int split_k
 ) {
-    static_assert((BM == 32 && BN == 32) || (BM == 64 && BN == 64), "TF32 supports 32x32 or 64x64");
+    static_assert((BM == 32 || BM == 64) && (BN == 32 || BN == 64), "TF32 supports 32/64 x 32/64");
     constexpr int BK = 16;
-    constexpr int FREQS_PER_THREAD = (BM == 64) ? 8 : 4;
+    constexpr int FREQS_M = BM / 8;  // 4 or 8
+    constexpr int FREQS_N = BN / 8;  // 4 or 8
 
     const int slice = static_cast<int>(blockIdx.y);
     const int a_start = static_cast<int>((static_cast<int64_t>(atoms) * slice) / split_k);
@@ -898,7 +901,7 @@ __global__ void spectral_weight_fwd_tf32_kernel(
             if (tid < 64) {
                 const int f_grp = tid >> 4;
                 const int k_start = (row_block >> 1) + f_grp * 8;
-                if (valid_atom) {
+                if (valid_atom && k_start < no_half) {
                     const float th = meta.load(kTauHiO, ag);
                     const float tl = meta.load(kTauLoO, ag);
                     const float dr = meta.load(kCosStepO, ag);
@@ -926,7 +929,7 @@ __global__ void spectral_weight_fwd_tf32_kernel(
             } else {
                 const int f_grp = (tid - 64) >> 4;
                 const int k_start = (col_block >> 1) + f_grp * 8;
-                if (valid_atom) {
+                if (valid_atom && k_start < ni_half) {
                     const float th = meta.load(kTauHiI, ag);
                     const float tl = meta.load(kTauLoI, ag);
                     const float dr = meta.load(kCosStepI, ag);
@@ -987,8 +990,8 @@ __global__ void spectral_weight_fwd_tf32_kernel(
 #endif
 
     constexpr int STRIDE = 20;
-    constexpr int WM_TILES = BM / 32;
-    constexpr int WN_TILES = BN / 16;
+    constexpr int WM_TILES = BM / 32;  // 1 or 2
+    constexpr int WN_TILES = BN / 16;  // 2 or 4
 
     alignas(16) __shared__ uint32_t sA[BM][STRIDE];
     alignas(16) __shared__ uint32_t sB[BN][STRIDE];
@@ -1013,8 +1016,8 @@ __global__ void spectral_weight_fwd_tf32_kernel(
         const bool valid_atom = ag < a_end;
         if (tid < 64) {
             const int f_grp = tid >> 4;
-            const int k_start = (row_block >> 1) + f_grp * FREQS_PER_THREAD;
-            if (valid_atom) {
+            const int k_start = (row_block >> 1) + f_grp * FREQS_M;
+            if (valid_atom && k_start < no_half) {
                 const float th = meta.load(kTauHiO, ag);
                 const float tl = meta.load(kTauLoO, ag);
                 const float dr = meta.load(kCosStepO, ag);
@@ -1024,24 +1027,24 @@ __global__ void spectral_weight_fwd_tf32_kernel(
                 float cr, ci;
                 spectral_phase_init_f32(th, tl, k_start, cr, ci);
                 #pragma unroll
-                for (int dk = 0; dk < FREQS_PER_THREAD; ++dk) {
+                for (int dk = 0; dk < FREQS_M; ++dk) {
                     const int k = k_start + dk;
-                    const int rl = (f_grp * FREQS_PER_THREAD + dk) * 2;
+                    const int rl = (f_grp * FREQS_M + dk) * 2;
                     const float g = (k < no_quarter) ? gl : gh;
                     sA[rl][a_loc] = (k < no_half) ? tf32_from_float(g * cr) : 0u;
                     sA[rl + 1][a_loc] = (k < no_half) ? tf32_from_float(g * ci) : 0u;
-                    if (dk + 1 < FREQS_PER_THREAD) complex_step(cr, ci, dr, di);
+                    if (dk + 1 < FREQS_M) complex_step(cr, ci, dr, di);
                 }
             } else {
                 #pragma unroll
-                for (int r = 0; r < FREQS_PER_THREAD * 2; ++r) {
-                    sA[f_grp * FREQS_PER_THREAD * 2 + r][a_loc] = 0u;
+                for (int r = 0; r < FREQS_M * 2; ++r) {
+                    sA[f_grp * FREQS_M * 2 + r][a_loc] = 0u;
                 }
             }
         } else {
             const int f_grp = (tid - 64) >> 4;
-            const int k_start = (col_block >> 1) + f_grp * FREQS_PER_THREAD;
-            if (valid_atom) {
+            const int k_start = (col_block >> 1) + f_grp * FREQS_N;
+            if (valid_atom && k_start < ni_half) {
                 const float th = meta.load(kTauHiI, ag);
                 const float tl = meta.load(kTauLoI, ag);
                 const float dr = meta.load(kCosStepI, ag);
@@ -1051,18 +1054,18 @@ __global__ void spectral_weight_fwd_tf32_kernel(
                 float cr, ci;
                 spectral_phase_init_f32(th, tl, k_start, cr, ci);
                 #pragma unroll
-                for (int dk = 0; dk < FREQS_PER_THREAD; ++dk) {
+                for (int dk = 0; dk < FREQS_N; ++dk) {
                     const int k = k_start + dk;
-                    const int cl = (f_grp * FREQS_PER_THREAD + dk) * 2;
+                    const int cl = (f_grp * FREQS_N + dk) * 2;
                     const float g = (k < ni_quarter) ? gl : gh;
                     sB[cl][a_loc] = (k < ni_half) ? tf32_from_float(g * cr) : 0u;
                     sB[cl + 1][a_loc] = (k < ni_half) ? tf32_from_float(g * ci) : 0u;
-                    if (dk + 1 < FREQS_PER_THREAD) complex_step(cr, ci, dr, di);
+                    if (dk + 1 < FREQS_N) complex_step(cr, ci, dr, di);
                 }
             } else {
                 #pragma unroll
-                for (int c = 0; c < FREQS_PER_THREAD * 2; ++c) {
-                    sB[f_grp * FREQS_PER_THREAD * 2 + c][a_loc] = 0u;
+                for (int c = 0; c < FREQS_N * 2; ++c) {
+                    sB[f_grp * FREQS_N * 2 + c][a_loc] = 0u;
                 }
             }
         }
@@ -1139,12 +1142,12 @@ __global__ void spectral_weight_fwd_tf32_kernel(
 
 // =============================================================================
 // FORWARD KERNEL 3: BF16 Tensor Core (Hopper WGMMA m64n64k16 + sm_80+ m16n8k16)
-// ZERO FP64, ZERO s_meta SMEM, only 2 __syncthreads(), 1 pure-FP32 sincosf/K,
-// and warp-butterfly packed 32-bit bf16x2 SMEM stores (2x fewer STS & cvt)!
+// Supports ALL 4 tile shapes: 32x32, 32x64, 64x32, 64x64!
 // =============================================================================
 
 template <int BM, int BN>
-__global__ void spectral_weight_fwd_bf16_kernel(
+__global__ __launch_bounds__(128, (BM == 64 && BN == 64) ? 4 : 6)
+void spectral_weight_fwd_bf16_kernel(
     SpectralMetaSoA meta,
     float* __restrict__ w_out,
     int atoms,
@@ -1154,9 +1157,10 @@ __global__ void spectral_weight_fwd_bf16_kernel(
     int grid_n,
     int split_k
 ) {
-    static_assert((BM == 32 && BN == 32) || (BM == 64 && BN == 64), "BF16 supports 32x32 or 64x64");
+    static_assert((BM == 32 || BM == 64) && (BN == 32 || BN == 64), "BF16 supports 32/64 x 32/64");
     constexpr int BK = 16;
-    constexpr int FREQS_PER_THREAD = (BM == 64) ? 8 : 4;
+    constexpr int FREQS_M = BM / 8;  // 4 or 8
+    constexpr int FREQS_N = BN / 8;  // 4 or 8
 
     const int slice = static_cast<int>(blockIdx.y);
     const int a_start = static_cast<int>((static_cast<int64_t>(atoms) * slice) / split_k);
@@ -1184,7 +1188,6 @@ __global__ void spectral_weight_fwd_bf16_kernel(
 
 #if TORCHCST_SPLIT_FOURIER_HAS_WGMMA
     if constexpr (BM == 64 && BN == 64) {
-        // 8 rows x 4 uint32 (8 bf16 = 16B) core matrices -> LBO = 128B, SBO = 256B.
         alignas(128) __shared__ uint32_t sA_wg[8][2][8][4];
         alignas(128) __shared__ uint32_t sB_wg[8][2][8][4];
 
@@ -1202,8 +1205,9 @@ __global__ void spectral_weight_fwd_bf16_kernel(
             if (tid < 64) {
                 const int f_grp = tid >> 4;
                 const int k_start = (row_block >> 1) + f_grp * 8;
+                const bool active = valid_atom && (k_start < no_half);
                 float cr = 0.0f, ci = 0.0f, dr = 1.0f, di = 0.0f, gl = 0.0f, gh = 0.0f;
-                if (valid_atom) {
+                if (active) {
                     const float th = meta.load(kTauHiO, ag);
                     const float tl = meta.load(kTauLoO, ag);
                     dr = meta.load(kCosStepO, ag);
@@ -1217,19 +1221,20 @@ __global__ void spectral_weight_fwd_bf16_kernel(
                     const int k = k_start + dk;
                     const int rl = f_grp * 16 + dk * 2;
                     const float g = (k < no_quarter) ? gl : gh;
-                    const bool ok = valid_atom && (k < no_half);
+                    const bool ok = active && (k < no_half);
                     const float v0 = ok ? (g * cr) : 0.0f;
                     const float v1 = ok ? (g * ci) : 0.0f;
                     const uint32_t packed = shfl_pack_bf16_pair_row(v0, v1, lane_odd);
                     const int r_dst = rl + lane_odd;
                     sA_wg[r_dst >> 3][k_blk][r_dst & 7][k_in_u32] = packed;
-                    if (dk < 7 && valid_atom) complex_step(cr, ci, dr, di);
+                    if (dk < 7 && active) complex_step(cr, ci, dr, di);
                 }
             } else {
                 const int f_grp = (tid - 64) >> 4;
                 const int k_start = (col_block >> 1) + f_grp * 8;
+                const bool active = valid_atom && (k_start < ni_half);
                 float cr = 0.0f, ci = 0.0f, dr = 1.0f, di = 0.0f, gl = 0.0f, gh = 0.0f;
-                if (valid_atom) {
+                if (active) {
                     const float th = meta.load(kTauHiI, ag);
                     const float tl = meta.load(kTauLoI, ag);
                     dr = meta.load(kCosStepI, ag);
@@ -1243,13 +1248,13 @@ __global__ void spectral_weight_fwd_bf16_kernel(
                     const int k = k_start + dk;
                     const int cl = f_grp * 16 + dk * 2;
                     const float g = (k < ni_quarter) ? gl : gh;
-                    const bool ok = valid_atom && (k < ni_half);
+                    const bool ok = active && (k < ni_half);
                     const float v0 = ok ? (g * cr) : 0.0f;
                     const float v1 = ok ? (g * ci) : 0.0f;
                     const uint32_t packed = shfl_pack_bf16_pair_row(v0, v1, lane_odd);
                     const int c_dst = cl + lane_odd;
                     sB_wg[c_dst >> 3][k_blk][c_dst & 7][k_in_u32] = packed;
-                    if (dk < 7 && valid_atom) complex_step(cr, ci, dr, di);
+                    if (dk < 7 && active) complex_step(cr, ci, dr, di);
                 }
             }
             __syncthreads();
@@ -1282,10 +1287,9 @@ __global__ void spectral_weight_fwd_bf16_kernel(
     }
 #endif
 
-    // Stride = 12 uint32 = 24 bf16 = 48 bytes (16B aligned, 0 ldmatrix bank conflicts!).
     constexpr int STRIDE_U32 = 12;
-    constexpr int WM_TILES = BM / 32;
-    constexpr int WN_TILES = BN / 16;
+    constexpr int WM_TILES = BM / 32;  // 1 or 2
+    constexpr int WN_TILES = BN / 16;  // 2 or 4
 
     alignas(16) __shared__ uint32_t sA[BM][STRIDE_U32];
     alignas(16) __shared__ uint32_t sB[BN][STRIDE_U32];
@@ -1311,9 +1315,10 @@ __global__ void spectral_weight_fwd_bf16_kernel(
         const bool valid_atom = ag < a_end;
         if (tid < 64) {
             const int f_grp = tid >> 4;
-            const int k_start = (row_block >> 1) + f_grp * FREQS_PER_THREAD;
+            const int k_start = (row_block >> 1) + f_grp * FREQS_M;
+            const bool active = valid_atom && (k_start < no_half);
             float cr = 0.0f, ci = 0.0f, dr = 1.0f, di = 0.0f, gl = 0.0f, gh = 0.0f;
-            if (valid_atom) {
+            if (active) {
                 const float th = meta.load(kTauHiO, ag);
                 const float tl = meta.load(kTauLoO, ag);
                 dr = meta.load(kCosStepO, ag);
@@ -1323,21 +1328,22 @@ __global__ void spectral_weight_fwd_bf16_kernel(
                 spectral_phase_init_f32(th, tl, k_start, cr, ci);
             }
             #pragma unroll
-            for (int dk = 0; dk < FREQS_PER_THREAD; ++dk) {
+            for (int dk = 0; dk < FREQS_M; ++dk) {
                 const int k = k_start + dk;
-                const int rl = (f_grp * FREQS_PER_THREAD + dk) * 2;
+                const int rl = (f_grp * FREQS_M + dk) * 2;
                 const float g = (k < no_quarter) ? gl : gh;
-                const bool ok = valid_atom && (k < no_half);
+                const bool ok = active && (k < no_half);
                 const float v0 = ok ? (g * cr) : 0.0f;
                 const float v1 = ok ? (g * ci) : 0.0f;
                 sA[rl + lane_odd][p_col] = shfl_pack_bf16_pair_row(v0, v1, lane_odd);
-                if (dk + 1 < FREQS_PER_THREAD && valid_atom) complex_step(cr, ci, dr, di);
+                if (dk + 1 < FREQS_M && active) complex_step(cr, ci, dr, di);
             }
         } else {
             const int f_grp = (tid - 64) >> 4;
-            const int k_start = (col_block >> 1) + f_grp * FREQS_PER_THREAD;
+            const int k_start = (col_block >> 1) + f_grp * FREQS_N;
+            const bool active = valid_atom && (k_start < ni_half);
             float cr = 0.0f, ci = 0.0f, dr = 1.0f, di = 0.0f, gl = 0.0f, gh = 0.0f;
-            if (valid_atom) {
+            if (active) {
                 const float th = meta.load(kTauHiI, ag);
                 const float tl = meta.load(kTauLoI, ag);
                 dr = meta.load(kCosStepI, ag);
@@ -1347,15 +1353,15 @@ __global__ void spectral_weight_fwd_bf16_kernel(
                 spectral_phase_init_f32(th, tl, k_start, cr, ci);
             }
             #pragma unroll
-            for (int dk = 0; dk < FREQS_PER_THREAD; ++dk) {
+            for (int dk = 0; dk < FREQS_N; ++dk) {
                 const int k = k_start + dk;
-                const int cl = (f_grp * FREQS_PER_THREAD + dk) * 2;
+                const int cl = (f_grp * FREQS_N + dk) * 2;
                 const float g = (k < ni_quarter) ? gl : gh;
-                const bool ok = valid_atom && (k < ni_half);
+                const bool ok = active && (k < ni_half);
                 const float v0 = ok ? (g * cr) : 0.0f;
                 const float v1 = ok ? (g * ci) : 0.0f;
                 sB[cl + lane_odd][p_col] = shfl_pack_bf16_pair_row(v0, v1, lane_odd);
-                if (dk + 1 < FREQS_PER_THREAD && valid_atom) complex_step(cr, ci, dr, di);
+                if (dk + 1 < FREQS_N && active) complex_step(cr, ci, dr, di);
             }
         }
         __syncthreads();
@@ -1436,7 +1442,7 @@ __global__ void spectral_weight_fwd_bf16_kernel(
 // =============================================================================
 
 template <bool USE_BF16>
-__global__ void spectral_weight_fwd_tcgen05_kernel(
+__global__ __launch_bounds__(128, 4) void spectral_weight_fwd_tcgen05_kernel(
     SpectralMetaSoA meta,
     float* __restrict__ w_out,
     int atoms,
@@ -1497,7 +1503,7 @@ __global__ void spectral_weight_fwd_tcgen05_kernel(
     uint32_t phase = 0u;
     int first_mma = 1;
     const int a_loc = tid & 15;
-    const int f_grp = tid >> 4;  // 0..7
+    const int f_grp = tid >> 4;
     const int k_blk = USE_BF16 ? (a_loc >> 3) : (a_loc >> 2);
     const int k_in = USE_BF16 ? ((a_loc >> 1) & 3) : (a_loc & 3);
 
@@ -1505,11 +1511,11 @@ __global__ void spectral_weight_fwd_tcgen05_kernel(
         const int ag = a0 + a_loc;
         const bool valid_atom = ag < a_end;
 
-        // Fill sA_tc: 8 groups x 8 freqs = 128 rows
         {
             const int k_start = (row_block >> 1) + f_grp * 8;
+            const bool active = valid_atom && (k_start < no_half);
             float cr = 0.0f, ci = 0.0f, dr = 1.0f, di = 0.0f, gl = 0.0f, gh = 0.0f;
-            if (valid_atom) {
+            if (active) {
                 const float th = meta.load(kTauHiO, ag);
                 const float tl = meta.load(kTauLoO, ag);
                 dr = meta.load(kCosStepO, ag);
@@ -1523,7 +1529,7 @@ __global__ void spectral_weight_fwd_tcgen05_kernel(
                 const int k = k_start + dk;
                 const int rl = f_grp * 16 + dk * 2;
                 const float g = (k < no_quarter) ? gl : gh;
-                const bool ok = valid_atom && (k < no_half);
+                const bool ok = active && (k < no_half);
                 const float v0 = ok ? (g * cr) : 0.0f;
                 const float v1 = ok ? (g * ci) : 0.0f;
                 if constexpr (USE_BF16) {
@@ -1534,14 +1540,14 @@ __global__ void spectral_weight_fwd_tcgen05_kernel(
                     sA_tc[rl >> 3][k_blk][rl & 7][k_in] = tf32_from_float(v0);
                     sA_tc[(rl + 1) >> 3][k_blk][(rl + 1) & 7][k_in] = tf32_from_float(v1);
                 }
-                if (dk < 7 && valid_atom) complex_step(cr, ci, dr, di);
+                if (dk < 7 && active) complex_step(cr, ci, dr, di);
             }
         }
-        // Fill sB_tc: 8 groups x 4 freqs = 64 cols
         {
             const int k_start = (col_block >> 1) + f_grp * 4;
+            const bool active = valid_atom && (k_start < ni_half);
             float cr = 0.0f, ci = 0.0f, dr = 1.0f, di = 0.0f, gl = 0.0f, gh = 0.0f;
-            if (valid_atom) {
+            if (active) {
                 const float th = meta.load(kTauHiI, ag);
                 const float tl = meta.load(kTauLoI, ag);
                 dr = meta.load(kCosStepI, ag);
@@ -1555,7 +1561,7 @@ __global__ void spectral_weight_fwd_tcgen05_kernel(
                 const int k = k_start + dk;
                 const int cl = f_grp * 8 + dk * 2;
                 const float g = (k < ni_quarter) ? gl : gh;
-                const bool ok = valid_atom && (k < ni_half);
+                const bool ok = active && (k < ni_half);
                 const float v0 = ok ? (g * cr) : 0.0f;
                 const float v1 = ok ? (g * ci) : 0.0f;
                 if constexpr (USE_BF16) {
@@ -1566,7 +1572,7 @@ __global__ void spectral_weight_fwd_tcgen05_kernel(
                     sB_tc[cl >> 3][k_blk][cl & 7][k_in] = tf32_from_float(v0);
                     sB_tc[(cl + 1) >> 3][k_blk][(cl + 1) & 7][k_in] = tf32_from_float(v1);
                 }
-                if (dk < 3 && valid_atom) complex_step(cr, ci, dr, di);
+                if (dk < 3 && active) complex_step(cr, ci, dr, di);
             }
         }
         __syncthreads();
@@ -1642,8 +1648,9 @@ __global__ void spectral_weight_fwd_tcgen05_kernel(
             if (tid < 64) {
                 const int f_grp = tid >> 4;
                 const int k_start = (r_blk >> 1) + f_grp * 8;
+                const bool active = valid_atom && (k_start < no_half);
                 float cr = 0.0f, ci = 0.0f, dr = 1.0f, di = 0.0f, gl = 0.0f, gh = 0.0f;
-                if (valid_atom) {
+                if (active) {
                     const float th = meta.load(kTauHiO, ag);
                     const float tl = meta.load(kTauLoO, ag);
                     dr = meta.load(kCosStepO, ag);
@@ -1657,7 +1664,7 @@ __global__ void spectral_weight_fwd_tcgen05_kernel(
                     const int k = k_start + dk;
                     const int rl = f_grp * 16 + dk * 2;
                     const float g = (k < no_quarter) ? gl : gh;
-                    const bool ok = valid_atom && (k < no_half);
+                    const bool ok = active && (k < no_half);
                     const float v0 = ok ? (g * cr) : 0.0f;
                     const float v1 = ok ? (g * ci) : 0.0f;
                     if constexpr (USE_BF16) {
@@ -1666,13 +1673,14 @@ __global__ void spectral_weight_fwd_tcgen05_kernel(
                         sA_fb[rl][a_loc] = tf32_from_float(v0);
                         sA_fb[rl + 1][a_loc] = tf32_from_float(v1);
                     }
-                    if (dk < 7 && valid_atom) complex_step(cr, ci, dr, di);
+                    if (dk < 7 && active) complex_step(cr, ci, dr, di);
                 }
             } else {
                 const int f_grp = (tid - 64) >> 4;
                 const int k_start = (col_block >> 1) + f_grp * 8;
+                const bool active = valid_atom && (k_start < ni_half);
                 float cr = 0.0f, ci = 0.0f, dr = 1.0f, di = 0.0f, gl = 0.0f, gh = 0.0f;
-                if (valid_atom) {
+                if (active) {
                     const float th = meta.load(kTauHiI, ag);
                     const float tl = meta.load(kTauLoI, ag);
                     dr = meta.load(kCosStepI, ag);
@@ -1686,7 +1694,7 @@ __global__ void spectral_weight_fwd_tcgen05_kernel(
                     const int k = k_start + dk;
                     const int cl = f_grp * 16 + dk * 2;
                     const float g = (k < ni_quarter) ? gl : gh;
-                    const bool ok = valid_atom && (k < ni_half);
+                    const bool ok = active && (k < ni_half);
                     const float v0 = ok ? (g * cr) : 0.0f;
                     const float v1 = ok ? (g * ci) : 0.0f;
                     if constexpr (USE_BF16) {
@@ -1695,7 +1703,7 @@ __global__ void spectral_weight_fwd_tcgen05_kernel(
                         sB_fb[cl][a_loc] = tf32_from_float(v0);
                         sB_fb[cl + 1][a_loc] = tf32_from_float(v1);
                     }
-                    if (dk < 7 && valid_atom) complex_step(cr, ci, dr, di);
+                    if (dk < 7 && active) complex_step(cr, ci, dr, di);
                 }
             }
             __syncthreads();
@@ -1809,10 +1817,10 @@ __global__ void spectral_weight_fwd_tcgen05_kernel(
 
 // =============================================================================
 // BACKWARD KERNEL 1A: FP32_EXACT Zero-FP64 Zero-Atomic Tiled Backward
-// BOUT = 64 (128 threads, 8 outputs/thread -> 2x less sF recomputation!)
+// BOUT = 64 (128 threads), LDG.128 prefetch overlapping sF trig compute!
 // =============================================================================
 
-__global__ void spectral_weight_bwd_exact_f32_kernel(
+__global__ __launch_bounds__(128, 6) void spectral_weight_bwd_exact_f32_kernel(
     SpectralMetaSoA meta,
     const float* __restrict__ dw_hat,
     float* __restrict__ grad_p_out,
@@ -1837,8 +1845,28 @@ __global__ void spectral_weight_bwd_exact_f32_kernel(
         grad_p_out + static_cast<int64_t>(slice_id) * static_cast<int64_t>(atoms) * 5;
 
     const int tid = static_cast<int>(threadIdx.x);
+    const int out_dim = is_stage2 ? ni : no;
+    const int k_dim = is_stage2 ? no : ni;
+    const int num_out_tiles = (out_dim + BOUT - 1) / BOUT;
+
+    if (slice_id >= num_out_tiles) {
+        if (tid < BA && (a_base + tid) < atoms) {
+            float* row_out = &grad_p_slice[static_cast<int64_t>(a_base + tid) * 5];
+            if (!is_stage2) {
+                row_out[0] = 0.0f;
+                row_out[1] = 0.0f;
+                row_out[2] = 0.0f;
+            } else {
+                row_out[3] = 0.0f;
+                row_out[4] = 0.0f;
+            }
+        }
+        return;
+    }
+
     const int ty = tid >> 3;
     const int tx = tid & 7;
+    const bool dw_align16 = ((reinterpret_cast<uintptr_t>(dw_hat) & 15u) == 0u);
 
     __shared__ SpectralBwdAtomSmem s_meta[BA];
     alignas(16) __shared__ float sF[BA][BK + 1];
@@ -1847,14 +1875,11 @@ __global__ void spectral_weight_bwd_exact_f32_kernel(
     load_bwd_meta_tile_16(meta, s_meta, a_base, atoms, tid);
     __syncthreads();
 
-    const int out_dim = is_stage2 ? ni : no;
-    const int k_dim = is_stage2 ? no : ni;
     const int out_half = out_dim >> 1;
     const int out_quarter = out_dim >> 2;
     const int k_half = k_dim >> 1;
     const int k_quarter = k_dim >> 2;
     const float omega_unit_out = is_stage2 ? omega_unit_i : omega_unit_o;
-    const int num_out_tiles = (out_dim + BOUT - 1) / BOUT;
 
     const int a_glob = a_base + ty;
     const bool valid_a = a_glob < atoms;
@@ -1878,12 +1903,48 @@ __global__ void spectral_weight_bwd_exact_f32_kernel(
         float u[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
         for (int k0 = 0; k0 < k_dim; k0 += BK) {
-            // 32 threads fill sF[16][16] (4 freqs/thread -> only 1 pure-FP32 sincosf!)
+            float4 dw_v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 dw_v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float dw_r[8];
+            if (!is_stage2 && dw_align16) {
+                const int q_vec = tid & 3;
+                const int r_base = tid >> 2;
+                const int cg = k0 + q_vec * 4;
+                if (cg < ni) {
+                    const int rg0 = out_base + r_base;
+                    const int rg1 = rg0 + 32;
+                    if (rg0 < no) {
+                        dw_v0 = *reinterpret_cast<const float4*>(&dw_hat[static_cast<int64_t>(rg0) * ni + cg]);
+                    }
+                    if (rg1 < no) {
+                        dw_v1 = *reinterpret_cast<const float4*>(&dw_hat[static_cast<int64_t>(rg1) * ni + cg]);
+                    }
+                }
+            } else if (!is_stage2) {
+                const int c_loc = tid & 15;
+                const int r_init = tid >> 4;
+                const int cg = k0 + c_loc;
+                #pragma unroll
+                for (int it = 0; it < 8; ++it) {
+                    const int rg = out_base + r_init + it * 8;
+                    dw_r[it] = (rg < no && cg < ni) ? dw_hat[static_cast<int64_t>(rg) * ni + cg] : 0.0f;
+                }
+            } else {
+                const int c_loc = tid & 63;
+                const int r_init = tid >> 6;
+                const int cg = out_base + c_loc;
+                #pragma unroll
+                for (int it = 0; it < 8; ++it) {
+                    const int rg = k0 + r_init + it * 2;
+                    dw_r[it] = (rg < no && cg < ni) ? dw_hat[static_cast<int64_t>(rg) * ni + cg] : 0.0f;
+                }
+            }
+
             if (tid < 32) {
                 const int al = tid >> 1;
                 const int fg = tid & 1;
                 const int kf_start = (k0 >> 1) + fg * 4;
-                if ((a_base + al) < atoms) {
+                if ((a_base + al) < atoms && kf_start < k_half) {
                     const SpectralBwdAtomSmem mk = s_meta[al];
                     const float th = is_stage2 ? mk.tau_hi_o : mk.tau_hi_i;
                     const float tl = is_stage2 ? mk.tau_lo_o : mk.tau_lo_i;
@@ -1913,30 +1974,27 @@ __global__ void spectral_weight_bwd_exact_f32_kernel(
                 }
             }
 
-            if (!is_stage2) {
+            if (!is_stage2 && dw_align16) {
+                const int q_vec = tid & 3;
+                const int r_base = tid >> 2;
+                sDW[r_base][q_vec * 4 + 0] = dw_v0.x;
+                sDW[r_base][q_vec * 4 + 1] = dw_v0.y;
+                sDW[r_base][q_vec * 4 + 2] = dw_v0.z;
+                sDW[r_base][q_vec * 4 + 3] = dw_v0.w;
+                sDW[r_base + 32][q_vec * 4 + 0] = dw_v1.x;
+                sDW[r_base + 32][q_vec * 4 + 1] = dw_v1.y;
+                sDW[r_base + 32][q_vec * 4 + 2] = dw_v1.z;
+                sDW[r_base + 32][q_vec * 4 + 3] = dw_v1.w;
+            } else if (!is_stage2) {
                 const int c_loc = tid & 15;
                 const int r_init = tid >> 4;
                 #pragma unroll
-                for (int it = 0; it < 8; ++it) {
-                    const int r_loc = r_init + it * 8;
-                    const int rg = out_base + r_loc;
-                    const int cg = k0 + c_loc;
-                    sDW[r_loc][c_loc] = (rg < no && cg < ni)
-                                            ? dw_hat[static_cast<int64_t>(rg) * ni + cg]
-                                            : 0.0f;
-                }
+                for (int it = 0; it < 8; ++it) sDW[r_init + it * 8][c_loc] = dw_r[it];
             } else {
                 const int c_loc = tid & 63;
                 const int r_init = tid >> 6;
                 #pragma unroll
-                for (int it = 0; it < 8; ++it) {
-                    const int r_loc = r_init + it * 2;
-                    const int rg = k0 + r_loc;
-                    const int cg = out_base + c_loc;
-                    sDW[c_loc][r_loc] = (rg < no && cg < ni)
-                                            ? dw_hat[static_cast<int64_t>(rg) * ni + cg]
-                                            : 0.0f;
-                }
+                for (int it = 0; it < 8; ++it) sDW[c_loc][r_init + it * 2] = dw_r[it];
             }
             __syncthreads();
 
@@ -2027,6 +2085,25 @@ __global__ void spectral_weight_bwd_exact_f64_kernel(
         grad_p_out + static_cast<int64_t>(slice_id) * static_cast<int64_t>(atoms) * 5;
 
     const int tid = static_cast<int>(threadIdx.x);
+    const int out_dim = is_stage2 ? ni : no;
+    const int k_dim = is_stage2 ? no : ni;
+    const int num_out_tiles = (out_dim + BOUT - 1) / BOUT;
+
+    if (slice_id >= num_out_tiles) {
+        if (tid < BA && (a_base + tid) < atoms) {
+            double* row_out = &grad_p_slice[static_cast<int64_t>(a_base + tid) * 5];
+            if (!is_stage2) {
+                row_out[0] = 0.0;
+                row_out[1] = 0.0;
+                row_out[2] = 0.0;
+            } else {
+                row_out[3] = 0.0;
+                row_out[4] = 0.0;
+            }
+        }
+        return;
+    }
+
     const int ty = tid >> 3;
     const int tx = tid & 7;
 
@@ -2042,8 +2119,6 @@ __global__ void spectral_weight_bwd_exact_f64_kernel(
     }
     __syncthreads();
 
-    const int out_dim = is_stage2 ? ni : no;
-    const int k_dim = is_stage2 ? no : ni;
     const double inv_h_out = is_stage2 ? inv_hi : inv_ho;
     const double inv_h_k = is_stage2 ? inv_ho : inv_hi;
     const int out_half = out_dim >> 1;
@@ -2051,7 +2126,6 @@ __global__ void spectral_weight_bwd_exact_f64_kernel(
     const int k_half = k_dim >> 1;
     const int k_quarter = k_dim >> 2;
     const double omega_unit_out = (kPi / static_cast<double>(out_dim)) * inv_h_out;
-    const int num_out_tiles = (out_dim + BOUT - 1) / BOUT;
 
     const int a_glob = a_base + ty;
     const bool valid_a = a_glob < atoms;
@@ -2181,10 +2255,10 @@ __global__ void spectral_weight_bwd_exact_f64_kernel(
 
 // =============================================================================
 // BACKWARD KERNEL 2: TF32 Tensor Core Zero-FP64 Zero-Atomic Backward
-// 128 threads (4 warps), BA = 16, BOUT = 64, BK = 16 -> 2x less sF work!
+// 128 threads (4 warps), BOUT = 64, LDG.128 prefetch overlapping sF, hoisted dr4!
 // =============================================================================
 
-__global__ void spectral_weight_bwd_tf32_kernel(
+__global__ __launch_bounds__(128, 6) void spectral_weight_bwd_tf32_kernel(
     SpectralMetaSoA meta,
     const float* __restrict__ dw_hat,
     float* __restrict__ grad_p_out,
@@ -2210,10 +2284,30 @@ __global__ void spectral_weight_bwd_tf32_kernel(
         grad_p_out + static_cast<int64_t>(slice_id) * static_cast<int64_t>(atoms) * 5;
 
     const int tid = static_cast<int>(threadIdx.x);
+    const int out_dim = is_stage2 ? ni : no;
+    const int k_dim = is_stage2 ? no : ni;
+    const int num_out_tiles = (out_dim + BOUT - 1) / BOUT;
+
+    if (slice_id >= num_out_tiles) {
+        if (tid < BA && (a_base + tid) < atoms) {
+            float* row_out = &grad_p_slice[static_cast<int64_t>(a_base + tid) * 5];
+            if (!is_stage2) {
+                row_out[0] = 0.0f;
+                row_out[1] = 0.0f;
+                row_out[2] = 0.0f;
+            } else {
+                row_out[3] = 0.0f;
+                row_out[4] = 0.0f;
+            }
+        }
+        return;
+    }
+
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
     const int g_id = lane >> 2;
     const int t_in_g = lane & 3;
+    const bool dw_align16 = ((reinterpret_cast<uintptr_t>(dw_hat) & 15u) == 0u);
 
     __shared__ SpectralBwdAtomSmem s_meta[BA];
     alignas(16) __shared__ uint32_t sF[BA][STRIDE];
@@ -2223,14 +2317,11 @@ __global__ void spectral_weight_bwd_tf32_kernel(
     load_bwd_meta_tile_16(meta, s_meta, a_base, atoms, tid);
     __syncthreads();
 
-    const int out_dim = is_stage2 ? ni : no;
-    const int k_dim = is_stage2 ? no : ni;
     const int out_half = out_dim >> 1;
     const int out_quarter = out_dim >> 2;
     const int k_half = k_dim >> 1;
     const int k_quarter = k_dim >> 2;
     const float omega_unit_out = is_stage2 ? omega_unit_i : omega_unit_o;
-    const int num_out_tiles = (out_dim + BOUT - 1) / BOUT;
 
     const int a0_loc = g_id;
     const int a1_loc = g_id + 8;
@@ -2244,6 +2335,10 @@ __global__ void spectral_weight_bwd_tf32_kernel(
     const float tl0 = is_stage2 ? m0.tau_lo_i : m0.tau_lo_o;
     const float dr0 = is_stage2 ? m0.cos_step_i : m0.cos_step_o;
     const float di0 = is_stage2 ? m0.sin_step_i : m0.sin_step_o;
+    const float dr0_2 = fmaf(dr0, dr0, -di0 * di0);
+    const float di0_2 = 2.0f * dr0 * di0;
+    const float dr0_4 = fmaf(dr0_2, dr0_2, -di0_2 * di0_2);
+    const float di0_4 = 2.0f * dr0_2 * di0_2;
     const float gl0 = is_stage2 ? m0.g_lo_i : m0.g_lo_o;
     const float gh0 = is_stage2 ? m0.g_hi_i : m0.g_hi_o;
 
@@ -2251,6 +2346,10 @@ __global__ void spectral_weight_bwd_tf32_kernel(
     const float tl1 = is_stage2 ? m1.tau_lo_i : m1.tau_lo_o;
     const float dr1 = is_stage2 ? m1.cos_step_i : m1.cos_step_o;
     const float di1 = is_stage2 ? m1.sin_step_i : m1.sin_step_o;
+    const float dr1_2 = fmaf(dr1, dr1, -di1 * di1);
+    const float di1_2 = 2.0f * dr1 * di1;
+    const float dr1_4 = fmaf(dr1_2, dr1_2, -di1_2 * di1_2);
+    const float di1_4 = 2.0f * dr1_2 * di1_2;
     const float gl1 = is_stage2 ? m1.g_lo_i : m1.g_lo_o;
     const float gh1 = is_stage2 ? m1.g_hi_i : m1.g_hi_o;
 
@@ -2262,11 +2361,48 @@ __global__ void spectral_weight_bwd_tf32_kernel(
         float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
 
         for (int k0 = 0; k0 < k_dim; k0 += BK) {
+            float4 dw_v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 dw_v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float dw_r[8];
+            if (!is_stage2 && dw_align16) {
+                const int q_vec = tid & 3;
+                const int r_base = tid >> 2;
+                const int cg = k0 + q_vec * 4;
+                if (cg < ni) {
+                    const int rg0 = out_base + r_base;
+                    const int rg1 = rg0 + 32;
+                    if (rg0 < no) {
+                        dw_v0 = *reinterpret_cast<const float4*>(&dw_hat[static_cast<int64_t>(rg0) * ni + cg]);
+                    }
+                    if (rg1 < no) {
+                        dw_v1 = *reinterpret_cast<const float4*>(&dw_hat[static_cast<int64_t>(rg1) * ni + cg]);
+                    }
+                }
+            } else if (!is_stage2) {
+                const int c_loc = tid & 15;
+                const int r_init = tid >> 4;
+                const int cg = k0 + c_loc;
+                #pragma unroll
+                for (int it = 0; it < 8; ++it) {
+                    const int rg = out_base + r_init + it * 8;
+                    dw_r[it] = (rg < no && cg < ni) ? dw_hat[static_cast<int64_t>(rg) * ni + cg] : 0.0f;
+                }
+            } else {
+                const int c_loc = tid & 63;
+                const int r_init = tid >> 6;
+                const int cg = out_base + c_loc;
+                #pragma unroll
+                for (int it = 0; it < 8; ++it) {
+                    const int rg = k0 + r_init + it * 2;
+                    dw_r[it] = (rg < no && cg < ni) ? dw_hat[static_cast<int64_t>(rg) * ni + cg] : 0.0f;
+                }
+            }
+
             if (tid < 32) {
                 const int al = tid >> 1;
                 const int fg = tid & 1;
                 const int kf_start = (k0 >> 1) + fg * 4;
-                if ((a_base + al) < atoms) {
+                if ((a_base + al) < atoms && kf_start < k_half) {
                     const SpectralBwdAtomSmem mk = s_meta[al];
                     const float th = is_stage2 ? mk.tau_hi_o : mk.tau_hi_i;
                     const float tl = is_stage2 ? mk.tau_lo_o : mk.tau_lo_i;
@@ -2291,32 +2427,27 @@ __global__ void spectral_weight_bwd_tf32_kernel(
                 }
             }
 
-            if (!is_stage2) {
+            if (!is_stage2 && dw_align16) {
+                const int q_vec = tid & 3;
+                const int r_base = tid >> 2;
+                sDW[r_base][q_vec * 4 + 0] = tf32_from_float(dw_v0.x);
+                sDW[r_base][q_vec * 4 + 1] = tf32_from_float(dw_v0.y);
+                sDW[r_base][q_vec * 4 + 2] = tf32_from_float(dw_v0.z);
+                sDW[r_base][q_vec * 4 + 3] = tf32_from_float(dw_v0.w);
+                sDW[r_base + 32][q_vec * 4 + 0] = tf32_from_float(dw_v1.x);
+                sDW[r_base + 32][q_vec * 4 + 1] = tf32_from_float(dw_v1.y);
+                sDW[r_base + 32][q_vec * 4 + 2] = tf32_from_float(dw_v1.z);
+                sDW[r_base + 32][q_vec * 4 + 3] = tf32_from_float(dw_v1.w);
+            } else if (!is_stage2) {
                 const int c_loc = tid & 15;
                 const int r_init = tid >> 4;
                 #pragma unroll
-                for (int it = 0; it < 8; ++it) {
-                    const int r_loc = r_init + it * 8;
-                    const int rg = out_base + r_loc;
-                    const int cg = k0 + c_loc;
-                    const float val = (rg < no && cg < ni)
-                                          ? dw_hat[static_cast<int64_t>(rg) * ni + cg]
-                                          : 0.0f;
-                    sDW[r_loc][c_loc] = tf32_from_float(val);
-                }
+                for (int it = 0; it < 8; ++it) sDW[r_init + it * 8][c_loc] = tf32_from_float(dw_r[it]);
             } else {
                 const int c_loc = tid & 63;
                 const int r_init = tid >> 6;
                 #pragma unroll
-                for (int it = 0; it < 8; ++it) {
-                    const int r_loc = r_init + it * 2;
-                    const int rg = k0 + r_loc;
-                    const int cg = out_base + c_loc;
-                    const float val = (rg < no && cg < ni)
-                                          ? dw_hat[static_cast<int64_t>(rg) * ni + cg]
-                                          : 0.0f;
-                    sDW[c_loc][r_loc] = tf32_from_float(val);
-                }
+                for (int it = 0; it < 8; ++it) sDW[c_loc][r_init + it * 2] = tf32_from_float(dw_r[it]);
             }
             __syncthreads();
 
@@ -2359,7 +2490,7 @@ __global__ void spectral_weight_bwd_tf32_kernel(
         const int kf0 = ((out_base + warp_id * 16) >> 1) + t_in_g;
         if (valid_a0) {
             reduce_spectral_atom_pair_f32(
-                th0, tl0, dr0, di0, gl0, gh0, kf0, out_half, out_quarter,
+                th0, tl0, dr0_4, di0_4, gl0, gh0, kf0, out_half, out_quarter,
                 omega_unit_out, is_stage2,
                 acc[0][0], acc[0][1], acc[1][0], acc[1][1],
                 da0, dc0, ds0
@@ -2367,7 +2498,7 @@ __global__ void spectral_weight_bwd_tf32_kernel(
         }
         if (valid_a1) {
             reduce_spectral_atom_pair_f32(
-                th1, tl1, dr1, di1, gl1, gh1, kf0, out_half, out_quarter,
+                th1, tl1, dr1_4, di1_4, gl1, gh1, kf0, out_half, out_quarter,
                 omega_unit_out, is_stage2,
                 acc[0][2], acc[0][3], acc[1][2], acc[1][3],
                 da1, dc1, ds1
@@ -2415,10 +2546,10 @@ __global__ void spectral_weight_bwd_tf32_kernel(
 
 // =============================================================================
 // BACKWARD KERNEL 3: BF16 Tensor Core Zero-FP64 Zero-Atomic Backward
-// 128 threads (4 warps), BA = 16, BOUT = 64, BK = 16 -> 2x less sF work!
+// 128 threads (4 warps), BOUT = 64, LDG.128 prefetch overlapping sF, hoisted dr4!
 // =============================================================================
 
-__global__ void spectral_weight_bwd_bf16_kernel(
+__global__ __launch_bounds__(128, 6) void spectral_weight_bwd_bf16_kernel(
     SpectralMetaSoA meta,
     const float* __restrict__ dw_hat,
     float* __restrict__ grad_p_out,
@@ -2444,10 +2575,30 @@ __global__ void spectral_weight_bwd_bf16_kernel(
         grad_p_out + static_cast<int64_t>(slice_id) * static_cast<int64_t>(atoms) * 5;
 
     const int tid = static_cast<int>(threadIdx.x);
+    const int out_dim = is_stage2 ? ni : no;
+    const int k_dim = is_stage2 ? no : ni;
+    const int num_out_tiles = (out_dim + BOUT - 1) / BOUT;
+
+    if (slice_id >= num_out_tiles) {
+        if (tid < BA && (a_base + tid) < atoms) {
+            float* row_out = &grad_p_slice[static_cast<int64_t>(a_base + tid) * 5];
+            if (!is_stage2) {
+                row_out[0] = 0.0f;
+                row_out[1] = 0.0f;
+                row_out[2] = 0.0f;
+            } else {
+                row_out[3] = 0.0f;
+                row_out[4] = 0.0f;
+            }
+        }
+        return;
+    }
+
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
     const int g_id = lane >> 2;
     const int t_in_g = lane & 3;
+    const bool dw_align16 = ((reinterpret_cast<uintptr_t>(dw_hat) & 15u) == 0u);
 
     __shared__ SpectralBwdAtomSmem s_meta[BA];
     alignas(16) __shared__ uint32_t sF[BA][STRIDE];
@@ -2457,14 +2608,11 @@ __global__ void spectral_weight_bwd_bf16_kernel(
     load_bwd_meta_tile_16(meta, s_meta, a_base, atoms, tid);
     __syncthreads();
 
-    const int out_dim = is_stage2 ? ni : no;
-    const int k_dim = is_stage2 ? no : ni;
     const int out_half = out_dim >> 1;
     const int out_quarter = out_dim >> 2;
     const int k_half = k_dim >> 1;
     const int k_quarter = k_dim >> 2;
     const float omega_unit_out = is_stage2 ? omega_unit_i : omega_unit_o;
-    const int num_out_tiles = (out_dim + BOUT - 1) / BOUT;
 
     const int a0_loc = g_id;
     const int a1_loc = g_id + 8;
@@ -2478,6 +2626,10 @@ __global__ void spectral_weight_bwd_bf16_kernel(
     const float tl0 = is_stage2 ? m0.tau_lo_i : m0.tau_lo_o;
     const float dr0 = is_stage2 ? m0.cos_step_i : m0.cos_step_o;
     const float di0 = is_stage2 ? m0.sin_step_i : m0.sin_step_o;
+    const float dr0_2 = fmaf(dr0, dr0, -di0 * di0);
+    const float di0_2 = 2.0f * dr0 * di0;
+    const float dr0_4 = fmaf(dr0_2, dr0_2, -di0_2 * di0_2);
+    const float di0_4 = 2.0f * dr0_2 * di0_2;
     const float gl0 = is_stage2 ? m0.g_lo_i : m0.g_lo_o;
     const float gh0 = is_stage2 ? m0.g_hi_i : m0.g_hi_o;
 
@@ -2485,6 +2637,10 @@ __global__ void spectral_weight_bwd_bf16_kernel(
     const float tl1 = is_stage2 ? m1.tau_lo_i : m1.tau_lo_o;
     const float dr1 = is_stage2 ? m1.cos_step_i : m1.cos_step_o;
     const float di1 = is_stage2 ? m1.sin_step_i : m1.sin_step_o;
+    const float dr1_2 = fmaf(dr1, dr1, -di1 * di1);
+    const float di1_2 = 2.0f * dr1 * di1;
+    const float dr1_4 = fmaf(dr1_2, dr1_2, -di1_2 * di1_2);
+    const float di1_4 = 2.0f * dr1_2 * di1_2;
     const float gl1 = is_stage2 ? m1.g_lo_i : m1.g_lo_o;
     const float gh1 = is_stage2 ? m1.g_hi_i : m1.g_hi_o;
 
@@ -2496,11 +2652,53 @@ __global__ void spectral_weight_bwd_bf16_kernel(
         float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
 
         for (int k0 = 0; k0 < k_dim; k0 += BK) {
+            float4 dw_v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 dw_v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float dw_r0[4], dw_r1[4];
+            if (!is_stage2 && dw_align16) {
+                const int q_vec = tid & 3;
+                const int r_base = tid >> 2;
+                const int cg = k0 + q_vec * 4;
+                if (cg < ni) {
+                    const int rg0 = out_base + r_base;
+                    const int rg1 = rg0 + 32;
+                    if (rg0 < no) {
+                        dw_v0 = *reinterpret_cast<const float4*>(&dw_hat[static_cast<int64_t>(rg0) * ni + cg]);
+                    }
+                    if (rg1 < no) {
+                        dw_v1 = *reinterpret_cast<const float4*>(&dw_hat[static_cast<int64_t>(rg1) * ni + cg]);
+                    }
+                }
+            } else if (!is_stage2) {
+                const int p_idx = tid & 7;
+                const int r_init = tid >> 3;
+                const int cg0 = k0 + 2 * p_idx;
+                const int cg1 = cg0 + 1;
+                #pragma unroll
+                for (int it = 0; it < 4; ++it) {
+                    const int rg = out_base + r_init + it * 16;
+                    dw_r0[it] = (rg < no && cg0 < ni) ? dw_hat[static_cast<int64_t>(rg) * ni + cg0] : 0.0f;
+                    dw_r1[it] = (rg < no && cg1 < ni) ? dw_hat[static_cast<int64_t>(rg) * ni + cg1] : 0.0f;
+                }
+            } else {
+                const int c_loc = tid & 63;
+                const int p_init = tid >> 6;
+                const int cg = out_base + c_loc;
+                #pragma unroll
+                for (int it = 0; it < 4; ++it) {
+                    const int p_idx = p_init + it * 2;
+                    const int rg0 = k0 + 2 * p_idx;
+                    const int rg1 = rg0 + 1;
+                    dw_r0[it] = (rg0 < no && cg < ni) ? dw_hat[static_cast<int64_t>(rg0) * ni + cg] : 0.0f;
+                    dw_r1[it] = (rg1 < no && cg < ni) ? dw_hat[static_cast<int64_t>(rg1) * ni + cg] : 0.0f;
+                }
+            }
+
             if (tid < 32) {
                 const int al = tid >> 1;
                 const int fg = tid & 1;
                 const int kf_start = (k0 >> 1) + fg * 4;
-                if ((a_base + al) < atoms) {
+                if ((a_base + al) < atoms && kf_start < k_half) {
                     const SpectralBwdAtomSmem mk = s_meta[al];
                     const float th = is_stage2 ? mk.tau_hi_o : mk.tau_hi_i;
                     const float tl = is_stage2 ? mk.tau_lo_o : mk.tau_lo_i;
@@ -2528,39 +2726,26 @@ __global__ void spectral_weight_bwd_bf16_kernel(
                 }
             }
 
-            if (!is_stage2) {
+            if (!is_stage2 && dw_align16) {
+                const int q_vec = tid & 3;
+                const int r_base = tid >> 2;
+                sDW[r_base][q_vec * 2 + 0] = pack_bf16x2(dw_v0.x, dw_v0.y);
+                sDW[r_base][q_vec * 2 + 1] = pack_bf16x2(dw_v0.z, dw_v0.w);
+                sDW[r_base + 32][q_vec * 2 + 0] = pack_bf16x2(dw_v1.x, dw_v1.y);
+                sDW[r_base + 32][q_vec * 2 + 1] = pack_bf16x2(dw_v1.z, dw_v1.w);
+            } else if (!is_stage2) {
                 const int p_idx = tid & 7;
                 const int r_init = tid >> 3;
                 #pragma unroll
                 for (int it = 0; it < 4; ++it) {
-                    const int r_loc = r_init + it * 16;
-                    const int rg = out_base + r_loc;
-                    const int cg0 = k0 + 2 * p_idx;
-                    const int cg1 = cg0 + 1;
-                    const float v0 = (rg < no && cg0 < ni)
-                                         ? dw_hat[static_cast<int64_t>(rg) * ni + cg0]
-                                         : 0.0f;
-                    const float v1 = (rg < no && cg1 < ni)
-                                         ? dw_hat[static_cast<int64_t>(rg) * ni + cg1]
-                                         : 0.0f;
-                    sDW[r_loc][p_idx] = pack_bf16x2(v0, v1);
+                    sDW[r_init + it * 16][p_idx] = pack_bf16x2(dw_r0[it], dw_r1[it]);
                 }
             } else {
                 const int c_loc = tid & 63;
                 const int p_init = tid >> 6;
                 #pragma unroll
                 for (int it = 0; it < 4; ++it) {
-                    const int p_idx = p_init + it * 2;
-                    const int rg0 = k0 + 2 * p_idx;
-                    const int rg1 = rg0 + 1;
-                    const int cg = out_base + c_loc;
-                    const float v0 = (rg0 < no && cg < ni)
-                                         ? dw_hat[static_cast<int64_t>(rg0) * ni + cg]
-                                         : 0.0f;
-                    const float v1 = (rg1 < no && cg < ni)
-                                         ? dw_hat[static_cast<int64_t>(rg1) * ni + cg]
-                                         : 0.0f;
-                    sDW[c_loc][p_idx] = pack_bf16x2(v0, v1);
+                    sDW[c_loc][p_init + it * 2] = pack_bf16x2(dw_r0[it], dw_r1[it]);
                 }
             }
             __syncthreads();
@@ -2605,7 +2790,7 @@ __global__ void spectral_weight_bwd_bf16_kernel(
         const int kf0 = ((out_base + warp_id * 16) >> 1) + t_in_g;
         if (valid_a0) {
             reduce_spectral_atom_pair_f32(
-                th0, tl0, dr0, di0, gl0, gh0, kf0, out_half, out_quarter,
+                th0, tl0, dr0_4, di0_4, gl0, gh0, kf0, out_half, out_quarter,
                 omega_unit_out, is_stage2,
                 acc[0][0], acc[0][1], acc[1][0], acc[1][1],
                 da0, dc0, ds0
@@ -2613,7 +2798,7 @@ __global__ void spectral_weight_bwd_bf16_kernel(
         }
         if (valid_a1) {
             reduce_spectral_atom_pair_f32(
-                th1, tl1, dr1, di1, gl1, gh1, kf0, out_half, out_quarter,
+                th1, tl1, dr1_4, di1_4, gl1, gh1, kf0, out_half, out_quarter,
                 omega_unit_out, is_stage2,
                 acc[0][2], acc[0][3], acc[1][2], acc[1][3],
                 da1, dc1, ds1
@@ -2662,7 +2847,7 @@ __global__ void spectral_weight_bwd_bf16_kernel(
 }  // namespace spectral_weight_detail
 
 // =============================================================================
-// Public Launch Entry Points (100% deterministic, zero atomics, zero FP64 K-loop)
+// Public Launch Entry Points (100% deterministic, zero atomics, v3 Turbo)
 // =============================================================================
 
 inline void launch_spectral_weight_forward(
@@ -2699,16 +2884,16 @@ inline void launch_spectral_weight_forward(
     const double inv_hi = split_fourier_inv_speed(ni);
     const int dev = p.get_device();
     const int sm_count = spectral_weight_detail::get_device_sm_count(dev);
-    const bool use_small_tile = (no <= 128 && ni <= 128);
+    const int sm_arch = current_sm_arch(dev);
 
     if (p_c.scalar_type() == at::kDouble) {
+        const bool use_small_tile = (no <= 128 && ni <= 128) || (std::min(no, ni) <= 64);
         const int bm = use_small_tile ? 32 : 64;
         const int bn = use_small_tile ? 32 : 64;
         const int grid_m = (no + bm - 1) / bm;
         const int grid_n = (ni + bn - 1) / bn;
-        const int split_k = std::min(
-            spectral_weight_detail::choose_fwd_split_k(grid_m, grid_n, atoms, sm_count),
-            atoms
+        const int split_k = spectral_weight_detail::choose_fwd_split_k(
+            grid_m, grid_n, atoms, numel, sizeof(double), sm_count, sm_arch
         );
         at::Tensor partials;
         double* w_dst = w_hat.data_ptr<double>();
@@ -2743,18 +2928,16 @@ inline void launch_spectral_weight_forward(
 
     spectral_weight_detail::SpectralMetaSoA meta{};
     [[maybe_unused]] at::Tensor meta_buf = spectral_weight_detail::precompute_spectral_meta(
-        p_c, atoms, no, ni, inv_ho, inv_hi, stream, meta
+        p_c, atoms, no, ni, inv_ho, inv_hi, sm_arch, stream, meta
     );
 
 #if defined(__CUDACC_VER_MAJOR__) && \
     ((__CUDACC_VER_MAJOR__ > 12) || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
-    if (prec != PrecisionMode::FP32_EXACT && !use_small_tile && no >= 256 && ni >= 256 &&
-        current_sm_arch(dev) == 1000) {
+    if (prec != PrecisionMode::FP32_EXACT && no >= 256 && ni >= 256 && sm_arch == 1000) {
         const int grid_m = (no + 127) / 128;
         const int grid_n = (ni + 63) / 64;
-        const int split_k = std::min(
-            spectral_weight_detail::choose_fwd_split_k(grid_m, grid_n, atoms, sm_count),
-            atoms
+        const int split_k = spectral_weight_detail::choose_fwd_split_k(
+            grid_m, grid_n, atoms, numel, sizeof(float), sm_count, sm_arch
         );
         at::Tensor partials;
         float* w_dst = w_hat.data_ptr<float>();
@@ -2780,13 +2963,45 @@ inline void launch_spectral_weight_forward(
     }
 #endif
 
-    const int bm = use_small_tile ? 32 : 64;
-    const int bn = use_small_tile ? 32 : 64;
+    if (prec == PrecisionMode::FP32_EXACT) {
+        const bool use_small_tile = (no <= 128 && ni <= 128) || (std::min(no, ni) <= 64);
+        const int bm = use_small_tile ? 32 : 64;
+        const int bn = use_small_tile ? 32 : 64;
+        const int grid_m = (no + bm - 1) / bm;
+        const int grid_n = (ni + bn - 1) / bn;
+        const int split_k = spectral_weight_detail::choose_fwd_split_k(
+            grid_m, grid_n, atoms, numel, sizeof(float), sm_count, sm_arch
+        );
+        at::Tensor partials;
+        float* w_dst = w_hat.data_ptr<float>();
+        if (split_k > 1) {
+            partials = at::empty({split_k, no, ni}, w_hat.options());
+            w_dst = partials.data_ptr<float>();
+        }
+        const dim3 grid(static_cast<unsigned int>(grid_m * grid_n), static_cast<unsigned int>(split_k));
+        if (use_small_tile) {
+            spectral_weight_detail::spectral_weight_fwd_exact_f32_kernel<32, 32, 16, 4, 4>
+                <<<grid, 64, 0, stream>>>(meta, w_dst, atoms, no, ni, grid_m, grid_n, split_k);
+        } else {
+            spectral_weight_detail::spectral_weight_fwd_exact_f32_kernel<64, 64, 16, 4, 4>
+                <<<grid, 256, 0, stream>>>(meta, w_dst, atoms, no, ni, grid_m, grid_n, split_k);
+        }
+        if (split_k > 1) {
+            spectral_weight_detail::launch_reduce_split_slices(
+                partials.data_ptr<float>(), w_hat.data_ptr<float>(), numel, split_k, stream
+            );
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+    }
+
+    // Per-axis rectangular tile selection for TF32 / BF16 (zero wasted rows/cols!).
+    const int bm = (no <= 128) ? 32 : 64;
+    const int bn = (ni <= 128) ? 32 : 64;
     const int grid_m = (no + bm - 1) / bm;
     const int grid_n = (ni + bn - 1) / bn;
-    const int split_k = std::min(
-        spectral_weight_detail::choose_fwd_split_k(grid_m, grid_n, atoms, sm_count),
-        atoms
+    const int split_k = spectral_weight_detail::choose_fwd_split_k(
+        grid_m, grid_n, atoms, numel, sizeof(float), sm_count, sm_arch
     );
     at::Tensor partials;
     float* w_dst = w_hat.data_ptr<float>();
@@ -2796,25 +3011,29 @@ inline void launch_spectral_weight_forward(
     }
     const dim3 grid(static_cast<unsigned int>(grid_m * grid_n), static_cast<unsigned int>(split_k));
 
-    if (prec == PrecisionMode::FP32_EXACT) {
-        if (use_small_tile) {
-            spectral_weight_detail::spectral_weight_fwd_exact_f32_kernel<32, 32, 16, 4, 4>
-                <<<grid, 64, 0, stream>>>(meta, w_dst, atoms, no, ni, grid_m, grid_n, split_k);
-        } else {
-            spectral_weight_detail::spectral_weight_fwd_exact_f32_kernel<64, 64, 16, 4, 4>
-                <<<grid, 256, 0, stream>>>(meta, w_dst, atoms, no, ni, grid_m, grid_n, split_k);
-        }
-    } else if (prec == PrecisionMode::TF32) {
-        if (use_small_tile) {
+    if (prec == PrecisionMode::TF32) {
+        if (bm == 32 && bn == 32) {
             spectral_weight_detail::spectral_weight_fwd_tf32_kernel<32, 32>
+                <<<grid, 128, 0, stream>>>(meta, w_dst, atoms, no, ni, grid_m, grid_n, split_k);
+        } else if (bm == 32 && bn == 64) {
+            spectral_weight_detail::spectral_weight_fwd_tf32_kernel<32, 64>
+                <<<grid, 128, 0, stream>>>(meta, w_dst, atoms, no, ni, grid_m, grid_n, split_k);
+        } else if (bm == 64 && bn == 32) {
+            spectral_weight_detail::spectral_weight_fwd_tf32_kernel<64, 32>
                 <<<grid, 128, 0, stream>>>(meta, w_dst, atoms, no, ni, grid_m, grid_n, split_k);
         } else {
             spectral_weight_detail::spectral_weight_fwd_tf32_kernel<64, 64>
                 <<<grid, 128, 0, stream>>>(meta, w_dst, atoms, no, ni, grid_m, grid_n, split_k);
         }
     } else {
-        if (use_small_tile) {
+        if (bm == 32 && bn == 32) {
             spectral_weight_detail::spectral_weight_fwd_bf16_kernel<32, 32>
+                <<<grid, 128, 0, stream>>>(meta, w_dst, atoms, no, ni, grid_m, grid_n, split_k);
+        } else if (bm == 32 && bn == 64) {
+            spectral_weight_detail::spectral_weight_fwd_bf16_kernel<32, 64>
+                <<<grid, 128, 0, stream>>>(meta, w_dst, atoms, no, ni, grid_m, grid_n, split_k);
+        } else if (bm == 64 && bn == 32) {
+            spectral_weight_detail::spectral_weight_fwd_bf16_kernel<64, 32>
                 <<<grid, 128, 0, stream>>>(meta, w_dst, atoms, no, ni, grid_m, grid_n, split_k);
         } else {
             spectral_weight_detail::spectral_weight_fwd_bf16_kernel<64, 64>
@@ -2869,7 +3088,9 @@ inline void launch_spectral_weight_backward(
 
     constexpr int BA = 16;
     const int grid_a = (atoms + BA - 1) / BA;
-    const int sm_count = spectral_weight_detail::get_device_sm_count(p.get_device());
+    const int dev = p.get_device();
+    const int sm_count = spectral_weight_detail::get_device_sm_count(dev);
+    const int sm_arch = current_sm_arch(dev);
     const int64_t grad_numel = static_cast<int64_t>(atoms) * 5;
 
     if (p_c.scalar_type() == at::kDouble) {
@@ -2912,7 +3133,7 @@ inline void launch_spectral_weight_backward(
 
     spectral_weight_detail::SpectralMetaSoA meta{};
     [[maybe_unused]] at::Tensor meta_buf = spectral_weight_detail::precompute_spectral_meta(
-        p_c, atoms, no, ni, inv_ho, inv_hi, stream, meta
+        p_c, atoms, no, ni, inv_ho, inv_hi, sm_arch, stream, meta
     );
     const float omega_unit_o = static_cast<float>((kPi / static_cast<double>(no)) * inv_ho);
     const float omega_unit_i = static_cast<float>((kPi / static_cast<double>(ni)) * inv_hi);
