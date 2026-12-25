@@ -1,6 +1,6 @@
 # Why Power changes the direction of a Split Fourier step
 
-**English** | [日本語](split-fourier.ja.md) | [Usage](../README.md#split-fourier-projections-and-optional-qk-correction)
+**English** | [日本語](split-fourier.ja.md) | [Usage](training-examples.md#split-fourier-projections-and-optional-qk-correction)
 
 The kernel and the optimizer are independent choices. A rectangular Split Fourier layer works with ordinary Adam. The optional Power rule applies to two matching square projections. Its coefficient is shared across one Q/K pair. Other layers keep their own optimizer.
 

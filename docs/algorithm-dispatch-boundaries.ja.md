@@ -9,7 +9,7 @@ Linear、Conv2d、Atom座標更新はそれぞれInputsとContextを持ち、Reg
 
 ## Plan を選ぶ・直接実行する
 
-[README の学習例](../README.md#training-with-a-standard-optimizer)で作った `model` と
+[学習例](training-examples.ja.md#標準-optimizer-で学習する)で作った `model` と
 `x` を使う。次は数学的な宣言を変えず、Torch materialized Plan を指定する例である。
 
 ```python

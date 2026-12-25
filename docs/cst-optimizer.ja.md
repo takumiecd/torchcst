@@ -63,7 +63,8 @@ lr/decay・active atomのmetadataとcallback変更の検証は残す。model全�
 
 `zero_grad`、scheduler、closure、state-dict hookはPyTorchの通常の仕組みを使う。
 GradScalerは通常のunscale/skip経路で全stepをskipする。fused Adamの内部overflow判定だけで
-Polarが実行される状態にはしない。managed atomのcapturable/differentiable modeは未対応。
+Polarが実行される状態にはしない。管理対象の Atom では更新自体の微分に対応しない。
+`capturable=True` の対応条件は [Split Fourier を CUDA で使う](training-examples.ja.md#split-fourier-を-cuda-で使う)を参照。
 checkpoint post-hookはcst manifestと再接続済みのatom-owned stateを観測できる。
 標準`load_state_dict`はnative checkpoint用。現在のexact AdamW wrapperからの移行は、
 新しいmodelへmodel checkpointを読み込んでnative optimizerを作り、
@@ -306,7 +307,7 @@ checkpointの数学的契約やAdam内部状態は変えず、modeは呼出し�
 次節のFlatTorus用Planを選ぶ構成なら、末尾に`check_finite=False`を加える。
 固定設定のFP32/fused AdamW/FlatTorusで、定常optimizer stepの同期API0・DtoH0を実測した。
 設定の初回準備・変更後の再検証、他のPlan/optimizer、closure、AMP/GradScaler、学習全体の
-同期ゼロまで保証するものではない。CUDA Graphは引き続き未対応。
+同期ゼロまで保証するものではない。この FlatTorus 構成は eager 実行に限る。
 
 ## 現在の範囲
 
@@ -343,8 +344,8 @@ complex/CPU/非対応layoutは従来の検査を使い、CUDA Graphの対応範�
 
 snapshot と更新作業領域は atom parameter 数に比例する。dense weight、
 weight-gradient、Hessian は構築しない。有限性検査は device を同期する。
-CST policy を含む CUDA Graph capture、Tensor learning rate、differentiable
-optimizer step は未対応。`capturable=True` は拒否する。通常の eager CUDA と
+管理対象の Atom ではスカラーの学習率を使い、更新自体の微分には対応しない。
+`capturable=True` は対応する Split Fourier の構成でのみ使える。通常の eager CUDA と
 foreach / fused base optimizer は別の実行設定である。
 
 `check_finite=True`ではraw gradientの非有限値をbase更新前に拒否する。base 更新後の custom policy

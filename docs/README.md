@@ -5,6 +5,12 @@ READMEs describe the current declaration, state and execution boundaries.
 Current guides use English as the canonical language, with corresponding Japanese
 versions linked below. Keep both versions equivalent when updating a guide.
 
+## Examples and API
+
+- [Training, Split Fourier on CUDA, Q/K and checkpoints](training-examples.md) ([日本語](training-examples.ja.md))
+- [Layer and kernel API](api.md) ([日本語](api.ja.md))
+- [Learned radii, Polar and HIGGS](radius-examples.md) ([日本語](radius-examples.ja.md))
+
 ## Current contracts
 
 - [Declaration and execution layout](../src/torchcst/_backends/README.md)
@@ -15,7 +21,7 @@ versions linked below. Keep both versions equivalent when updating a guide.
 - [Single-Chart Polar profile products](profile-product.md) ([日本語](profile-product.ja.md))
 - [Pattern declarations](../src/torchcst/patterns/README.md)
 - [Operator declarations and live state](../src/torchcst/operators/README.md)
-- [CSTAdamW and CSTOptimizer: training, decay and checkpoints](cst-optimizer.md) ([日本語](cst-optimizer.ja.md))
+- [Optimizers, transport, decay and checkpoints](cst-optimizer.md) ([日本語](cst-optimizer.ja.md))
 - [Radius cell masses: CPU example, hierarchy and CUDA Plans](radius-cell-mass.md) ([日本語](radius-cell-mass.ja.md))
 - [Execution, Plan selection and dispatch boundaries](algorithm-dispatch-boundaries.md) ([日本語](algorithm-dispatch-boundaries.ja.md))
 - [Atom and Algorithm state ownership](atom-state.md) ([日本語](atom-state.ja.md))

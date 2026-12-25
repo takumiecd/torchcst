@@ -2,12 +2,12 @@
 
 **English** | [日本語](radius-cell-mass.ja.md)
 
-[README](../README.md#compose-a-kernel) is authoritative for the current public
-API. This guide covers `cell_mass`, the hierarchy equations and explicit CUDA
+The [README](../README.md) defines the public API. See also the
+[kernel composition guide](api.md#compose-a-kernel). This guide covers `cell_mass`, the hierarchy equations and explicit CUDA
 Plan selection. Measurement and implementation history remains in the
 [research record](cell-mass-kernel-flow.ja.md).
 For the current optimized public eager configuration, see the
-[legacy Polar CUDA configuration](../README.md#legacy-polar-cuda-configuration).
+[legacy Polar CUDA configuration](radius-examples.md#legacy-polar-cuda-configuration).
 
 ## Running on CPU
 
@@ -186,7 +186,7 @@ not change the mathematical Profile or Polar update law.
 
 ## Using the learned radius fraction on CUDA
 
-Start with the [rational radius example](../README.md#rational-lower-bound-with-a-learned-radius-fraction)
+Start with the [rational radius example](radius-examples.md#rational-lower-bound-with-a-learned-radius-fraction)
 and move the layer to CUDA before creating its optimizer.
 
 ```python
@@ -208,5 +208,5 @@ eager FP32/FP64, at most 1024 sites per axis and at most 65,536 Atoms. The
 existing Plan's other support conditions apply. The usual Torch coordinate
 update projects the optimizer proposal. Square width-2048 and width-4096 projections
 use the explicit
-[wide rational-radius plans](../README.md#wide-cuda-plans-for-rational-radius).
+[wide rational-radius plans](radius-examples.md#wide-cuda-plans-for-rational-radius).
 The rectangular 1024×4096 FFN projection requires separate support.

@@ -2,11 +2,12 @@
 
 [English](radius-cell-mass.md) | **日本語**
 
-現在の公開 API は [README](../README.ja.md#kernel-を組み立てる) を正本とする。
+現在の公開 API は [README](../README.ja.md) を正本とする。
+[カーネルの組み立て方](api.ja.md#kernel-を組み立てる)も参照する。
 このガイドは `cell_mass` の利用、階層の数式、明示的な CUDA Plan 選択を扱う。
 測定・実装の経緯は [研究記録](cell-mass-kernel-flow.ja.md) に残す。
 現在の最適化された公開 eager 構成は
-[互換用の Polar CUDA 構成](../README.ja.md#互換用の-polar-cuda-構成)を参照する。
+[互換用の Polar CUDA 構成](radius-examples.ja.md#互換用の-polar-cuda-構成)を参照する。
 
 ## CPU で動かす
 
@@ -171,7 +172,7 @@ N1024 compact Plan は完全 response と中心 Jacobian を一度構築し、�
 
 ## 学習可能な半径割合をCUDAで使う
 
-[有理式の半径の例](../README.ja.md#有理式の下限と学習可能な半径割合)から、
+[有理式の半径の例](radius-examples.ja.md#有理式の下限と学習可能な半径割合)から、
 層をCUDAに移してからoptimizerを作ります。
 
 ```python
@@ -190,5 +191,5 @@ optimizer = CSTAdamW(layer.parameters(), model=layer, lr=1e-3)
 `GLOBAL_ACTIVE_GRAD4_NATIVE` はCPU参照実装と同じ微分可能な半径変換を適用し、既存のネイティブLinearに
 物理座標を渡します。eagerのFP32/FP64、各軸1024サイト以下、65,536 Atom以下が対象です。
 既存Planの他の動作条件も適用されます。optimizerの更新案は通常のTorchの座標更新で
-範囲内に収めます。幅2048・4096の正方射影は、明示的な[大幅の有理式半径 Plan](../README.ja.md#有理式半径の大幅-cuda-plan)で使えます。
+範囲内に収めます。幅2048・4096の正方射影は、明示的な[大幅の有理式半径 Plan](radius-examples.ja.md#有理式半径の大幅-cuda-plan)で使えます。
 1024×4096の矩形FFN射影には、別途対応が必要です。

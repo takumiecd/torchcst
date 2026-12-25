@@ -1,6 +1,6 @@
 # Split Fourier で Power が更新方向を変える仕組み
 
-[English](split-fourier.md) | **日本語** | [使用例](../README.ja.md#split-フーリエ射影と任意の-qk-補正)
+[English](split-fourier.md) | **日本語** | [使用例](training-examples.ja.md#split-フーリエ射影と任意の-qk-補正)
 
 カーネルとオプティマイザーは別々に選べる。長方形の Split Fourier 層は通常の Adam で学習できる。任意指定の Power 補正は条件の揃った正方射影2つに適用し、Q/K の組ごとに係数を共有する。他の層には別のオプティマイザーを使う。
 
