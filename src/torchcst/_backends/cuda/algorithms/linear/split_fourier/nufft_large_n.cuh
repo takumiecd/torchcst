@@ -460,19 +460,28 @@ inline at::Tensor get_cached_inv_psi(
     const int L = n >> 2;
     const InvPsiCacheKey key{dev_idx, L, nf, W};
 
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool is_capturing =
+        (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess) &&
+        (cap_status != cudaStreamCaptureStatusNone);
+
     {
         std::lock_guard<std::mutex> lock(cache->mu);
         auto it = cache->entries.find(key);
         if (it != cache->entries.end()) {
             InvPsiCacheEntry& entry = it->second;
-            if (!entry.is_ready && stream != entry.creator_stream && entry.ready_event != nullptr) {
+            if (!entry.is_ready && !is_capturing && entry.ready_event != nullptr) {
                 if (cudaEventQuery(entry.ready_event) == cudaSuccess) {
                     entry.is_ready = true;
-                } else {
+                } else if (stream != entry.creator_stream) {
                     C10_CUDA_CHECK(cudaStreamWaitEvent(stream, entry.ready_event, 0));
                 }
             }
-            return entry.tensor;
+            if (entry.is_ready || stream == entry.creator_stream || !is_capturing) {
+                return entry.tensor;
+            }
+            // Capturing on a different stream while creator_stream hasn't been confirmed ready:
+            // fall through to compute inv_psi directly on the capture stream (zero external event waits!).
         }
     }
 
@@ -484,11 +493,7 @@ inline at::Tensor get_cached_inv_psi(
 
     // Only insert into the global cache when NOT inside CUDA Graph stream capture
     // (avoids caching a capture-pool tensor that could outlive the graph pool).
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    const bool can_cache =
-        (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess) &&
-        (cap_status == cudaStreamCaptureStatusNone);
-    if (can_cache) {
+    if (!is_capturing) {
         cudaEvent_t ev = nullptr;
         if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess) {
             if (cudaEventRecord(ev, stream) != cudaSuccess) {

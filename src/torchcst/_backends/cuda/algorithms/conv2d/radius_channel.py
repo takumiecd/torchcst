@@ -7,6 +7,12 @@ from torch.autograd.function import once_differentiable
 
 from ..linear.radius_cell_mass.executor import _extension
 
+_PRECISION_MODES = {
+    "fp32_exact": 0,
+    "tf32": 1,
+    "bf16": 2,
+}
+
 
 class _ChannelRationalParameters(torch.autograd.Function):
     @staticmethod
@@ -90,6 +96,70 @@ class _ChannelFourierWeight(torch.autograd.Function):
         return grad, None, None, None, None, None
 
 
+class _ChannelRationalFourierConvWeight(torch.autograd.Function):
+    """Fused rational decode + Fourier conv2d weight assembly directly into NCHW/NHWC."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        rows,
+        input_sites,
+        output_sites,
+        kh,
+        kw,
+        radius_min,
+        radius_birth,
+        radius_cap,
+        amplitude_max,
+        sort_owners,
+        active_banks_only,
+        layout_mode,
+        prec_mode,
+    ):
+        native = _extension(8, rational_wide=True)
+        weight, geometry, order, mask = (
+            native.packed_channel_rational_fourier_conv_forward(
+                rows,
+                input_sites,
+                output_sites,
+                kh,
+                kw,
+                radius_min,
+                radius_birth,
+                radius_cap,
+                amplitude_max,
+                sort_owners,
+                active_banks_only,
+                layout_mode,
+                prec_mode,
+            )
+        )
+        ctx.save_for_backward(rows, geometry, order)
+        ctx.spec = (input_sites, output_sites, kh, kw, radius_cap, mask, prec_mode)
+        return weight
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, cotangent):
+        rows, geometry, order = ctx.saved_tensors
+        input_sites, output_sites, kh, kw, radius_cap, mask, prec_mode = ctx.spec
+        native = _extension(8, rational_wide=True)
+        grad = native.packed_channel_rational_fourier_conv_grad(
+            rows,
+            cotangent,
+            geometry,
+            order,
+            input_sites,
+            output_sites,
+            kh,
+            kw,
+            radius_cap,
+            mask,
+            prec_mode,
+        )
+        return (grad,) + (None,) * 12
+
+
 def _validate_atoms(physical):
     if (
         physical.device.type != "cuda"
@@ -102,10 +172,7 @@ def _validate_atoms(physical):
         raise ValueError("expected CUDA FP32 channel Atom rows [1 or 9, 1..4096, 4]")
 
 
-def channel_rational_parameters(
-    rows, *, radius_min, radius_birth, radius_cap, amplitude_max
-):
-    """Decode CUDA rational Atom rows without a host read of their values."""
+def _validate_rational_bounds(radius_min, radius_birth, radius_cap, amplitude_max):
     if (
         type(radius_cap) is not int
         or not 1 <= radius_cap <= 64
@@ -117,6 +184,33 @@ def channel_rational_parameters(
         or not 0 < amplitude_max <= 32
     ):
         raise ValueError("invalid channel rational radius bounds")
+
+
+def _validate_fourier_chart(input_sites, output_sites, radius_cap):
+    for name, sites in (("input_sites", input_sites), ("output_sites", output_sites)):
+        if type(sites) is not int or sites not in (16, 32, 64, 96, 128):
+            raise ValueError(f"{name} must be 16, 32, 64, 96 or 128")
+    max_radius = min(input_sites, output_sites) // 2
+    if radius_cap is None:
+        radius_cap = min(32, max_radius)
+    if (
+        type(radius_cap) is not int
+        or radius_cap not in (1, 2, 4, 8, 16, 32, 64)
+        or radius_cap > max_radius
+        or input_sites % radius_cap
+        or output_sites % radius_cap
+    ):
+        raise ValueError(
+            "radius_cap must be a dyadic tile dividing both channel tori and at most their half-period"
+        )
+    return radius_cap
+
+
+def channel_rational_parameters(
+    rows, *, radius_min, radius_birth, radius_cap, amplitude_max
+):
+    """Decode CUDA rational Atom rows without a host read of their values."""
+    _validate_rational_bounds(radius_min, radius_birth, radius_cap, amplitude_max)
     _validate_atoms(rows)
     return _ChannelRationalParameters.apply(
         rows.contiguous(), radius_min, radius_birth, radius_cap, amplitude_max
@@ -160,22 +254,7 @@ def channel_fourier_weights(
         raise ValueError("sort_owners must be a bool")
     if type(active_banks_only) is not bool:
         raise ValueError("active_banks_only must be a bool")
-    for name, sites in (("input_sites", input_sites), ("output_sites", output_sites)):
-        if type(sites) is not int or sites not in (16, 32, 64, 96, 128):
-            raise ValueError(f"{name} must be 16, 32, 64, 96 or 128")
-    max_radius = min(input_sites, output_sites) // 2
-    if radius_cap is None:
-        radius_cap = min(32, max_radius)
-    if (
-        type(radius_cap) is not int
-        or radius_cap not in (1, 2, 4, 8, 16, 32, 64)
-        or radius_cap > max_radius
-        or input_sites % radius_cap
-        or output_sites % radius_cap
-    ):
-        raise ValueError(
-            "radius_cap must be a dyadic tile dividing both channel tori and at most their half-period"
-        )
+    radius_cap = _validate_fourier_chart(input_sites, output_sites, radius_cap)
     _validate_atoms(physical)
     return _ChannelFourierWeight.apply(
         physical.contiguous(),
@@ -184,4 +263,65 @@ def channel_fourier_weights(
         radius_cap,
         sort_owners,
         active_banks_only,
+    )
+
+
+def channel_rational_fourier_conv_weights(
+    rows,
+    input_sites,
+    *,
+    output_sites,
+    kernel_size,
+    radius_min,
+    radius_birth,
+    radius_cap,
+    amplitude_max,
+    sort_owners=False,
+    active_banks_only=False,
+    channels_last=False,
+    precision="fp32_exact",
+):
+    """Fused rational decode + Fourier conv2d weight assembly into [O, I, kh, kw].
+
+    Directly materializes contiguous (OIHW) or channels_last (OHWI) filter layout
+    in float32 or bfloat16, eliminating intermediate physical/jacobian tensors and
+    apply_tap_weights transpose/copy overhead across forward and backward passes.
+    """
+    if type(sort_owners) is not bool:
+        raise ValueError("sort_owners must be a bool")
+    if type(active_banks_only) is not bool:
+        raise ValueError("active_banks_only must be a bool")
+    if type(channels_last) is not bool:
+        raise ValueError("channels_last must be a bool")
+    if type(precision) is not str or precision not in _PRECISION_MODES:
+        raise ValueError(
+            "precision must be one of 'fp32_exact', 'tf32', or 'bf16'"
+        )
+    if (
+        type(kernel_size) is not tuple
+        or len(kernel_size) != 2
+        or kernel_size not in ((1, 1), (3, 3))
+    ):
+        raise ValueError("kernel_size must be (1, 1) or (3, 3)")
+    _validate_rational_bounds(radius_min, radius_birth, radius_cap, amplitude_max)
+    radius_cap = _validate_fourier_chart(input_sites, output_sites, radius_cap)
+    _validate_atoms(rows)
+    kh, kw = kernel_size
+    if rows.shape[0] != kh * kw:
+        raise ValueError("rows tap count must match kernel_size")
+    layout_mode = 2 if channels_last else 1
+    return _ChannelRationalFourierConvWeight.apply(
+        rows.contiguous(),
+        input_sites,
+        output_sites,
+        kh,
+        kw,
+        radius_min,
+        radius_birth,
+        radius_cap,
+        amplitude_max,
+        sort_owners,
+        active_banks_only,
+        layout_mode,
+        _PRECISION_MODES[precision],
     )

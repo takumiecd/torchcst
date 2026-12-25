@@ -88,6 +88,10 @@ std::vector<Tensor> packed_channel_weight_forward(Tensor, int, int);
 Tensor packed_channel_weight_grad(Tensor, Tensor, Tensor, int, int);
 std::tuple<Tensor, Tensor, Tensor, int> packed_channel_fourier_forward(Tensor, int, int, int, bool, bool);
 Tensor packed_channel_fourier_grad(Tensor, Tensor, Tensor, Tensor, int, int, int, int);
+std::tuple<Tensor, Tensor, Tensor, int> packed_channel_rational_fourier_conv_forward(
+    Tensor, int, int, int, int, double, double, int, double, bool, bool, int, int);
+Tensor packed_channel_rational_fourier_conv_grad(
+    Tensor, Tensor, Tensor, Tensor, int, int, int, int, int, int, int);
 std::vector<Tensor> packed_channel_rational_decode(Tensor, double, double, int, double);
 Tensor packed_channel_rational_grad(Tensor, Tensor);
 
@@ -141,6 +145,10 @@ void bind_packed_rows(pybind11::module_ &module) {
     module.def("packed_channel_fourier_forward", &packed_channel_fourier_forward,
         pybind11::call_guard<pybind11::gil_scoped_release>());
     module.def("packed_channel_fourier_grad", &packed_channel_fourier_grad,
+        pybind11::call_guard<pybind11::gil_scoped_release>());
+    module.def("packed_channel_rational_fourier_conv_forward", &packed_channel_rational_fourier_conv_forward,
+        pybind11::call_guard<pybind11::gil_scoped_release>());
+    module.def("packed_channel_rational_fourier_conv_grad", &packed_channel_rational_fourier_conv_grad,
         pybind11::call_guard<pybind11::gil_scoped_release>());
     module.def("packed_channel_rational_decode", &packed_channel_rational_decode,
         pybind11::call_guard<pybind11::gil_scoped_release>());

@@ -6,7 +6,14 @@ from .registry import Registry
 
 
 def make_registry():
-    from .cuda.algorithms.conv2d.channel_algorithm import ChannelFourierAlgorithm
+    from .cuda.algorithms.conv2d.channel_algorithm import (
+        ChannelFourierAlgorithm,
+        ChannelFourierV2Algorithm,
+    )
+    from .cuda.algorithms.conv2d.split_fourier.algorithm import (
+        SplitFourierConv2dCudaAlgorithm,
+        SplitFourierConv2dNufftAlgorithm,
+    )
     from .cuda.algorithms.linear.normalized_euclidean_strip import (
         NormalizedFullAlgorithm,
         NormalizedWindowAlgorithm,
@@ -41,6 +48,9 @@ def make_registry():
     registry = Registry()
     for algorithm in (
         ChannelFourierAlgorithm(),
+        ChannelFourierV2Algorithm(),
+        SplitFourierConv2dCudaAlgorithm(),
+        SplitFourierConv2dNufftAlgorithm(),
         TorchChannelConv2dAlgorithm(),
         TorchConv2dAlgorithm(),
         RadiusCellMassAlgorithm(),
