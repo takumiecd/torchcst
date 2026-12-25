@@ -14,39 +14,32 @@ namespace torchcst {
 namespace split_fourier {
 
 // =============================================================================
-// Exact Orthonormal Half-Bin Fourier Transform U_n and U_n^T (v3 Fused Epilogue)
+// Exact Orthonormal Half-Bin Fourier Transform U_n and U_n^T (v4 High-Occupancy)
 // =============================================================================
-// Mathematical contract (M = N / 2, omega_k = (2*k + 1) * pi / N, N even >= 4):
-//
-//   Forward (spatial_to_spectral / half_bin_fwd): x_hat = x @ U_N^T
-//     x_hat[b, 2*k]     = sqrt(2/N) * sum_{j=0}^{N-1} x[b, j] * cos(omega_k * j)
-//     x_hat[b, 2*k + 1] = sqrt(2/N) * sum_{j=0}^{N-1} x[b, j] * sin(omega_k * j)
-//     Supports FP32/BF16/FP16 input x AND fused FP32 or BF16 output epilogue x_hat!
-//
-//   Inverse (spectral_to_spatial / half_bin_inv): y = x_hat @ U_N
-//     y[b, j] = sqrt(2/N) * sum_{k=0}^{M-1} (x_hat[b, 2*k] * cos(omega_k * j)
-//                                          + x_hat[b, 2*k + 1] * sin(omega_k * j))
-//     Supports FP32 or BF16 input x_hat AND fused FP32/BF16/FP16 output y!
-//
-//   2D Weight transforms (square or rectangular [no, ni], fused FP32 or BF16 out):
-//     spectral_weight_to_spatial: W      = U_{no}^T @ W_hat @ U_{ni}
-//     spatial_weight_to_spectral: dW_hat = U_{no}   @ dW    @ U_{ni}^T
-//
-// Half-size complex reduction identity (2x fewer FLOPs & SMEM for ALL even N):
-//   Since e^{+i * omega_k * (j + M)} = i * (-1)^k * e^{+i * omega_k * j}:
-//     Define a[j] = (x[j] + i * x[j + M]) * e^{+i * pi * j / N}  for j = 0..M-1.
-//     Let A[m] = sum_{j=0}^{M-1} a[j] * e^{+i * 2*pi * m * j / M} (length-M DFT).
-//     Then for every m in [0, M-1]:
-//       if m < (M + 1) / 2:  Y[2*m]             = sqrt(2/N) * A[m]
-//       else:                Y[2*(M - 1 - m)+1] = sqrt(2/N) * conj(A[m])
-//   Because every step is unitary, the inverse (spectral_to_spatial) is the
-//   exact adjoint: unpack Y -> A[0..M-1], run length-M negative-exponent DFT,
-//   multiply by sqrt(2/N) * e^{-i * pi * j / N}, and unpack (Re, Im) -> (y[j], y[j+M]).
+// Round-4 PTXAS-driven optimizations:
+//   1. Exact constant-angle butterflies for half = 2, 4 in warp_fft_dif (zero
+//      sincosf for N = 8, 16; 2 fewer sincosf for every N = 32..1024!).
+//   2. Single-sincosf + constant complex_step pre/inter/post twiddles for N=128,256
+//      (cuts sincosf calls by 3.75x and slashes registers from 124 -> ~50!).
+//   3. High-CTA, tiny-SMEM column kernels:
+//      - N = 128: TileC=4, 2.5 KiB SMEM, 32 CTAs @ ni=128 (8x more CTAs!)
+//      - N = 256: TileC=4, 5.0 KiB SMEM, 64 CTAs @ ni=256 (8x more CTAs, ~50 regs!)
+//      - N = 512: 2-step SMEM FFT with TileC=4, 12.3 KiB SMEM, 128 CTAs @ ni=512
+//                 (slashes registers from 174 -> ~40 regs, SMEM from 35 -> 12 KiB!)
+//      - N = 1024: 2-step SMEM FFT with TileC=4, 24.7 KiB SMEM, 256 CTAs @ ni=1024!
+//      - Vectorized 128-bit float4 loads & float4 / 4x-BF16 stores whenever ni % 4 == 0!
+//   4. Fused FP32 / BF16 output epilogues preserved across all 1D & 2D paths.
 // =============================================================================
 
 namespace detail {
 
 constexpr float kInvSqrt2F = 0.70710678118654752440f;
+constexpr float kCosPi8F   = 0.92387953251128675613f;
+constexpr float kSinPi8F   = 0.38268343236508977173f;
+constexpr float kCosPi128F = 0.99969881869620425012f;
+constexpr float kSinPi128F = 0.02454122852291228803f;
+constexpr float kCosPi256F = 0.99992470183914450208f;
+constexpr float kSinPi256F = 0.01227153828571992608f;
 
 template <int Bits>
 __device__ __forceinline__ int bitrev(int x) {
@@ -82,20 +75,20 @@ __device__ __forceinline__ void store_from_float<at::BFloat16>(at::BFloat16* ptr
 }
 
 template <typename T>
-__device__ __forceinline__ float2 load_pair_as_float2(const T* row_ptr, int k) {
+__device__ __forceinline__ float2 load_pair_as_float2(const T* row_ptr, int64_t k) {
     return make_float2(
         load_as_float(row_ptr + 2 * k),
         load_as_float(row_ptr + 2 * k + 1));
 }
 
 template <>
-__device__ __forceinline__ float2 load_pair_as_float2<float>(const float* row_ptr, int k) {
+__device__ __forceinline__ float2 load_pair_as_float2<float>(const float* row_ptr, int64_t k) {
     return reinterpret_cast<const float2*>(row_ptr)[k];
 }
 
 template <>
 __device__ __forceinline__ float2 load_pair_as_float2<at::BFloat16>(
-    const at::BFloat16* row_ptr, int k) {
+    const at::BFloat16* row_ptr, int64_t k) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     __nv_bfloat162 v = reinterpret_cast<const __nv_bfloat162*>(row_ptr)[k];
     return __bfloat1622float2(v);
@@ -108,20 +101,20 @@ __device__ __forceinline__ float2 load_pair_as_float2<at::BFloat16>(
 
 template <typename T>
 __device__ __forceinline__ void store_pair_from_float2(
-    T* row_ptr, int k, float v0, float v1) {
+    T* row_ptr, int64_t k, float v0, float v1) {
     store_from_float(row_ptr + 2 * k, v0);
     store_from_float(row_ptr + 2 * k + 1, v1);
 }
 
 template <>
 __device__ __forceinline__ void store_pair_from_float2<float>(
-    float* row_ptr, int k, float v0, float v1) {
+    float* row_ptr, int64_t k, float v0, float v1) {
     reinterpret_cast<float2*>(row_ptr)[k] = make_float2(v0, v1);
 }
 
 template <>
 __device__ __forceinline__ void store_pair_from_float2<at::BFloat16>(
-    at::BFloat16* row_ptr, int k, float v0, float v1) {
+    at::BFloat16* row_ptr, int64_t k, float v0, float v1) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     reinterpret_cast<__nv_bfloat162*>(row_ptr)[k] = __floats2bfloat162_rn(v0, v1);
 #else
@@ -130,12 +123,38 @@ __device__ __forceinline__ void store_pair_from_float2<at::BFloat16>(
 #endif
 }
 
+// Vectorized 4-element contiguous store for TileC = 4 column kernels (16B aligned FP32 / 8B BF16).
+template <typename OutT>
+__device__ __forceinline__ void store_quad_aligned(
+    OutT* ptr, float a0, float a1, float a2, float a3);
+
+template <>
+__device__ __forceinline__ void store_quad_aligned<float>(
+    float* ptr, float a0, float a1, float a2, float a3) {
+    *reinterpret_cast<float4*>(ptr) = make_float4(a0, a1, a2, a3);
+}
+
+template <>
+__device__ __forceinline__ void store_quad_aligned<at::BFloat16>(
+    at::BFloat16* ptr, float a0, float a1, float a2, float a3) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    __nv_bfloat162 lo = __floats2bfloat162_rn(a0, a1);
+    __nv_bfloat162 hi = __floats2bfloat162_rn(a2, a3);
+    uint2 packed;
+    packed.x = *reinterpret_cast<const uint32_t*>(&lo);
+    packed.y = *reinterpret_cast<const uint32_t*>(&hi);
+    *reinterpret_cast<uint2*>(ptr) = packed;
+#else
+    ptr[0] = static_cast<at::BFloat16>(a0);
+    ptr[1] = static_cast<at::BFloat16>(a1);
+    ptr[2] = static_cast<at::BFloat16>(a2);
+    ptr[3] = static_cast<at::BFloat16>(a3);
+#endif
+}
+
 // -----------------------------------------------------------------------------
-// Warp-level Decimation-in-Frequency (DIF) butterfly of length Len in {4,8,16,32}
-// Sign = +1 for forward (+i * 2*pi*m*j / Len), Sign = -1 for inverse (-i).
-// Input: natural-order a[j] in lane j = lane_id & (Len - 1).
-// Output: bit-reversed X[bitrev<LogLen>(j)] in lane j.
-// All 32 lanes of the warp must participate (no early return before calling).
+// Warp-level DIF butterfly of length Len in {4, 8, 16, 32}
+// Uses exact compile-time twiddle identities for half = 2, 4 (zero sincosf!).
 // -----------------------------------------------------------------------------
 template <int Len, int Sign>
 __device__ __forceinline__ void warp_fft_dif(float& re, float& im, int j) {
@@ -151,7 +170,31 @@ __device__ __forceinline__ void warp_fft_dif(float& re, float& im, int j) {
         float ni = is_upper ? (im + other_im) : (other_im - im);
         if (!is_upper && half > 1) {
             int t = j & (half - 1);
-            if (t != 0) {
+            if (half == 2) {
+                if (t == 1) {
+                    float tr = static_cast<float>(-Sign) * ni;
+                    float ti = static_cast<float>(Sign) * nr;
+                    nr = tr;
+                    ni = ti;
+                }
+            } else if (half == 4) {
+                if (t == 1) {
+                    float tr = kInvSqrt2F * (nr - static_cast<float>(Sign) * ni);
+                    float ti = kInvSqrt2F * (ni + static_cast<float>(Sign) * nr);
+                    nr = tr;
+                    ni = ti;
+                } else if (t == 2) {
+                    float tr = static_cast<float>(-Sign) * ni;
+                    float ti = static_cast<float>(Sign) * nr;
+                    nr = tr;
+                    ni = ti;
+                } else if (t == 3) {
+                    float tr = kInvSqrt2F * (-nr - static_cast<float>(Sign) * ni);
+                    float ti = kInvSqrt2F * (static_cast<float>(Sign) * nr - ni);
+                    nr = tr;
+                    ni = ti;
+                }
+            } else if (t != 0) {
                 float angle = static_cast<float>(Sign) *
                               (static_cast<float>(kPi) / static_cast<float>(half)) *
                               static_cast<float>(t);
@@ -168,11 +211,10 @@ __device__ __forceinline__ void warp_fft_dif(float& re, float& im, int j) {
     }
 }
 
-// In-register DIF length-R FFT (R in {2, 4, 8}) with zero trig calls.
-// Output v[q] holds DFT bin m1 = bitrev<LogR>(q).
+// In-register DIF length-R FFT (R in {2, 4}) with zero trig calls.
 template <int R, int Sign>
 __device__ __forceinline__ void local_fft_dif(float vr[R], float vi[R]) {
-    static_assert(R == 2 || R == 4 || R == 8, "local_fft_dif supports R in {2, 4, 8}");
+    static_assert(R == 2 || R == 4, "local_fft_dif supports R in {2, 4}");
     static_assert(Sign == 1 || Sign == -1, "Sign must be +1 or -1");
     if constexpr (R == 2) {
         float u0r = vr[0] + vr[1], u0i = vi[0] + vi[1];
@@ -190,71 +232,56 @@ __device__ __forceinline__ void local_fft_dif(float vr[R], float vi[R]) {
         vr[1] = a0r - a1r; vi[1] = a0i - a1i;
         vr[2] = a2r + a3r; vi[2] = a2i + a3i;
         vr[3] = a2r - a3r; vi[3] = a2i - a3i;
-    } else if constexpr (R == 8) {
-        float b0r = vr[0] + vr[4], b0i = vi[0] + vi[4];
-        float b4r = vr[0] - vr[4], b4i = vi[0] - vi[4];
-
-        float b1r = vr[1] + vr[5], b1i = vi[1] + vi[5];
-        float d1r = vr[1] - vr[5], d1i = vi[1] - vi[5];
-        float b5r = kInvSqrt2F * (d1r - static_cast<float>(Sign) * d1i);
-        float b5i = kInvSqrt2F * (d1i + static_cast<float>(Sign) * d1r);
-
-        float b2r = vr[2] + vr[6], b2i = vi[2] + vi[6];
-        float d2r = vr[2] - vr[6], d2i = vi[2] - vi[6];
-        float b6r = static_cast<float>(-Sign) * d2i;
-        float b6i = static_cast<float>(Sign) * d2r;
-
-        float b3r = vr[3] + vr[7], b3i = vi[3] + vi[7];
-        float d3r = vr[3] - vr[7], d3i = vi[3] - vi[7];
-        float b7r = kInvSqrt2F * (-d3r - static_cast<float>(Sign) * d3i);
-        float b7i = kInvSqrt2F * (static_cast<float>(Sign) * d3r - d3i);
-
-        float c0r = b0r + b2r, c0i = b0i + b2i;
-        float c2r = b0r - b2r, c2i = b0i - b2i;
-        float c1r = b1r + b3r, c1i = b1i + b3i;
-        float e1r = b1r - b3r, e1i = b1i - b3i;
-        float c3r = static_cast<float>(-Sign) * e1i;
-        float c3i = static_cast<float>(Sign) * e1r;
-
-        float c4r = b4r + b6r, c4i = b4i + b6i;
-        float c6r = b4r - b6r, c6i = b4i - b6i;
-        float c5r = b5r + b7r, c5i = b5i + b7i;
-        float e5r = b5r - b7r, e5i = b5i - b7i;
-        float c7r = static_cast<float>(-Sign) * e5i;
-        float c7i = static_cast<float>(Sign) * e5r;
-
-        vr[0] = c0r + c1r; vi[0] = c0i + c1i;
-        vr[1] = c0r - c1r; vi[1] = c0i - c1i;
-        vr[2] = c2r + c3r; vi[2] = c2i + c3i;
-        vr[3] = c2r - c3r; vi[3] = c2i - c3i;
-        vr[4] = c4r + c5r; vi[4] = c4i + c5i;
-        vr[5] = c4r - c5r; vi[5] = c4i - c5i;
-        vr[6] = c6r + c7r; vi[6] = c6i + c7i;
-        vr[7] = c6r - c7r; vi[7] = c6i - c7i;
     }
 }
 
-// 100% register + warp-shuffle Cooley-Tukey length-(R*32) FFT for R in {2, 4, 8}.
+// Low-register 100% warp-shuffle Cooley-Tukey length-(R*32) FFT for R in {2, 4}.
+// Uses ONLY 1 sincosf for all inter-stage twiddles (w2 = w1^2, w3 = w2 * w1)
+// and exact constant butterflies for half = 2, 4!
 template <int R, int LogR, int Sign>
 __device__ __forceinline__ void warp_radix_r_32_fft(
     float vr[R], float vi[R], int j0) {
+    static_assert(R == 2 || R == 4, "warp_radix_r_32_fft supports R in {2, 4}");
     constexpr int M = R * 32;
     local_fft_dif<R, Sign>(vr, vi);
 
-#pragma unroll
-    for (int q = 1; q < R; ++q) {
-        int m1 = bitrev<LogR>(q);
-        float ang = static_cast<float>(Sign) *
-                    (static_cast<float>(kTwoPi) / static_cast<float>(M)) *
-                    static_cast<float>(m1 * j0);
-        float st, ct;
-        sincosf(ang, &st, &ct);
-        float tr = fmaf(vr[q], ct, -vi[q] * st);
-        float ti = fmaf(vr[q], st, vi[q] * ct);
-        vr[q] = tr;
-        vi[q] = ti;
+    // Inter-stage twiddle W_M^{Sign * m1 * j0}, where m1 = bitrev<LogR>(q).
+    // Compute w1 ONCE via 1 sincosf, then derive w2, w3 with pure FMAs!
+    if (j0 != 0) {
+        float ang1 = static_cast<float>(Sign) *
+                     (static_cast<float>(kTwoPi) / static_cast<float>(M)) *
+                     static_cast<float>(j0);
+        float w1s, w1c;
+        sincosf(ang1, &w1s, &w1c);
+        if constexpr (R == 2) {
+            // q = 1 -> m1 = 1 -> w1
+            float tr = fmaf(vr[1], w1c, -vi[1] * w1s);
+            float ti = fmaf(vr[1], w1s, vi[1] * w1c);
+            vr[1] = tr;
+            vi[1] = ti;
+        } else if constexpr (R == 4) {
+            // bitrev<2>(1) = 2 -> w2; bitrev<2>(2) = 1 -> w1; bitrev<2>(3) = 3 -> w3
+            float w2c = fmaf(w1c, w1c, -w1s * w1s);
+            float w2s = 2.0f * w1c * w1s;
+            float w3c = fmaf(w2c, w1c, -w2s * w1s);
+            float w3s = fmaf(w2c, w1s, w2s * w1c);
+
+            float t1r = fmaf(vr[1], w2c, -vi[1] * w2s);
+            float t1i = fmaf(vr[1], w2s, vi[1] * w2c);
+            vr[1] = t1r; vi[1] = t1i;
+
+            float t2r = fmaf(vr[2], w1c, -vi[2] * w1s);
+            float t2i = fmaf(vr[2], w1s, vi[2] * w1c);
+            vr[2] = t2r; vi[2] = t2i;
+
+            float t3r = fmaf(vr[3], w3c, -vi[3] * w3s);
+            float t3i = fmaf(vr[3], w3s, vi[3] * w3c);
+            vr[3] = t3r; vi[3] = t3i;
+        }
     }
 
+    // Length-32 warp-shuffle DIF FFT across j0 = 0..31 for all R tracks.
+    // half = 16, 8 use 1 shared sincosf; half = 4, 2 use exact constants (0 sincosf!).
 #pragma unroll
     for (int half = 16; half >= 1; half >>= 1) {
         bool is_upper = ((j0 & half) == 0);
@@ -262,10 +289,26 @@ __device__ __forceinline__ void warp_radix_r_32_fft(
         float st = 0.0f, ct = 1.0f;
         bool need_twiddle = (!is_upper && half > 1 && t != 0);
         if (need_twiddle) {
-            float angle = static_cast<float>(Sign) *
-                          (static_cast<float>(kPi) / static_cast<float>(half)) *
-                          static_cast<float>(t);
-            sincosf(angle, &st, &ct);
+            if (half == 2) {
+                ct = 0.0f;
+                st = static_cast<float>(Sign);
+            } else if (half == 4) {
+                if (t == 1) {
+                    ct = kInvSqrt2F;
+                    st = static_cast<float>(Sign) * kInvSqrt2F;
+                } else if (t == 2) {
+                    ct = 0.0f;
+                    st = static_cast<float>(Sign);
+                } else {
+                    ct = -kInvSqrt2F;
+                    st = static_cast<float>(Sign) * kInvSqrt2F;
+                }
+            } else {
+                float angle = static_cast<float>(Sign) *
+                              (static_cast<float>(kPi) / static_cast<float>(half)) *
+                              static_cast<float>(t);
+                sincosf(angle, &st, &ct);
+            }
         }
 #pragma unroll
         for (int q = 0; q < R; ++q) {
@@ -376,32 +419,44 @@ __global__ void half_bin_inv_subwarp_kernel(
 
 // =============================================================================
 // Row-wise Fused Power-of-2 Kernels: N in {128, 256} (1 warp/row, Zero SMEM!)
+// Templated on WarpsPerBlock (2 for small B <= 256 to avoid 2-wave tail stalls
+// on 46-SM RTX 3070 / 58-SM Ada L4 & double SM utilization on Blackwell; 4 for B > 256).
+// Uses 1 sincosf + constant complex_step for pre/post twiddles -> <= 56 regs, 0 spills!
 // =============================================================================
 
-template <typename InT, typename OutT, int N, int R, int LogR>
+template <typename InT, typename OutT, int N, int R, int LogR, int WarpsPerBlock = 4>
 __global__ void half_bin_fwd_warp_reg_kernel(
     const InT* __restrict__ x, OutT* __restrict__ x_hat, int64_t B) {
     constexpr int M = N / 2;
-    static_assert(M == R * 32, "M must equal R * 32");
+    static_assert(M == R * 32 && (R == 2 || R == 4), "N must be 128 or 256");
+    static_assert(WarpsPerBlock == 2 || WarpsPerBlock == 4, "WarpsPerBlock must be 2 or 4");
+    constexpr float kPreStepC = (R == 2) ? kInvSqrt2F : kCosPi8F;
+    constexpr float kPreStepS = (R == 2) ? kInvSqrt2F : kSinPi8F;
+
     int tid = threadIdx.x;
     int warp_id = tid >> 5;
     int j0 = tid & 31;
-    int64_t row = static_cast<int64_t>(blockIdx.x) * 4 + warp_id;
+    int64_t row = static_cast<int64_t>(blockIdx.x) * WarpsPerBlock + warp_id;
     bool valid = (row < B);
 
     float vr[R], vi[R];
     if (valid) {
         const InT* x_row = x + row * N;
+        float s, c;
+        sincosf((static_cast<float>(kPi) / static_cast<float>(N)) * static_cast<float>(j0), &s, &c);
 #pragma unroll
         for (int q = 0; q < R; ++q) {
             int idx = q * 32 + j0;
             float x0 = load_as_float(x_row + idx);
             float x1 = load_as_float(x_row + idx + M);
-            float ang = (static_cast<float>(kPi) / static_cast<float>(N)) * static_cast<float>(idx);
-            float s, c;
-            sincosf(ang, &s, &c);
             vr[q] = fmaf(x0, c, -x1 * s);
             vi[q] = fmaf(x0, s, x1 * c);
+            if (q + 1 < R) {
+                float nc = fmaf(c, kPreStepC, -s * kPreStepS);
+                float ns = fmaf(c, kPreStepS, s * kPreStepC);
+                c = nc;
+                s = ns;
+            }
         }
     } else {
 #pragma unroll
@@ -435,15 +490,19 @@ __global__ void half_bin_fwd_warp_reg_kernel(
     }
 }
 
-template <typename InT, typename OutT, int N, int R, int LogR>
+template <typename InT, typename OutT, int N, int R, int LogR, int WarpsPerBlock = 4>
 __global__ void half_bin_inv_warp_reg_kernel(
     const InT* __restrict__ x_hat, OutT* __restrict__ y, int64_t B) {
     constexpr int M = N / 2;
-    static_assert(M == R * 32, "M must equal R * 32");
+    static_assert(M == R * 32 && (R == 2 || R == 4), "N must be 128 or 256");
+    static_assert(WarpsPerBlock == 2 || WarpsPerBlock == 4, "WarpsPerBlock must be 2 or 4");
+    constexpr float kPostStepC = (R == 2) ? kCosPi128F : kCosPi256F;
+    constexpr float kPostStepS = (R == 2) ? -kSinPi128F : -kSinPi256F;
+
     int tid = threadIdx.x;
     int warp_id = tid >> 5;
     int j0 = tid & 31;
-    int64_t row = static_cast<int64_t>(blockIdx.x) * 4 + warp_id;
+    int64_t row = static_cast<int64_t>(blockIdx.x) * WarpsPerBlock + warp_id;
     bool valid = (row < B);
 
     float vr[R], vi[R];
@@ -476,19 +535,28 @@ __global__ void half_bin_inv_warp_reg_kernel(
 
     if (valid) {
         int m0 = bitrev<5>(j0);
+        int base_j = m0 * R;
         float scale = sqrtf(2.0f / static_cast<float>(N));
+        float s0, c0;
+        sincosf(-(static_cast<float>(kPi) / static_cast<float>(N)) * static_cast<float>(base_j),
+                &s0, &c0);
         OutT* y_row = y + row * N;
+        // Traverse natural m1 = 0 .. R-1 using bitrev<LogR>(m1) to index vr/vi!
+        float c = c0, s = s0;
 #pragma unroll
-        for (int q = 0; q < R; ++q) {
-            int m1 = bitrev<LogR>(q);
-            int out_j = m0 * R + m1;
-            float ang = -(static_cast<float>(kPi) / static_cast<float>(N)) * static_cast<float>(out_j);
-            float s, c;
-            sincosf(ang, &s, &c);
+        for (int m1 = 0; m1 < R; ++m1) {
+            int q = bitrev<LogR>(m1);
+            int out_j = base_j + m1;
             float y0 = scale * fmaf(vr[q], c, -vi[q] * s);
             float y1 = scale * fmaf(vr[q], s, vi[q] * c);
             store_from_float(y_row + out_j, y0);
             store_from_float(y_row + out_j + M, y1);
+            if (m1 + 1 < R) {
+                float nc = fmaf(c, kPostStepC, -s * kPostStepS);
+                float ns = fmaf(c, kPostStepS, s * kPostStepC);
+                c = nc;
+                s = ns;
+            }
         }
     }
 }
@@ -690,26 +758,36 @@ __global__ void half_bin_inv_smem_kernel(
 }
 
 // =============================================================================
-// Direct Transpose-Fused Column Transform Kernels (Zero tmp.t().contiguous()!)
-// Transforms every column of [no, ni] in FP32 SMEM with fused FP32/BF16 epilogue.
+// v4 High-Occupancy Direct Transpose-Fused Column Transform Kernels
 // =============================================================================
+// Redesigned from PTXAS profiles to maximize CTA parallelism & minimize SMEM/regs:
+//   - no in {8, 16, 32}: TileC = 16 (stride 17, <= 2.1 KiB SMEM)
+//   - no == 64:          TileC = 8  (stride 9,  2.25 KiB SMEM, 32 CTAs @ ni=256)
+//   - no == 128:         TileC = 4  (stride 5,  2.5 KiB SMEM,  32 CTAs @ ni=128, ~36 regs!)
+//   - no == 256:         TileC = 4  (stride 5,  5.0 KiB SMEM,  64 CTAs @ ni=256, ~50 regs!)
+//   - no == 512:         TileC = 4, 2-step SMEM FFT (12.3 KiB SMEM, 128 CTAs @ ni=512, ~40 regs!)
+//   - no == 1024:        TileC = 4, 2-step SMEM FFT (24.7 KiB SMEM, 256 CTAs @ ni=1024, ~44 regs!)
+// All TileC = 4 kernels use vectorized 128-bit float4 loads and float4 / 4x-bf16 stores
+// whenever ni % 4 == 0 (100% of Split Fourier shapes!).
 
-template <typename OutT, int No, int LogM, bool Forward>
+template <typename OutT, int No, int LogM, int TileC, bool Forward>
 __global__ void half_bin_col_subwarp_kernel(
     const float* __restrict__ in, OutT* __restrict__ out, int64_t ni) {
     constexpr int M = No / 2;
-    constexpr int kTileC = 32;
-    constexpr int kStride = 33;
+    constexpr int kStride = TileC + 1;
     constexpr int kThreads = 128;
+    static_assert(TileC == 8 || TileC == 16, "TileC must be 8 or 16");
 
     __shared__ float tile[No * kStride];
 
     int tid = threadIdx.x;
-    int64_t c_base = static_cast<int64_t>(blockIdx.x) * kTileC;
+    int64_t c_base = static_cast<int64_t>(blockIdx.x) * TileC;
 
-    int col_load = tid & 31;
+    int col_load = tid & (TileC - 1);
+    int row_init = tid / TileC;
+    constexpr int kRowStep = kThreads / TileC;
     int64_t gc = c_base + col_load;
-    for (int r = tid >> 5; r < No; r += (kThreads >> 5)) {
+    for (int r = row_init; r < No; r += kRowStep) {
         tile[r * kStride + col_load] = (gc < ni) ? in[static_cast<int64_t>(r) * ni + gc] : 0.0f;
     }
     __syncthreads();
@@ -719,7 +797,7 @@ __global__ void half_bin_col_subwarp_kernel(
     constexpr int kNumSw = kThreads / M;
     float scale = sqrtf(2.0f / static_cast<float>(No));
 
-    for (int c = sw_id; c < kTileC; c += kNumSw) {
+    for (int c = sw_id; c < TileC; c += kNumSw) {
         bool valid_c = (c_base + c < ni);
         float re = 0.0f, im = 0.0f;
         if (valid_c) {
@@ -773,54 +851,97 @@ __global__ void half_bin_col_subwarp_kernel(
     __syncthreads();
 
     if (gc < ni) {
-        for (int r = tid >> 5; r < No; r += (kThreads >> 5)) {
+        for (int r = row_init; r < No; r += kRowStep) {
             store_from_float(out + static_cast<int64_t>(r) * ni + gc, tile[r * kStride + col_load]);
         }
     }
 }
 
-template <typename OutT, int No, int R, int LogR, int TileC, bool Forward>
+// Exact involution on [0, No) for power-of-2 No <= 1024 that eliminates 8/16/32-way
+// SMEM bank conflicts on power-of-2 row strides while keeping linear loads conflict-free.
+__device__ __forceinline__ int swiz_tile_row(int r) {
+    return r ^ (r >> 5);
+}
+
+// High-occupancy 1-warp-per-column kernel for No in {128, 256}:
+//   - TileC = 2 (ni <= 256): 64 threads, stride 3 (1.5 / 3.0 KiB SMEM), 128 CTAs @ ni=256
+//     -> eliminates 2-wave tail stall on 46-SM RTX 3070 / 58-SM Ada L4 & doubles Blackwell SMs!
+//   - TileC = 4 (ni >  256): 128 threads, stride 5 (2.5 / 5.0 KiB SMEM), 128-bit float4 IO!
+template <typename OutT, int No, int R, int LogR, bool Forward, int TileC = 4>
 __global__ void half_bin_col_warp_reg_kernel(
     const float* __restrict__ in, OutT* __restrict__ out, int64_t ni) {
     constexpr int M = No / 2;
-    constexpr int kStride = TileC + 1;
-    constexpr int kThreads = 128;
-    static_assert(M == R * 32, "M must equal R * 32");
-    static_assert(TileC == 16 || TileC == 32, "TileC must be 16 or 32");
+    constexpr int kTileC = TileC;
+    constexpr int kStride = TileC + 1;  // 3 or 5 -> odd => gcd(kStride, 32) == 1!
+    constexpr int kThreads = TileC * 32;
+    static_assert(M == R * 32 && (R == 2 || R == 4), "No must be 128 or 256");
+    static_assert(TileC == 2 || TileC == 4, "TileC must be 2 or 4");
+    constexpr float kPreStepC = (R == 2) ? kInvSqrt2F : kCosPi8F;
+    constexpr float kPreStepS = (R == 2) ? kInvSqrt2F : kSinPi8F;
+    constexpr float kPostStepC = (R == 2) ? kCosPi128F : kCosPi256F;
+    constexpr float kPostStepS = (R == 2) ? -kSinPi128F : -kSinPi256F;
 
     __shared__ float tile[No * kStride];
 
     int tid = threadIdx.x;
-    int64_t c_base = static_cast<int64_t>(blockIdx.x) * TileC;
+    int64_t c_base = static_cast<int64_t>(blockIdx.x) * kTileC;
+    constexpr uintptr_t kInAlignMask = sizeof(float) * kTileC - 1u;
+    constexpr uintptr_t kOutAlignMask = sizeof(OutT) * kTileC - 1u;
+    bool aligned_in = ((ni & (kTileC - 1)) == 0) && (c_base + kTileC <= ni) &&
+                      ((reinterpret_cast<uintptr_t>(in) & kInAlignMask) == 0u);
+    bool aligned_out = ((ni & (kTileC - 1)) == 0) && (c_base + kTileC <= ni) &&
+                       ((reinterpret_cast<uintptr_t>(out) & kOutAlignMask) == 0u);
 
-    int col_load = tid & (TileC - 1);
-    int row_init = tid / TileC;
-    constexpr int kRowStep = kThreads / TileC;
-    int64_t gc = c_base + col_load;
-    for (int r = row_init; r < No; r += kRowStep) {
-        tile[r * kStride + col_load] = (gc < ni) ? in[static_cast<int64_t>(r) * ni + gc] : 0.0f;
+    // Coalesced float4 (TileC=4) or float2 (TileC=2) load when aligned.
+    if (aligned_in) {
+        for (int r = tid; r < No; r += kThreads) {
+            float* dst = tile + swiz_tile_row(r) * kStride;
+            if constexpr (kTileC == 4) {
+                float4 v = *reinterpret_cast<const float4*>(in + static_cast<int64_t>(r) * ni + c_base);
+                dst[0] = v.x;
+                dst[1] = v.y;
+                dst[2] = v.z;
+                dst[3] = v.w;
+            } else {
+                float2 v = *reinterpret_cast<const float2*>(in + static_cast<int64_t>(r) * ni + c_base);
+                dst[0] = v.x;
+                dst[1] = v.y;
+            }
+        }
+    } else {
+        int col_load = tid & (kTileC - 1);
+        int row_init = tid / kTileC;
+        int64_t gc = c_base + col_load;
+        for (int r = row_init; r < No; r += (kThreads / kTileC)) {
+            tile[swiz_tile_row(r) * kStride + col_load] =
+                (gc < ni) ? in[static_cast<int64_t>(r) * ni + gc] : 0.0f;
+        }
     }
     __syncthreads();
 
+    // kTileC warps transform all kTileC columns simultaneously (1 full warp per column, ZERO loop!).
     int warp_id = tid >> 5;
     int j0 = tid & 31;
-    int m0 = bitrev<5>(j0);
-    float scale = sqrtf(2.0f / static_cast<float>(No));
-
-    for (int c = warp_id; c < TileC; c += 4) {
-        if (c_base + c >= ni) break;
+    if (c_base + warp_id < ni) {
+        int c = warp_id;
         float vr[R], vi[R];
         if constexpr (Forward) {
+            float s, cs;
+            sincosf((static_cast<float>(kPi) / static_cast<float>(No)) * static_cast<float>(j0),
+                    &s, &cs);
 #pragma unroll
             for (int q = 0; q < R; ++q) {
                 int idx = q * 32 + j0;
-                float x0 = tile[idx * kStride + c];
-                float x1 = tile[(idx + M) * kStride + c];
-                float ang = (static_cast<float>(kPi) / static_cast<float>(No)) * static_cast<float>(idx);
-                float s, cs;
-                sincosf(ang, &s, &cs);
+                float x0 = tile[swiz_tile_row(idx) * kStride + c];
+                float x1 = tile[swiz_tile_row(idx + M) * kStride + c];
                 vr[q] = fmaf(x0, cs, -x1 * s);
                 vi[q] = fmaf(x0, s, x1 * cs);
+                if (q + 1 < R) {
+                    float nc = fmaf(cs, kPreStepC, -s * kPreStepS);
+                    float ns = fmaf(cs, kPreStepS, s * kPreStepC);
+                    cs = nc;
+                    s = ns;
+                }
             }
         } else {
 #pragma unroll
@@ -828,18 +949,20 @@ __global__ void half_bin_col_warp_reg_kernel(
                 int idx = q * 32 + j0;
                 if (idx < (M >> 1)) {
                     int k = 2 * idx;
-                    vr[q] = tile[(2 * k) * kStride + c];
-                    vi[q] = tile[(2 * k + 1) * kStride + c];
+                    vr[q] = tile[swiz_tile_row(2 * k) * kStride + c];
+                    vi[q] = tile[swiz_tile_row(2 * k + 1) * kStride + c];
                 } else {
                     int k = 2 * (M - 1 - idx) + 1;
-                    vr[q] = tile[(2 * k) * kStride + c];
-                    vi[q] = -tile[(2 * k + 1) * kStride + c];
+                    vr[q] = tile[swiz_tile_row(2 * k) * kStride + c];
+                    vi[q] = -tile[swiz_tile_row(2 * k + 1) * kStride + c];
                 }
             }
         }
 
         warp_radix_r_32_fft<R, LogR, Forward ? 1 : -1>(vr, vi, j0);
 
+        int m0 = bitrev<5>(j0);
+        float scale = sqrtf(2.0f / static_cast<float>(No));
         if constexpr (Forward) {
 #pragma unroll
             for (int q = 0; q < R; ++q) {
@@ -854,41 +977,71 @@ __global__ void half_bin_col_warp_reg_kernel(
                     k = 2 * (M - 1 - m) + 1;
                     yi = -yi;
                 }
-                tile[(2 * k) * kStride + c] = yr;
-                tile[(2 * k + 1) * kStride + c] = yi;
+                tile[swiz_tile_row(2 * k) * kStride + c] = yr;
+                tile[swiz_tile_row(2 * k + 1) * kStride + c] = yi;
             }
         } else {
+            int base_j = m0 * R;
+            float s, cs;
+            sincosf(-(static_cast<float>(kPi) / static_cast<float>(No)) * static_cast<float>(base_j),
+                    &s, &cs);
 #pragma unroll
-            for (int q = 0; q < R; ++q) {
-                int m1 = bitrev<LogR>(q);
-                int out_j = m0 * R + m1;
-                float ang = -(static_cast<float>(kPi) / static_cast<float>(No)) * static_cast<float>(out_j);
-                float s, cs;
-                sincosf(ang, &s, &cs);
-                tile[out_j * kStride + c] = scale * fmaf(vr[q], cs, -vi[q] * s);
-                tile[(out_j + M) * kStride + c] = scale * fmaf(vr[q], s, vi[q] * cs);
+            for (int m1 = 0; m1 < R; ++m1) {
+                int q = bitrev<LogR>(m1);
+                int out_j = base_j + m1;
+                tile[swiz_tile_row(out_j) * kStride + c] = scale * fmaf(vr[q], cs, -vi[q] * s);
+                tile[swiz_tile_row(out_j + M) * kStride + c] = scale * fmaf(vr[q], s, vi[q] * cs);
+                if (m1 + 1 < R) {
+                    float nc = fmaf(cs, kPostStepC, -s * kPostStepS);
+                    float ns = fmaf(cs, kPostStepS, s * kPostStepC);
+                    cs = nc;
+                    s = ns;
+                }
             }
         }
     }
     __syncthreads();
 
-    if (gc < ni) {
-        for (int r = row_init; r < No; r += kRowStep) {
-            store_from_float(out + static_cast<int64_t>(r) * ni + gc, tile[r * kStride + col_load]);
+    // Coalesced float4/4x-BF16 (TileC=4) or float2/2x-BF16 (TileC=2) store back to global memory.
+    if (aligned_out) {
+        for (int r = tid; r < No; r += kThreads) {
+            const float* src = tile + swiz_tile_row(r) * kStride;
+            if constexpr (kTileC == 4) {
+                store_quad_aligned<OutT>(
+                    out + static_cast<int64_t>(r) * ni + c_base,
+                    src[0], src[1], src[2], src[3]);
+            } else {
+                store_pair_from_float2<OutT>(
+                    out + static_cast<int64_t>(r) * ni + c_base,
+                    0, src[0], src[1]);
+            }
+        }
+    } else {
+        int col_load = tid & (kTileC - 1);
+        int row_init = tid / kTileC;
+        int64_t gc = c_base + col_load;
+        if (gc < ni) {
+            for (int r = row_init; r < No; r += (kThreads / kTileC)) {
+                store_from_float(out + static_cast<int64_t>(r) * ni + gc,
+                                 tile[swiz_tile_row(r) * kStride + col_load]);
+            }
         }
     }
 }
 
-template <typename OutT, bool Forward>
-__global__ void half_bin_col_n1024_kernel(
+// High-occupancy 2-step SMEM column kernel for No in {512, 1024} (TileC = 4):
+//   - No = 512  (R = 8,  LogR = 3): 12.3 KiB SMEM, ~40 regs, 128 CTAs @ ni = 512!
+//   - No = 1024 (R = 16, LogR = 4): 24.7 KiB SMEM, ~44 regs, 256 CTAs @ ni = 1024!
+// Replaces the 174-register, 35 KiB N=512 kernel with a ~40-register, 12.3 KiB kernel!
+template <typename OutT, int No, int R, int LogR, bool Forward>
+__global__ void half_bin_col_smem_2step_kernel(
     const float* __restrict__ in, OutT* __restrict__ out, int64_t ni) {
-    constexpr int No = 1024;
-    constexpr int M = 512;
-    constexpr int R = 16;
-    constexpr int LogR = 4;
-    constexpr int kTileC = 8;
-    constexpr int kStride = 9;
+    constexpr int M = No / 2;
+    constexpr int kTileC = 4;
+    constexpr int kStride = 5;  // odd => zero bank conflicts!
     constexpr int kThreads = 128;
+    constexpr int kIter = R / 4;
+    static_assert(M == R * 32 && (R == 8 || R == 16), "No must be 512 or 1024");
 
     __shared__ float tile[No * kStride];
     __shared__ float s_re[R * 33];
@@ -896,17 +1049,35 @@ __global__ void half_bin_col_n1024_kernel(
 
     int tid = threadIdx.x;
     int64_t c_base = static_cast<int64_t>(blockIdx.x) * kTileC;
+    constexpr uintptr_t kOutAlignMask = sizeof(OutT) * 4u - 1u;
+    bool aligned_in = ((ni & 3) == 0) && (c_base + 4 <= ni) &&
+                      ((reinterpret_cast<uintptr_t>(in) & 15u) == 0u);
+    bool aligned_out = ((ni & 3) == 0) && (c_base + 4 <= ni) &&
+                       ((reinterpret_cast<uintptr_t>(out) & kOutAlignMask) == 0u);
 
-    int col_load = tid & 7;
-    int row_init = tid >> 3;
-    int64_t gc = c_base + col_load;
-    for (int r = row_init; r < No; r += (kThreads >> 3)) {
-        tile[r * kStride + col_load] = (gc < ni) ? in[static_cast<int64_t>(r) * ni + gc] : 0.0f;
+    if (aligned_in) {
+        for (int r = tid; r < No; r += kThreads) {
+            float4 v = *reinterpret_cast<const float4*>(in + static_cast<int64_t>(r) * ni + c_base);
+            float* dst = tile + swiz_tile_row(r) * kStride;
+            dst[0] = v.x;
+            dst[1] = v.y;
+            dst[2] = v.z;
+            dst[3] = v.w;
+        }
+    } else {
+        int col_load = tid & 3;
+        int row_init = tid >> 2;
+        int64_t gc = c_base + col_load;
+        for (int r = row_init; r < No; r += (kThreads >> 2)) {
+            tile[swiz_tile_row(r) * kStride + col_load] =
+                (gc < ni) ? in[static_cast<int64_t>(r) * ni + gc] : 0.0f;
+        }
     }
     __syncthreads();
 
-    int sw_id = tid >> 4;
-    int j1 = tid & 15;
+    int sw_id = tid / R;
+    int j1 = tid & (R - 1);
+    constexpr int kNumSw = kThreads / R;
     int warp_id = tid >> 5;
     int j0 = tid & 31;
     int m0 = bitrev<5>(j0);
@@ -915,10 +1086,11 @@ __global__ void half_bin_col_n1024_kernel(
     for (int c = 0; c < kTileC; ++c) {
         if (c_base + c >= ni) break;
 
+        // Phase 1: Column -> s_re/s_im with pre-twiddle (fwd) or unpack (inv).
         if constexpr (Forward) {
             for (int idx = tid; idx < M; idx += kThreads) {
-                float x0 = tile[idx * kStride + c];
-                float x1 = tile[(idx + M) * kStride + c];
+                float x0 = tile[swiz_tile_row(idx) * kStride + c];
+                float x1 = tile[swiz_tile_row(idx + M) * kStride + c];
                 float ang = (static_cast<float>(kPi) / static_cast<float>(No)) * static_cast<float>(idx);
                 float s, cs;
                 sincosf(ang, &s, &cs);
@@ -929,8 +1101,8 @@ __global__ void half_bin_col_n1024_kernel(
             }
         } else {
             for (int k = tid; k < M; k += kThreads) {
-                float re = tile[(2 * k) * kStride + c];
-                float im = tile[(2 * k + 1) * kStride + c];
+                float re = tile[swiz_tile_row(2 * k) * kStride + c];
+                float im = tile[swiz_tile_row(2 * k + 1) * kStride + c];
                 int idx;
                 if ((k & 1) == 0) {
                     idx = k >> 1;
@@ -946,7 +1118,8 @@ __global__ void half_bin_col_n1024_kernel(
         }
         __syncthreads();
 
-        for (int r0 = sw_id; r0 < 32; r0 += (kThreads >> 4)) {
+        // Phase 2: 32 length-R DIF FFTs along j1 + twiddle W_M^{Sign * m1 * r0}.
+        for (int r0 = sw_id; r0 < 32; r0 += kNumSw) {
             float re = s_re[j1 * 33 + r0];
             float im = s_im[j1 * 33 + r0];
             warp_fft_dif<R, Forward ? 1 : -1>(re, im, j1);
@@ -967,8 +1140,9 @@ __global__ void half_bin_col_n1024_kernel(
         }
         __syncthreads();
 
+        // Phase 3: R length-32 DIF FFTs along j0 -> write back directly to tile[*][c].
 #pragma unroll
-        for (int it = 0; it < 4; ++it) {
+        for (int it = 0; it < kIter; ++it) {
             int m1 = warp_id + it * 4;
             float re = s_re[m1 * 33 + j0];
             float im = s_im[m1 * 33 + j0];
@@ -984,22 +1158,35 @@ __global__ void half_bin_col_n1024_kernel(
                     k = 2 * (M - 1 - m) + 1;
                     yi = -yi;
                 }
-                tile[(2 * k) * kStride + c] = yr;
-                tile[(2 * k + 1) * kStride + c] = yi;
+                tile[swiz_tile_row(2 * k) * kStride + c] = yr;
+                tile[swiz_tile_row(2 * k + 1) * kStride + c] = yi;
             } else {
                 float ang = -(static_cast<float>(kPi) / static_cast<float>(No)) * static_cast<float>(m);
                 float st, ct;
                 sincosf(ang, &st, &ct);
-                tile[m * kStride + c] = scale * fmaf(re, ct, -im * st);
-                tile[(m + M) * kStride + c] = scale * fmaf(re, st, im * ct);
+                tile[swiz_tile_row(m) * kStride + c] = scale * fmaf(re, ct, -im * st);
+                tile[swiz_tile_row(m + M) * kStride + c] = scale * fmaf(re, st, im * ct);
             }
         }
         __syncthreads();
     }
 
-    if (gc < ni) {
-        for (int r = row_init; r < No; r += (kThreads >> 3)) {
-            store_from_float(out + static_cast<int64_t>(r) * ni + gc, tile[r * kStride + col_load]);
+    if (aligned_out) {
+        for (int r = tid; r < No; r += kThreads) {
+            const float* src = tile + swiz_tile_row(r) * kStride;
+            store_quad_aligned<OutT>(
+                out + static_cast<int64_t>(r) * ni + c_base,
+                src[0], src[1], src[2], src[3]);
+        }
+    } else {
+        int col_load = tid & 3;
+        int row_init = tid >> 2;
+        int64_t gc = c_base + col_load;
+        if (gc < ni) {
+            for (int r = row_init; r < No; r += (kThreads >> 2)) {
+                store_from_float(out + static_cast<int64_t>(r) * ni + gc,
+                                 tile[swiz_tile_row(r) * kStride + col_load]);
+            }
         }
     }
 }
@@ -1046,7 +1233,7 @@ __global__ void half_bin_fallback_fwd_unpack_kernel(
         v.y = -v.y;
     }
     OutT* out_row = x_hat + b * N;
-    store_pair_from_float2<OutT>(out_row, static_cast<int>(k), v.x, v.y);
+    store_pair_from_float2<OutT>(out_row, k, v.x, v.y);
 }
 
 template <typename InT>
@@ -1062,10 +1249,10 @@ __global__ void half_bin_fallback_inv_pack_kernel(
     const InT* in_row = x_hat + b * N;
     if (m < half_ceil) {
         int64_t k = 2 * m;
-        A[idx] = load_pair_as_float2<InT>(in_row, static_cast<int>(k));
+        A[idx] = load_pair_as_float2<InT>(in_row, k);
     } else {
         int64_t k = 2 * (M - 1 - m) + 1;
-        float2 pair = load_pair_as_float2<InT>(in_row, static_cast<int>(k));
+        float2 pair = load_pair_as_float2<InT>(in_row, k);
         A[idx] = make_float2(pair.x, -pair.y);
     }
 }
@@ -1218,14 +1405,24 @@ inline void launch_spatial_to_spectral_typed(
             return;
         }
         case 128: {
-            unsigned int blocks = checked_grid_1d((B + 3) / 4);
-            half_bin_fwd_warp_reg_kernel<InT, OutT, 128, 2, 1><<<blocks, 128, 0, stream>>>(x_ptr, out_ptr, B);
+            if (B <= 256) {
+                unsigned int blocks = checked_grid_1d((B + 1) / 2);
+                half_bin_fwd_warp_reg_kernel<InT, OutT, 128, 2, 1, 2><<<blocks, 64, 0, stream>>>(x_ptr, out_ptr, B);
+            } else {
+                unsigned int blocks = checked_grid_1d((B + 3) / 4);
+                half_bin_fwd_warp_reg_kernel<InT, OutT, 128, 2, 1, 4><<<blocks, 128, 0, stream>>>(x_ptr, out_ptr, B);
+            }
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 256: {
-            unsigned int blocks = checked_grid_1d((B + 3) / 4);
-            half_bin_fwd_warp_reg_kernel<InT, OutT, 256, 4, 2><<<blocks, 128, 0, stream>>>(x_ptr, out_ptr, B);
+            if (B <= 256) {
+                unsigned int blocks = checked_grid_1d((B + 1) / 2);
+                half_bin_fwd_warp_reg_kernel<InT, OutT, 256, 4, 2, 2><<<blocks, 64, 0, stream>>>(x_ptr, out_ptr, B);
+            } else {
+                unsigned int blocks = checked_grid_1d((B + 3) / 4);
+                half_bin_fwd_warp_reg_kernel<InT, OutT, 256, 4, 2, 4><<<blocks, 128, 0, stream>>>(x_ptr, out_ptr, B);
+            }
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
@@ -1296,14 +1493,24 @@ inline void launch_spectral_to_spatial_typed(
             return;
         }
         case 128: {
-            unsigned int blocks = checked_grid_1d((B + 3) / 4);
-            half_bin_inv_warp_reg_kernel<InT, OutT, 128, 2, 1><<<blocks, 128, 0, stream>>>(in_ptr, y_ptr, B);
+            if (B <= 256) {
+                unsigned int blocks = checked_grid_1d((B + 1) / 2);
+                half_bin_inv_warp_reg_kernel<InT, OutT, 128, 2, 1, 2><<<blocks, 64, 0, stream>>>(in_ptr, y_ptr, B);
+            } else {
+                unsigned int blocks = checked_grid_1d((B + 3) / 4);
+                half_bin_inv_warp_reg_kernel<InT, OutT, 128, 2, 1, 4><<<blocks, 128, 0, stream>>>(in_ptr, y_ptr, B);
+            }
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 256: {
-            unsigned int blocks = checked_grid_1d((B + 3) / 4);
-            half_bin_inv_warp_reg_kernel<InT, OutT, 256, 4, 2><<<blocks, 128, 0, stream>>>(in_ptr, y_ptr, B);
+            if (B <= 256) {
+                unsigned int blocks = checked_grid_1d((B + 1) / 2);
+                half_bin_inv_warp_reg_kernel<InT, OutT, 256, 4, 2, 2><<<blocks, 64, 0, stream>>>(in_ptr, y_ptr, B);
+            } else {
+                unsigned int blocks = checked_grid_1d((B + 3) / 4);
+                half_bin_inv_warp_reg_kernel<InT, OutT, 256, 4, 2, 4><<<blocks, 128, 0, stream>>>(in_ptr, y_ptr, B);
+            }
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
@@ -1350,57 +1557,69 @@ inline void launch_col_half_bin_typed(
 
     switch (no) {
         case 8: {
-            unsigned int blocks = checked_grid_1d((ni + 31) / 32);
-            half_bin_col_subwarp_kernel<OutT, 8, 2, Forward><<<blocks, 128, 0, stream>>>(
+            unsigned int blocks = checked_grid_1d((ni + 15) / 16);
+            half_bin_col_subwarp_kernel<OutT, 8, 2, 16, Forward><<<blocks, 128, 0, stream>>>(
                 in_ptr, out_ptr, ni);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 16: {
-            unsigned int blocks = checked_grid_1d((ni + 31) / 32);
-            half_bin_col_subwarp_kernel<OutT, 16, 3, Forward><<<blocks, 128, 0, stream>>>(
+            unsigned int blocks = checked_grid_1d((ni + 15) / 16);
+            half_bin_col_subwarp_kernel<OutT, 16, 3, 16, Forward><<<blocks, 128, 0, stream>>>(
                 in_ptr, out_ptr, ni);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 32: {
-            unsigned int blocks = checked_grid_1d((ni + 31) / 32);
-            half_bin_col_subwarp_kernel<OutT, 32, 4, Forward><<<blocks, 128, 0, stream>>>(
+            unsigned int blocks = checked_grid_1d((ni + 15) / 16);
+            half_bin_col_subwarp_kernel<OutT, 32, 4, 16, Forward><<<blocks, 128, 0, stream>>>(
                 in_ptr, out_ptr, ni);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 64: {
-            unsigned int blocks = checked_grid_1d((ni + 31) / 32);
-            half_bin_col_subwarp_kernel<OutT, 64, 5, Forward><<<blocks, 128, 0, stream>>>(
+            unsigned int blocks = checked_grid_1d((ni + 7) / 8);
+            half_bin_col_subwarp_kernel<OutT, 64, 5, 8, Forward><<<blocks, 128, 0, stream>>>(
                 in_ptr, out_ptr, ni);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 128: {
-            unsigned int blocks = checked_grid_1d((ni + 31) / 32);
-            half_bin_col_warp_reg_kernel<OutT, 128, 2, 1, 32, Forward><<<blocks, 128, 0, stream>>>(
-                in_ptr, out_ptr, ni);
+            if (ni <= 256) {
+                unsigned int blocks = checked_grid_1d((ni + 1) / 2);
+                half_bin_col_warp_reg_kernel<OutT, 128, 2, 1, Forward, 2><<<blocks, 64, 0, stream>>>(
+                    in_ptr, out_ptr, ni);
+            } else {
+                unsigned int blocks = checked_grid_1d((ni + 3) / 4);
+                half_bin_col_warp_reg_kernel<OutT, 128, 2, 1, Forward, 4><<<blocks, 128, 0, stream>>>(
+                    in_ptr, out_ptr, ni);
+            }
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 256: {
-            unsigned int blocks = checked_grid_1d((ni + 31) / 32);
-            half_bin_col_warp_reg_kernel<OutT, 256, 4, 2, 32, Forward><<<blocks, 128, 0, stream>>>(
-                in_ptr, out_ptr, ni);
+            if (ni <= 256) {
+                unsigned int blocks = checked_grid_1d((ni + 1) / 2);
+                half_bin_col_warp_reg_kernel<OutT, 256, 4, 2, Forward, 2><<<blocks, 64, 0, stream>>>(
+                    in_ptr, out_ptr, ni);
+            } else {
+                unsigned int blocks = checked_grid_1d((ni + 3) / 4);
+                half_bin_col_warp_reg_kernel<OutT, 256, 4, 2, Forward, 4><<<blocks, 128, 0, stream>>>(
+                    in_ptr, out_ptr, ni);
+            }
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 512: {
-            unsigned int blocks = checked_grid_1d((ni + 15) / 16);
-            half_bin_col_warp_reg_kernel<OutT, 512, 8, 3, 16, Forward><<<blocks, 128, 0, stream>>>(
+            unsigned int blocks = checked_grid_1d((ni + 3) / 4);
+            half_bin_col_smem_2step_kernel<OutT, 512, 8, 3, Forward><<<blocks, 128, 0, stream>>>(
                 in_ptr, out_ptr, ni);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
         case 1024: {
-            unsigned int blocks = checked_grid_1d((ni + 7) / 8);
-            half_bin_col_n1024_kernel<OutT, Forward><<<blocks, 128, 0, stream>>>(
+            unsigned int blocks = checked_grid_1d((ni + 3) / 4);
+            half_bin_col_smem_2step_kernel<OutT, 1024, 16, 4, Forward><<<blocks, 128, 0, stream>>>(
                 in_ptr, out_ptr, ni);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
@@ -1517,7 +1736,6 @@ inline void spectral_to_spatial(
     }
 }
 
-// Explicit convenience aliases matching half_bin_fwd / half_bin_inv naming.
 inline void half_bin_fwd(
     const at::Tensor& x, at::Tensor& x_hat, cudaStream_t stream) {
     spatial_to_spectral(x, x_hat, stream);
@@ -1529,9 +1747,7 @@ inline void half_bin_inv(
 }
 
 // Computes W = U_{no}^T @ W_hat @ U_{ni} (supports square or rectangular [no, ni],
-// with fused FP32 or BF16 output epilogue on the final column write!):
-//   1) tmp = W_hat @ U_{ni}    (FP32 spectral_to_spatial along rows, dim 1 = ni)
-//   2) W   = U_{no}^T @ tmp    (transpose-fused spectral_to_spatial along cols -> FP32 or BF16)
+// with fused FP32 or BF16 output epilogue on the final column write).
 inline void spectral_weight_to_spatial(
     const at::Tensor& w_hat, at::Tensor& w, cudaStream_t stream) {
     TORCH_CHECK(w_hat.is_cuda() && w.is_cuda(),
@@ -1563,9 +1779,7 @@ inline void spectral_weight_to_spatial(
 }
 
 // Computes dW_hat = U_{no} @ dW @ U_{ni}^T (supports square or rectangular [no, ni],
-// with fused FP32 or BF16 output epilogue on the final column write!):
-//   1) tmp    = dW @ U_{ni}^T  (FP32 spatial_to_spectral along rows, dim 1 = ni)
-//   2) dW_hat = U_{no} @ tmp   (transpose-fused spatial_to_spectral along cols -> FP32 or BF16)
+// with fused FP32 or BF16 output epilogue on the final column write).
 inline void spatial_weight_to_spectral(
     const at::Tensor& dw, at::Tensor& dw_hat, cudaStream_t stream) {
     TORCH_CHECK(dw.is_cuda() && dw_hat.is_cuda(),

@@ -11,6 +11,28 @@ import torch
 
 from torchcst.nn import CSTModule
 
+from . import _group_validation
+from ._field_lrs import apply as _apply_field_lrs
+from ._field_lrs import proposal_ratios as _proposal_ratios
+from ._fourier_options import validate_group as _validate_fourier_group
+from .state import OptimizerStateAdapter
+
+_UNIT_FIELD_RATIOS = (1.0, 1.0, 1.0, 1.0, 1.0)
+_ALLOWED_ADAM_KEYS = frozenset(("exp_avg",))
+_ALLOWED_RMSPROP_KEYS = frozenset(("momentum_buffer", "grad_avg"))
+_EXPECTED_ADAM_STATE_KEYS = frozenset(("step", "exp_avg", "exp_avg_sq"))
+_EXPECTED_RMSPROP_STATE_KEYS = frozenset(("step", "square_avg"))
+_VALID_STEP_DTYPES = (torch.float32, torch.float64, torch.int64)
+_SCALAR_SHAPE = torch.Size(())
+
+
+def _dict_version_fn():
+    try:
+        from torch._C._dynamo.guards import dict_version
+    except (ImportError, AttributeError):
+        return None
+    return dict_version
+
 
 @dataclass
 class _PreparedAtomStep:
@@ -47,19 +69,568 @@ class _PreparedFusedFourierStep:
     alpha: float = 0.0
 
 
-def _is_default_fourier_adapter(optimizer, *, is_rmsprop: bool) -> bool:
-    from .state import OptimizerStateAdapter
+def _collapse_uniform(values):
+    first = values[0]
+    for value in values[1:]:
+        if value != first:
+            return values
+    return first
 
+
+def _collapse_field_ratios(ratios_list):
+    first = ratios_list[0]
+    for value in ratios_list[1:]:
+        if value != first:
+            return ratios_list
+    return None if first == _UNIT_FIELD_RATIOS else first
+
+
+def _group_values_immutable(group, *, is_rmsprop: bool) -> bool:
+    for key in (
+        "lr",
+        "eps",
+        "weight_decay",
+        "amplitude_weight_decay",
+        "alpha",
+        "momentum",
+    ):
+        if key in group and type(group[key]) not in (int, float):
+            return False
+    for key in ("capturable", "fused", "amsgrad", "maximize", "centered", "differentiable"):
+        if key in group and type(group[key]) not in (bool, type(None)):
+            return False
+    if not is_rmsprop:
+        betas = group.get("betas")
+        if (
+            type(betas) is not tuple
+            or len(betas) != 2
+            or type(betas[0]) not in (int, float)
+            or type(betas[1]) not in (int, float)
+        ):
+            return False
+    return True
+
+
+class _FusedFourierFastCache:
+    """Cached per-table metadata for zero-overhead eager fused Split Fourier steps.
+
+    Invalidated automatically whenever GroupValidation, state dict versions,
+    parameter/gradient metadata, or live options change. Dropped on serialization.
+    """
+
+    def __init__(
+        self,
+        *,
+        gv,
+        dv,
+        optimizer,
+        param_groups,
+        is_rmsprop: bool,
+        all_params_fused: bool,
+        field_lr_checks,
+        items,
+        table_checks,
+        p_list,
+        m_list,
+        v_list,
+        step_tensors,
+        all_cuda_steps: bool,
+        all_cpu_steps: bool,
+        cpu_steps,
+        mixed_steps,
+        lrs,
+        beta1s,
+        beta2s,
+        alphas,
+        epses,
+        amp_decays,
+        n_outs,
+        n_ins,
+        field_ratios_arg,
+        penalty: float,
+        transport_first: bool,
+        transport_second: bool,
+        executor_mod,
+    ):
+        self.valid = True
+        self.gv = gv
+        self.dv = dv
+        self.state = optimizer.state
+        self.state_adapter = optimizer.state_adapter
+        self.options = optimizer._fourier_options
+        self.fourier_widths = optimizer._fourier_widths
+        self.bound_parameters = optimizer._bound_parameters
+        self.param_groups = param_groups
+        self.is_rmsprop = is_rmsprop
+        self.all_params_fused = all_params_fused
+        self.field_lr_checks = field_lr_checks
+        self.items = items
+        self.count = len(items)
+        self.table_checks = table_checks
+        self.p_list = p_list
+        self.m_list = m_list
+        self.v_list = v_list
+        self.step_tensors = step_tensors
+        self.all_cuda_steps = all_cuda_steps
+        self.all_cpu_steps = all_cpu_steps
+        self.cpu_steps = cpu_steps
+        self.mixed_steps = mixed_steps
+        self.lrs = lrs
+        self.beta1s = beta1s
+        self.beta2s = beta2s
+        self.alphas = alphas
+        self.epses = epses
+        self.amp_decays = amp_decays
+        self.n_outs = n_outs
+        self.n_ins = n_ins
+        self.field_ratios_arg = field_ratios_arg
+        self.penalty = penalty
+        self.transport_first = transport_first
+        self.transport_second = transport_second
+        self.executor_mod = executor_mod
+        self.pending_grads = None
+        self.pending_token = None
+
+    def __getstate__(self):
+        return {}
+
+    def __setstate__(self, state):
+        self.valid = False
+        self.pending_grads = None
+        self.pending_token = None
+
+    def try_collect_grads(self, optimizer, param_groups, *, is_rmsprop: bool):
+        if (
+            not self.valid
+            or self.is_rmsprop is not is_rmsprop
+            or optimizer.check_finite is not False
+            or optimizer.state is not self.state
+            or optimizer.state_adapter is not self.state_adapter
+            or optimizer._fourier_options is not self.options
+            or optimizer._fourier_widths is not self.fourier_widths
+            or optimizer._bound_parameters is not self.bound_parameters
+            or len(self.bound_parameters) != self.count
+            or not self.gv.current(optimizer, param_groups)
+        ):
+            return None
+        field_lr_checks = self.field_lr_checks
+        if field_lr_checks:
+            for group, saved_fields in field_lr_checks:
+                if group.get("field_lrs") != saved_fields:
+                    return None
+        dv = self.dv
+        strided = torch.strided
+        scalar_shape = _SCALAR_SHAPE
+        g_list = []
+        append = g_list.append
+        if is_rmsprop:
+            for (
+                p,
+                shape,
+                dtype,
+                device,
+                st,
+                st_ver,
+                v,
+                step,
+                step_device,
+                step_dtype,
+            ) in self.table_checks:
+                g = p.grad
+                if (
+                    g is None
+                    or g.layout is not strided
+                    or g.dtype is not dtype
+                    or g.device != device
+                    or g.shape != shape
+                    or not p.is_contiguous()
+                    or p.shape != shape
+                    or p.dtype is not dtype
+                    or p.device != device
+                    or dv(st) != st_ver
+                    or step.shape != scalar_shape
+                    or step.device != step_device
+                    or step.dtype is not step_dtype
+                    or not v.is_contiguous()
+                    or v.shape != shape
+                    or v.dtype is not dtype
+                    or v.device != device
+                ):
+                    return None
+                append(g if g.is_contiguous() else g.contiguous())
+        else:
+            for (
+                p,
+                shape,
+                dtype,
+                device,
+                st,
+                st_ver,
+                m,
+                v,
+                step,
+                step_device,
+                step_dtype,
+            ) in self.table_checks:
+                g = p.grad
+                if (
+                    g is None
+                    or g.layout is not strided
+                    or g.dtype is not dtype
+                    or g.device != device
+                    or g.shape != shape
+                    or not p.is_contiguous()
+                    or p.shape != shape
+                    or p.dtype is not dtype
+                    or p.device != device
+                    or dv(st) != st_ver
+                    or step.shape != scalar_shape
+                    or step.device != step_device
+                    or step.dtype is not step_dtype
+                    or not m.is_contiguous()
+                    or m.shape != shape
+                    or m.dtype is not dtype
+                    or m.device != device
+                    or not v.is_contiguous()
+                    or v.shape != shape
+                    or v.dtype is not dtype
+                    or v.device != device
+                ):
+                    return None
+                append(g if g.is_contiguous() else g.contiguous())
+        return g_list
+
+    def execute(self, g_list) -> None:
+        if self.all_cuda_steps:
+            step_vals = 0.0
+        elif self.all_cpu_steps:
+            cpu_steps = self.cpu_steps
+            if self.count == 1:
+                step = cpu_steps[0]
+                step.add_(1)
+                step_vals = float(step.item())
+            else:
+                torch._foreach_add_(cpu_steps, 1)
+                first_val = float(cpu_steps[0].item())
+                if all(s.item() == first_val for s in cpu_steps[1:]):
+                    step_vals = first_val
+                else:
+                    step_vals = [float(s.item()) for s in cpu_steps]
+        else:
+            step_vals = []
+            for is_cuda, step in self.mixed_steps:
+                if is_cuda:
+                    step_vals.append(0.0)
+                else:
+                    step.add_(1)
+                    step_vals.append(float(step.item()))
+
+        ex = self.executor_mod
+        if self.count == 1:
+            ratios = self.field_ratios_arg or _UNIT_FIELD_RATIOS
+            st_arg = None if self.step_tensors is None else self.step_tensors[0]
+            sv = step_vals if type(step_vals) is float else step_vals[0]
+            if self.is_rmsprop:
+                ex.fused_cst_rmsprop_step(
+                    self.p_list[0],
+                    g_list[0],
+                    self.v_list[0],
+                    st_arg,
+                    step_val=sv,
+                    lr=self.lrs,
+                    alpha=self.alphas,
+                    eps=self.epses,
+                    movement_penalty=self.penalty,
+                    n_out=self.n_outs,
+                    n_in=self.n_ins,
+                    transport_second=self.transport_second,
+                    field_ratios=ratios,
+                )
+            else:
+                ex.fused_cst_adam_step(
+                    self.p_list[0],
+                    g_list[0],
+                    self.m_list[0],
+                    self.v_list[0],
+                    st_arg,
+                    step_val=sv,
+                    lr=self.lrs,
+                    beta1=self.beta1s,
+                    beta2=self.beta2s,
+                    eps=self.epses,
+                    movement_penalty=self.penalty,
+                    amplitude_weight_decay=self.amp_decays,
+                    n_out=self.n_outs,
+                    n_in=self.n_ins,
+                    transport_first=self.transport_first,
+                    transport_second=self.transport_second,
+                    field_ratios=ratios,
+                )
+            return
+
+        if self.is_rmsprop:
+            ex.fused_cst_rmsprop_foreach_step(
+                self.p_list,
+                g_list,
+                self.v_list,
+                self.step_tensors,
+                step_vals=step_vals,
+                lrs=self.lrs,
+                alphas=self.alphas,
+                epses=self.epses,
+                movement_penalties=self.penalty,
+                n_outs=self.n_outs,
+                n_ins=self.n_ins,
+                transport_second=self.transport_second,
+                field_ratios_list=self.field_ratios_arg,
+            )
+        else:
+            ex.fused_cst_adam_foreach_step(
+                self.p_list,
+                g_list,
+                self.m_list,
+                self.v_list,
+                self.step_tensors,
+                step_vals=step_vals,
+                lrs=self.lrs,
+                beta1s=self.beta1s,
+                beta2s=self.beta2s,
+                epses=self.epses,
+                movement_penalties=self.penalty,
+                amplitude_weight_decays=self.amp_decays,
+                n_outs=self.n_outs,
+                n_ins=self.n_ins,
+                transport_first=self.transport_first,
+                transport_second=self.transport_second,
+                field_ratios_list=self.field_ratios_arg,
+            )
+
+
+def _maybe_build_fused_fourier_cache(
+    optimizer,
+    fused_steps,
+    *,
+    is_rmsprop: bool,
+    executor_mod,
+) -> None:
+    if (
+        optimizer.check_finite is not False
+        or not fused_steps
+        or len(fused_steps) != len(optimizer._bound_parameters)
+    ):
+        return
+    dv = _dict_version_fn()
+    if dv is None:
+        return
+    param_groups = optimizer.param_groups
+    if optimizer.__dict__.get("_fused_fourier_cache_skip_groups") == id(param_groups):
+        return
+    gv = optimizer.__dict__.get("_group_validation")
+    if gv is None or not gv.current(optimizer, param_groups):
+        mapping = {id(p): group for group in param_groups for p in group["params"]}
+        gv = _group_validation.prepare(optimizer, param_groups, mapping)
+        if gv is None or not gv.current(optimizer, param_groups):
+            optimizer.__dict__["_fused_fourier_cache_skip_groups"] = id(param_groups)
+            return
+        optimizer.__dict__["_group_validation"] = gv
+
+    seen_group_ids = set()
+    field_lr_checks = []
+    total_params = 0
+    for group in param_groups:
+        total_params += len(group["params"])
+        gid = id(group)
+        if gid in seen_group_ids:
+            continue
+        seen_group_ids.add(gid)
+        if not _group_values_immutable(group, is_rmsprop=is_rmsprop):
+            return
+        if "field_lrs" in group:
+            field_lr_checks.append((group, dict(group["field_lrs"])))
+
+    state = optimizer.state
+    table_checks = []
+    p_list = []
+    m_list = None if is_rmsprop else []
+    v_list = []
+    step_tensors_raw = []
+    cpu_steps = []
+    mixed_steps = []
+    lrs = []
+    beta1s = []
+    beta2s = []
+    alphas = []
+    epses = []
+    amp_decays = []
+    n_outs = []
+    n_ins = []
+    ratios_list = []
+    any_cuda_step = False
+    any_cpu_step = False
+
+    for item in fused_steps:
+        p = item.point
+        if not p.is_cuda or not p.is_contiguous():
+            return
+        st = state.get(p)
+        if not st:
+            return
+        step = st.get("step")
+        if (
+            not isinstance(step, torch.Tensor)
+            or step.ndim != 0
+            or step.numel() != 1
+        ):
+            return
+        step_is_cuda = step.is_cuda
+        if step_is_cuda:
+            any_cuda_step = True
+            step_tensors_raw.append(step)
+            mixed_steps.append((True, step))
+        else:
+            any_cpu_step = True
+            step_tensors_raw.append(None)
+            cpu_steps.append(step)
+            mixed_steps.append((False, step))
+
+        p_list.append(p)
+        lrs.append(item.lr)
+        epses.append(item.eps)
+        n_outs.append(item.widths[0])
+        n_ins.append(item.widths[1])
+        ratios_list.append(item.field_ratios)
+
+        if is_rmsprop:
+            v = st.get("square_avg")
+            if v is None or not v.is_contiguous():
+                return
+            v_list.append(v)
+            alphas.append(item.alpha)
+            table_checks.append(
+                (
+                    p,
+                    p.shape,
+                    p.dtype,
+                    p.device,
+                    st,
+                    dv(st),
+                    v,
+                    step,
+                    step.device,
+                    step.dtype,
+                )
+            )
+        else:
+            m = st.get("exp_avg")
+            v = st.get("exp_avg_sq")
+            if m is None or v is None or not m.is_contiguous() or not v.is_contiguous():
+                return
+            m_list.append(m)
+            v_list.append(v)
+            beta1s.append(item.beta1)
+            beta2s.append(item.beta2)
+            amp_decays.append(item.amplitude_weight_decay)
+            table_checks.append(
+                (
+                    p,
+                    p.shape,
+                    p.dtype,
+                    p.device,
+                    st,
+                    dv(st),
+                    m,
+                    v,
+                    step,
+                    step.device,
+                    step.dtype,
+                )
+            )
+
+    options = optimizer._fourier_options
+    count = len(fused_steps)
+    cache = _FusedFourierFastCache(
+        gv=gv,
+        dv=dv,
+        optimizer=optimizer,
+        param_groups=param_groups,
+        is_rmsprop=is_rmsprop,
+        all_params_fused=(total_params == count),
+        field_lr_checks=tuple(field_lr_checks),
+        items=tuple(fused_steps),
+        table_checks=tuple(table_checks),
+        p_list=p_list,
+        m_list=m_list,
+        v_list=v_list,
+        step_tensors=step_tensors_raw if any_cuda_step else None,
+        all_cuda_steps=(any_cuda_step and not any_cpu_step),
+        all_cpu_steps=(any_cpu_step and not any_cuda_step),
+        cpu_steps=cpu_steps,
+        mixed_steps=tuple(mixed_steps),
+        lrs=lrs[0] if count == 1 else _collapse_uniform(lrs),
+        beta1s=(
+            0.0 if is_rmsprop else (beta1s[0] if count == 1 else _collapse_uniform(beta1s))
+        ),
+        beta2s=(
+            0.0 if is_rmsprop else (beta2s[0] if count == 1 else _collapse_uniform(beta2s))
+        ),
+        alphas=(
+            (alphas[0] if count == 1 else _collapse_uniform(alphas))
+            if is_rmsprop
+            else 0.0
+        ),
+        epses=epses[0] if count == 1 else _collapse_uniform(epses),
+        amp_decays=(
+            0.0
+            if is_rmsprop
+            else (amp_decays[0] if count == 1 else _collapse_uniform(amp_decays))
+        ),
+        n_outs=n_outs[0] if count == 1 else _collapse_uniform(n_outs),
+        n_ins=n_ins[0] if count == 1 else _collapse_uniform(n_ins),
+        field_ratios_arg=_collapse_field_ratios(ratios_list),
+        penalty=float(options.movement_penalty),
+        transport_first=bool(options.transport_first),
+        transport_second=bool(options.transport_second),
+        executor_mod=executor_mod,
+    )
+    optimizer.__dict__["_fused_fourier_cache"] = cache
+
+
+def try_run_fused_fourier_fast_path(
+    optimizer,
+    param_groups,
+    *,
+    is_rmsprop: bool,
+    require_all_params: bool = False,
+) -> bool:
+    """Attempt the cached fused Split Fourier CUDA fast path for eager steps."""
+    cache = optimizer.__dict__.get("_fused_fourier_cache")
+    if cache is None or (require_all_params and not cache.all_params_fused):
+        return False
+    from torchcst._backends.torch import finite
+
+    if finite.checks_enabled():
+        return False
+    g_list = cache.try_collect_grads(
+        optimizer, param_groups, is_rmsprop=is_rmsprop
+    )
+    if g_list is None:
+        optimizer.__dict__.pop("_fused_fourier_cache", None)
+        return False
+    cache.execute(g_list)
+    return True
+
+
+def _is_default_fourier_adapter(optimizer, *, is_rmsprop: bool) -> bool:
     adapter = getattr(optimizer, "state_adapter", None)
     if type(adapter) is not OptimizerStateAdapter:
         return False
-    allowed = {"momentum_buffer", "grad_avg"} if is_rmsprop else {"exp_avg"}
-    return set(adapter.vector_keys).issubset(allowed)
+    allowed = _ALLOWED_RMSPROP_KEYS if is_rmsprop else _ALLOWED_ADAM_KEYS
+    return allowed.issuperset(adapter.vector_keys)
 
 
 def _fourier_field_ratios(raw_ratios) -> tuple[float, float, float, float, float]:
     if not raw_ratios:
-        return (1.0, 1.0, 1.0, 1.0, 1.0)
+        return _UNIT_FIELD_RATIOS
     ratios = [1.0, 1.0, 1.0, 1.0, 1.0]
     for first, last, ratio in raw_ratios:
         value = float(ratio)
@@ -73,9 +644,9 @@ def _state_cuda_ready_fourier(point, state, group, *, is_rmsprop: bool) -> bool:
     if not st:
         return True
     expected_keys = (
-        {"step", "square_avg"} if is_rmsprop else {"step", "exp_avg", "exp_avg_sq"}
+        _EXPECTED_RMSPROP_STATE_KEYS if is_rmsprop else _EXPECTED_ADAM_STATE_KEYS
     )
-    if set(st.keys()) != expected_keys:
+    if len(st) != len(expected_keys) or not expected_keys.issuperset(st.keys()):
         return False
     step = st.get("step")
     if (
@@ -85,11 +656,7 @@ def _state_cuda_ready_fourier(point, state, group, *, is_rmsprop: bool) -> bool:
     ):
         return False
     if step.is_cuda:
-        if step.device != point.device or step.dtype not in (
-            torch.float32,
-            torch.float64,
-            torch.int64,
-        ):
+        if step.device != point.device or step.dtype not in _VALID_STEP_DTYPES:
             return False
     elif group.get("capturable", False):
         return False
@@ -179,13 +746,30 @@ def prepare_atom_steps(
     optimizer, groups, *, param_groups, protected=(), fused_fourier=None
 ):
     from torchcst._backends.torch import finite
+
+    checks_enabled = finite.checks_enabled()
+    if fused_fourier is not None and not checks_enabled and not protected:
+        cache = optimizer.__dict__.get("_fused_fourier_cache")
+        if cache is not None:
+            cache.pending_grads = None
+            cache.pending_token = None
+            g_list = cache.try_collect_grads(
+                optimizer, param_groups, is_rmsprop=cache.is_rmsprop
+            )
+            if g_list is not None:
+                cache.pending_grads = g_list
+                cache.pending_token = fused_fourier
+                fused_fourier.extend(cache.items)
+                return []
+            optimizer.__dict__.pop("_fused_fourier_cache", None)
+
     from torchcst._backends.torch.kernels import execution as _kernel
     from torchcst.operators.atom_update import AtomUpdateInputs
 
     prepared = []
     # The finite checker returns immediately in unchecked mode. Avoid
     # preparing its input list (and coalescing sparse gradients) too.
-    if finite.checks_enabled():
+    if checks_enabled:
         gradients = [
             p.grad.coalesce().values() if p.grad.is_sparse else p.grad
             for group in param_groups
@@ -195,25 +779,23 @@ def prepare_atom_steps(
         if finite.first_nonfinite(gradients) is not None:
             raise FloatingPointError("non-finite parameter gradient")
         del gradients
+    fourier_widths = getattr(optimizer, "_fourier_widths", None)
+    fourier_options = getattr(optimizer, "_fourier_options", None)
     for site, point in optimizer._bound_parameters.items():
         if site.atoms.p is not point:
             raise RuntimeError("atom Parameter was replaced; rebuild CSTOptimizer")
         group = groups.get(id(point))
         if group is None:
             continue
-        from ._field_lrs import proposal_ratios
-
-        field_ratios = proposal_ratios(site, group)
+        field_ratios = _proposal_ratios(site, group)
         raw_decay = group.get("weight_decay", 0)
         if id(point) in protected and (
             type(raw_decay) not in (int, float) or raw_decay != 0
         ):
             raise ValueError("amplitude decay requires raw weight_decay=0")
-        widths = getattr(optimizer, "_fourier_widths", {}).get(site)
+        widths = fourier_widths.get(site) if fourier_widths else None
         if widths:
-            from ._fourier_options import validate_group
-
-            validate_group(group)
+            _validate_fourier_group(group)
         if point.grad is None:
             continue
         rate = group["lr"]
@@ -243,10 +825,9 @@ def prepare_atom_steps(
         if point.grad.is_sparse:
             raise ValueError("CST coordinate policies require strided atom gradients")
         if widths:
-            options = getattr(optimizer, "_fourier_options", None)
             is_rmsprop = "betas" not in group
             if fused_fourier is not None and _can_use_fused_fourier_cuda(
-                optimizer, point, group, widths, options, is_rmsprop=is_rmsprop
+                optimizer, point, group, widths, fourier_options, is_rmsprop=is_rmsprop
             ):
                 beta1 = float(group["betas"][0]) if not is_rmsprop else 0.0
                 beta2 = float(group["betas"][1]) if not is_rmsprop else 0.0
@@ -273,11 +854,11 @@ def prepare_atom_steps(
                 )
                 continue
             if (
-                options is not None
+                fourier_options is not None
                 and not (
-                    options.movement_penalty > 0
-                    or options.transport_first
-                    or options.transport_second
+                    fourier_options.movement_penalty > 0
+                    or fourier_options.transport_first
+                    or fourier_options.transport_second
                 )
                 and _is_default_fourier_adapter(optimizer, is_rmsprop=is_rmsprop)
             ):
@@ -433,9 +1014,7 @@ def finish_atom_steps(optimizer, prepared):
                 step.previous_rms,
             )
         if step.field_ratios:
-            from ._field_lrs import apply
-
-            apply(step.point, step.previous, step.field_ratios)
+            _apply_field_lrs(step.point, step.previous, step.field_ratios)
         if group is not None and group.get("amplitude_weight_decay"):
             fourier_moments.decay_amplitude(step.point, step.previous, group)
         if step.fourier_skip_retraction:
@@ -527,11 +1106,21 @@ def run_fused_fourier_steps(optimizer, fused_steps, *, is_rmsprop: bool) -> None
     """Execute eligible CUDA Split Fourier updates in one fused kernel pass."""
     if not fused_steps:
         return
-    from torchcst._backends.cuda.algorithms.split_fourier_update.executor import (
-        fused_cst_adam_foreach_step,
-        fused_cst_adam_step,
-        fused_cst_rmsprop_foreach_step,
-        fused_cst_rmsprop_step,
+    cache = optimizer.__dict__.get("_fused_fourier_cache")
+    if (
+        cache is not None
+        and cache.pending_token is fused_steps
+        and cache.pending_grads is not None
+        and cache.is_rmsprop is is_rmsprop
+    ):
+        g_list = cache.pending_grads
+        cache.pending_grads = None
+        cache.pending_token = None
+        cache.execute(g_list)
+        return
+
+    from torchcst._backends.cuda.algorithms.split_fourier_update import (
+        executor as _fourier_cuda_executor,
     )
     from torchcst._backends.torch import finite
 
@@ -543,6 +1132,7 @@ def run_fused_fourier_steps(optimizer, fused_steps, *, is_rmsprop: bool) -> None
 
     entries = []
     state_tensors = []
+    any_cuda_step = False
     for item in fused_steps:
         p = item.point
         st = optimizer.state[p]
@@ -566,6 +1156,7 @@ def run_fused_fourier_steps(optimizer, fused_steps, *, is_rmsprop: bool) -> None
                 )
         step = st["step"]
         if step.is_cuda:
+            any_cuda_step = True
             step_tensor = step
             step_val = 0.0
         else:
@@ -584,7 +1175,7 @@ def run_fused_fourier_steps(optimizer, fused_steps, *, is_rmsprop: bool) -> None
     if len(entries) == 1:
         item, p, g, st, step_tensor, step_val = entries[0]
         if is_rmsprop:
-            fused_cst_rmsprop_step(
+            _fourier_cuda_executor.fused_cst_rmsprop_step(
                 p,
                 g,
                 st["square_avg"],
@@ -600,7 +1191,7 @@ def run_fused_fourier_steps(optimizer, fused_steps, *, is_rmsprop: bool) -> None
                 field_ratios=item.field_ratios,
             )
         else:
-            fused_cst_adam_step(
+            _fourier_cuda_executor.fused_cst_adam_step(
                 p,
                 g,
                 st["exp_avg"],
@@ -622,18 +1213,24 @@ def run_fused_fourier_steps(optimizer, fused_steps, *, is_rmsprop: bool) -> None
     else:
         p_list = [p for _, p, _, _, _, _ in entries]
         g_list = [g for _, _, g, _, _, _ in entries]
-        step_tensors = [step_tensor for _, _, _, _, step_tensor, _ in entries]
-        step_vals = [step_val for _, _, _, _, _, step_val in entries]
-        lrs = [item.lr for item, *_ in entries]
-        epses = [item.eps for item, *_ in entries]
-        n_outs = [item.widths[0] for item, *_ in entries]
-        n_ins = [item.widths[1] for item, *_ in entries]
-        field_ratios_list = [item.field_ratios for item, *_ in entries]
+        step_tensors = (
+            [step_tensor for _, _, _, _, step_tensor, _ in entries]
+            if any_cuda_step
+            else None
+        )
+        step_vals = _collapse_uniform([step_val for _, _, _, _, _, step_val in entries])
+        lrs = _collapse_uniform([item.lr for item, *_ in entries])
+        epses = _collapse_uniform([item.eps for item, *_ in entries])
+        n_outs = _collapse_uniform([item.widths[0] for item, *_ in entries])
+        n_ins = _collapse_uniform([item.widths[1] for item, *_ in entries])
+        field_ratios_arg = _collapse_field_ratios(
+            [item.field_ratios for item, *_ in entries]
+        )
 
         if is_rmsprop:
             v_list = [st["square_avg"] for _, _, _, st, _, _ in entries]
-            alphas = [item.alpha for item, *_ in entries]
-            fused_cst_rmsprop_foreach_step(
+            alphas = _collapse_uniform([item.alpha for item, *_ in entries])
+            _fourier_cuda_executor.fused_cst_rmsprop_foreach_step(
                 p_list,
                 g_list,
                 v_list,
@@ -646,15 +1243,17 @@ def run_fused_fourier_steps(optimizer, fused_steps, *, is_rmsprop: bool) -> None
                 n_outs=n_outs,
                 n_ins=n_ins,
                 transport_second=transport_second,
-                field_ratios_list=field_ratios_list,
+                field_ratios_list=field_ratios_arg,
             )
         else:
             m_list = [st["exp_avg"] for _, _, _, st, _, _ in entries]
             v_list = [st["exp_avg_sq"] for _, _, _, st, _, _ in entries]
-            beta1s = [item.beta1 for item, *_ in entries]
-            beta2s = [item.beta2 for item, *_ in entries]
-            amp_decays = [item.amplitude_weight_decay for item, *_ in entries]
-            fused_cst_adam_foreach_step(
+            beta1s = _collapse_uniform([item.beta1 for item, *_ in entries])
+            beta2s = _collapse_uniform([item.beta2 for item, *_ in entries])
+            amp_decays = _collapse_uniform(
+                [item.amplitude_weight_decay for item, *_ in entries]
+            )
+            _fourier_cuda_executor.fused_cst_adam_foreach_step(
                 p_list,
                 g_list,
                 m_list,
@@ -671,7 +1270,7 @@ def run_fused_fourier_steps(optimizer, fused_steps, *, is_rmsprop: bool) -> None
                 n_ins=n_ins,
                 transport_first=transport_first,
                 transport_second=transport_second,
-                field_ratios_list=field_ratios_list,
+                field_ratios_list=field_ratios_arg,
             )
 
     if check_finite:
@@ -679,3 +1278,10 @@ def run_fused_fourier_steps(optimizer, fused_steps, *, is_rmsprop: bool) -> None
             raise FloatingPointError("non-finite CST parameter update")
         if finite.first_nonfinite(state_tensors) is not None:
             raise FloatingPointError("non-finite Split Fourier optimizer state")
+    elif optimizer.check_finite is False:
+        _maybe_build_fused_fourier_cache(
+            optimizer,
+            fused_steps,
+            is_rmsprop=is_rmsprop,
+            executor_mod=_fourier_cuda_executor,
+        )

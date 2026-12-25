@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
@@ -72,14 +73,99 @@ inline int choose_fwd_split_k(
 
 inline int choose_bwd_split_t(int grid_a, int num_tiles_o, int num_tiles_i, int sm_count) {
     const int base_ctas = 2 * grid_a;
+    const int max_tiles = std::max(num_tiles_o, num_tiles_i);
     // Allow Split-T across the longer axis for rectangular shapes (idle slices early-zero-return).
-    const int max_split_t = std::min(8, std::max(num_tiles_o, num_tiles_i));
-    if (base_ctas >= sm_count || max_split_t <= 1) {
+    const int max_split_t = std::min(8, max_tiles);
+    if (base_ctas >= 4 * sm_count || max_split_t <= 1) {
         return 1;
     }
-    const int target_ctas = 2 * sm_count;
+    const int target_ctas = 6 * sm_count;
     const int needed = (target_ctas + base_ctas - 1) / base_ctas;
-    return std::min(max_split_t, std::max(1, needed));
+    int split_t = std::min(max_split_t, std::max(1, needed));
+    // Snap split_t for uniform tiles/slice (e.g., avoid split_t=3 on 4 tiles -> snap to 4).
+    if (split_t < max_split_t) {
+        const int tps = (max_tiles + split_t - 1) / split_t;
+        if (tps > 1) {
+            const int s_up = (max_tiles + (tps - 1) - 1) / (tps - 1);
+            if (s_up <= max_split_t && base_ctas * s_up <= 10 * sm_count) {
+                split_t = s_up;
+            }
+        }
+    }
+    const int tps = (max_tiles + split_t - 1) / split_t;
+    split_t = (max_tiles + tps - 1) / tps;
+    return std::max(1, std::min(max_split_t, split_t));
+}
+
+// -----------------------------------------------------------------------------
+// BF16 bit-packing and vectorized output store helpers
+// -----------------------------------------------------------------------------
+
+__device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+    uint32_t out;
+    memcpy(&out, &v, sizeof(uint32_t));
+    return out;
+#else
+    __nv_bfloat16 h0 = __float2bfloat16_rn(a);
+    __nv_bfloat16 h1 = __float2bfloat16_rn(b);
+    uint16_t u0, u1;
+    memcpy(&u0, &h0, sizeof(uint16_t));
+    memcpy(&u1, &h1, sizeof(uint16_t));
+    return static_cast<uint32_t>(u0) | (static_cast<uint32_t>(u1) << 16);
+#endif
+}
+
+__device__ __forceinline__ uint16_t bf16_raw_u16(__nv_bfloat16 v) {
+    uint16_t u;
+    memcpy(&u, &v, sizeof(uint16_t));
+    return u;
+}
+
+template <typename OutT>
+__device__ __forceinline__ void store_out_pair(
+    OutT* __restrict__ row_ptr, int c0, int ni, float v0, float v1
+) {
+    if (c0 + 1 < ni) {
+        if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+            *reinterpret_cast<uint32_t*>(row_ptr + c0) = pack_bf16x2(v0, v1);
+        } else {
+            *reinterpret_cast<float2*>(row_ptr + c0) = make_float2(v0, v1);
+        }
+    } else if (c0 < ni) {
+        if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+            row_ptr[c0] = __float2bfloat16_rn(v0);
+        } else {
+            row_ptr[c0] = v0;
+        }
+    }
+}
+
+template <typename OutT>
+__device__ __forceinline__ void store_out_quad(
+    OutT* __restrict__ row_ptr, int c0, int ni, float v0, float v1, float v2, float v3
+) {
+    if (c0 + 3 < ni) {
+        if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+            *reinterpret_cast<uint2*>(row_ptr + c0) =
+                make_uint2(pack_bf16x2(v0, v1), pack_bf16x2(v2, v3));
+        } else {
+            *reinterpret_cast<float4*>(row_ptr + c0) = make_float4(v0, v1, v2, v3);
+        }
+    } else {
+        const float vals[4] = {v0, v1, v2, v3};
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (c0 + k < ni) {
+                if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+                    row_ptr[c0 + k] = __float2bfloat16_rn(vals[k]);
+                } else {
+                    row_ptr[c0 + k] = vals[k];
+                }
+            }
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -104,6 +190,43 @@ __global__ __launch_bounds__(256, 4) void reduce_split_k_slices_f4_kernel(
         acc.w += v.w;
     }
     reinterpret_cast<float4*>(out)[idx] = acc;
+}
+
+__global__ __launch_bounds__(256, 4) void reduce_split_k_slices_f4_to_bf16_kernel(
+    const float* __restrict__ partials,
+    __nv_bfloat16* __restrict__ out,
+    int64_t num_vec4,
+    int num_slices
+) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= num_vec4) return;
+    const float4* p4 = reinterpret_cast<const float4*>(partials);
+    float4 acc = p4[idx];
+    for (int s = 1; s < num_slices; ++s) {
+        const float4 v = p4[static_cast<int64_t>(s) * num_vec4 + idx];
+        acc.x += v.x;
+        acc.y += v.y;
+        acc.z += v.z;
+        acc.w += v.w;
+    }
+    const uint32_t lo = pack_bf16x2(acc.x, acc.y);
+    const uint32_t hi = pack_bf16x2(acc.z, acc.w);
+    reinterpret_cast<uint2*>(out)[idx] = make_uint2(lo, hi);
+}
+
+__global__ __launch_bounds__(256, 4) void reduce_split_k_slices_to_bf16_kernel(
+    const float* __restrict__ partials,
+    __nv_bfloat16* __restrict__ out,
+    int64_t numel,
+    int num_slices
+) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= numel) return;
+    float acc = partials[idx];
+    for (int s = 1; s < num_slices; ++s) {
+        acc += partials[static_cast<int64_t>(s) * numel + idx];
+    }
+    out[idx] = __float2bfloat16_rn(acc);
 }
 
 template <typename scalar_t>
@@ -151,20 +274,30 @@ inline void launch_reduce_split_slices(
     );
 }
 
-__device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
-    uint32_t out;
-    memcpy(&out, &v, sizeof(uint32_t));
-    return out;
-#else
-    __nv_bfloat16 h0 = __float2bfloat16_rn(a);
-    __nv_bfloat16 h1 = __float2bfloat16_rn(b);
-    uint16_t u0, u1;
-    memcpy(&u0, &h0, sizeof(uint16_t));
-    memcpy(&u1, &h1, sizeof(uint16_t));
-    return static_cast<uint32_t>(u0) | (static_cast<uint32_t>(u1) << 16);
-#endif
+inline void launch_reduce_split_slices_to_bf16(
+    const float* partials,
+    __nv_bfloat16* out,
+    int64_t numel,
+    int num_slices,
+    cudaStream_t stream
+) {
+    if (numel <= 0 || num_slices <= 0) return;
+    if ((numel & 3) == 0 &&
+        (reinterpret_cast<uintptr_t>(partials) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(out) & 7u) == 0u) {
+        const int64_t num_vec4 = numel >> 2;
+        const int threads = (num_vec4 <= 4096) ? 64 : 256;
+        const unsigned int blocks = static_cast<unsigned int>((num_vec4 + threads - 1) / threads);
+        reduce_split_k_slices_f4_to_bf16_kernel<<<blocks, threads, 0, stream>>>(
+            partials, out, num_vec4, num_slices
+        );
+        return;
+    }
+    const int threads = (numel <= 4096) ? 64 : 256;
+    const unsigned int blocks = static_cast<unsigned int>((numel + threads - 1) / threads);
+    reduce_split_k_slices_to_bf16_kernel<<<blocks, threads, 0, stream>>>(
+        partials, out, numel, num_slices
+    );
 }
 
 __device__ __forceinline__ uint32_t shfl_pack_bf16_pair_row(
@@ -177,11 +310,26 @@ __device__ __forceinline__ uint32_t shfl_pack_bf16_pair_row(
     return pack_bf16x2(lo, hi);
 }
 
-// Register-safe 4-way selector (guarantees PTXAS never spills N[4]/N_ds[4]/dN[4] to local mem).
+// Register-safe 4-way and 8-way selectors (guarantee PTXAS never puts arrays in local mem).
 __device__ __forceinline__ float select_mod4(const float arr[4], int r) {
     const float a01 = (r & 1) ? arr[1] : arr[0];
     const float a23 = (r & 1) ? arr[3] : arr[2];
     return (r & 2) ? a23 : a01;
+}
+
+__device__ __forceinline__ float select_mod8(const float arr[8], int r) {
+    const float lo = select_mod4(arr, r & 3);
+    const float hi = select_mod4(arr + 4, r & 3);
+    return (r & 4) ? hi : lo;
+}
+
+template <int N_TILES>
+__device__ __forceinline__ float select_tile(const float arr[N_TILES], int idx) {
+    if constexpr (N_TILES == 2) {
+        return (idx & 1) ? arr[1] : arr[0];
+    } else {
+        return select_mod4(arr, idx);
+    }
 }
 
 // =============================================================================
@@ -210,11 +358,12 @@ struct SpatialAxisF32 {
     float inv_n2;
     float pi_inv_h;
     float pi_inv_nh;
-    float dc_step;    // -2 * sin^2(pi / (2*n))
-    float s_step;     // sin(pi / n)
-    float dc8_step;   // -2 * sin^2(4*pi / n)
-    float s8_step;    // sin(8*pi / n)
-    float rec_thresh; // sin(min(2.0, 0.25*n) * pi / n)
+    float dc_step;          // -2 * sin^2(pi / (2*n))
+    float s_step;           // sin(pi / n)
+    float dc8_step;         // -2 * sin^2(4*pi / n)
+    float s8_step;          // sin(8*pi / n)
+    float rec_thresh_exact; // sin(min(2.0,  0.25*n) * pi / n): <= 7e-7 err for FP32_EXACT
+    float rec_thresh_low;   // sin(min(0.20, 0.25*n) * pi / n): <= 1.3e-5 err, 10x less div for BF16/TF32
 };
 
 inline SpatialAxisF32 make_spatial_axis_f32(int n) {
@@ -223,7 +372,8 @@ inline SpatialAxisF32 make_spatial_axis_f32(int n) {
     const double pi_inv_n_d = kPi * inv_n_d;
     const double s_half = std::sin(0.5 * pi_inv_n_d);
     const double s_half8 = std::sin(4.0 * pi_inv_n_d);
-    const double thresh_delta = std::min(2.0, 0.25 * static_cast<double>(n));
+    const double thresh_exact = std::min(2.0, 0.25 * static_cast<double>(n));
+    const double thresh_low = std::min(0.20, 0.25 * static_cast<double>(n));
     SpatialAxisF32 ax{};
     ax.n = n;
     ax.half_n = n >> 1;
@@ -235,7 +385,8 @@ inline SpatialAxisF32 make_spatial_axis_f32(int n) {
     ax.s_step = static_cast<float>(std::sin(pi_inv_n_d));
     ax.dc8_step = static_cast<float>(-2.0 * s_half8 * s_half8);
     ax.s8_step = static_cast<float>(std::sin(8.0 * pi_inv_n_d));
-    ax.rec_thresh = static_cast<float>(std::sin(thresh_delta * pi_inv_n_d));
+    ax.rec_thresh_exact = static_cast<float>(std::sin(thresh_exact * pi_inv_n_d));
+    ax.rec_thresh_low = static_cast<float>(std::sin(thresh_low * pi_inv_n_d));
     return ax;
 }
 
@@ -268,7 +419,17 @@ struct SpatialFwdMetaSoA {
     }
 };
 
-// 128-byte (8 x float4) per-atom backward metadata loaded ONCE per CTA into SMEM.
+// Compact 32-byte (2 x float4) k-axis backward SMEM metadata (exact prefix of SpatialBwdAxisMeta).
+struct alignas(16) SpatialKMeta {
+    int32_t x_int;
+    float x_frac;
+    float sign_cs;
+    float sign_ss;
+    float N[4];
+};
+static_assert(sizeof(SpatialKMeta) == 32, "SpatialKMeta must be 32 bytes (2 x float4)");
+
+// 128-byte (8 x float4) per-atom backward metadata in global/L2 memory.
 // N and N_ds are pre-scaled by sign_q / n; dN is pre-scaled by sign_q * pi / (n * h).
 struct alignas(16) SpatialBwdAxisMeta {
     int32_t x_int;
@@ -280,6 +441,10 @@ struct alignas(16) SpatialBwdAxisMeta {
     float dN[4];    // (sign_q * pi / (n * h)) * dN_unscaled[0..3]
 };
 static_assert(sizeof(SpatialBwdAxisMeta) == 64, "SpatialBwdAxisMeta must be 64 bytes");
+static_assert(
+    offsetof(SpatialBwdAxisMeta, N) == offsetof(SpatialKMeta, N),
+    "SpatialKMeta must match the first 32 bytes of SpatialBwdAxisMeta"
+);
 
 struct alignas(16) SpatialBwdMeta {
     SpatialBwdAxisMeta o;
@@ -501,7 +666,31 @@ __device__ __forceinline__ float fast_cos_halfpi_f32(float x) {
     return fmaf(x2, p, 1.0f);
 }
 
-// Initializes (sin, cos) of (pi / n) * (x_base - j0) for valid j0 in [0, ax.n).
+// Initializes (sin, cos) of (pi / n) * (x_base - j0) for valid j0 in [0, n).
+__device__ __forceinline__ void spatial_init_sincos_scalar_f32(
+    int32_t x_int,
+    float x_frac,
+    int n,
+    int half_n,
+    float pi_inv_n,
+    int j0,
+    float& sv,
+    float& cv
+) {
+    int dj = x_int - j0;
+    float wrap_sgn = 1.0f;
+    if (dj < -half_n) {
+        dj += n;
+        wrap_sgn = -1.0f;
+    } else if (dj > half_n) {
+        dj -= n;
+        wrap_sgn = -1.0f;
+    }
+    const float phi = (static_cast<float>(dj) + x_frac) * pi_inv_n;
+    sv = wrap_sgn * fast_sin_halfpi_f32(phi);
+    cv = wrap_sgn * fast_cos_halfpi_f32(phi);
+}
+
 __device__ __forceinline__ void spatial_init_sincos_f32(
     int32_t x_int,
     float x_frac,
@@ -510,18 +699,7 @@ __device__ __forceinline__ void spatial_init_sincos_f32(
     float& sv,
     float& cv
 ) {
-    int dj = x_int - j0;
-    float wrap_sgn = 1.0f;
-    if (dj < -ax.half_n) {
-        dj += ax.n;
-        wrap_sgn = -1.0f;
-    } else if (dj > ax.half_n) {
-        dj -= ax.n;
-        wrap_sgn = -1.0f;
-    }
-    const float phi = (static_cast<float>(dj) + x_frac) * ax.pi_inv_n;
-    sv = wrap_sgn * fast_sin_halfpi_f32(phi);
-    cv = wrap_sgn * fast_cos_halfpi_f32(phi);
+    spatial_init_sincos_scalar_f32(x_int, x_frac, ax.n, ax.half_n, ax.pi_inv_n, j0, sv, cv);
 }
 
 // Compensated angle-decrement recurrence: advances (sin(phi), cos(phi)) by -delta_phi.
@@ -569,69 +747,145 @@ __device__ __forceinline__ float eval_spatial_site_fwd_f32(
     return wrap_sgn * fmaf(A1, m.sign_cs, A2 * m.sign_ss) * __frcp_rn(B);
 }
 
-// Fast-path recurrence evaluator: 1 cmp + 1 rcp + 1 fmul (<= 2.0e-7 error across 16 steps!).
+// Fast-path recurrence evaluator for FP32_EXACT / WGMMA / TCGen05.
 __device__ __forceinline__ float eval_spatial_site_fwd_rec_f32(
     const SpatialFwdAxisMeta& m,
     const SpatialAxisF32& ax,
+    float rec_thresh,
     int j,
     int r_mod4,
     float sv
 ) {
-    if (fabsf(sv) >= ax.rec_thresh) {
+    if (fabsf(sv) >= rec_thresh) {
         return select_mod4(m.N, r_mod4) * __frcp_rn(sv);
     }
     return eval_spatial_site_fwd_f32(m, ax, j, r_mod4);
 }
 
-// Pure-FP32 direct single-site forward value from SpatialBwdAxisMeta.
-__device__ __forceinline__ float eval_spatial_site_val_from_bwd_f32(
-    const SpatialBwdAxisMeta& m,
-    const SpatialAxisF32& ax,
+// Ultra-low-register cold evaluator: reloads x_int/x_frac/sign_cs/sign_ss from L1 SoA only on < 0.5% cold hits!
+__device__ __forceinline__ float eval_spatial_site_fwd_cold_f32(
+    const float* __restrict__ meta_col,
+    int64_t stride,
+    int n,
+    int half_n,
+    float pi_inv_n,
+    float inv_n2,
     int j,
-    int r_mod4
+    float N_j
+) {
+    const int32_t x_int = __float_as_int(meta_col[0 * stride]);
+    const float x_frac = meta_col[1 * stride];
+    int dj = x_int - j;
+    float wrap_sgn = 1.0f;
+    if (dj < -half_n) {
+        dj += n;
+        wrap_sgn = -1.0f;
+    } else if (dj > half_n) {
+        dj -= n;
+        wrap_sgn = -1.0f;
+    }
+    const float delta = static_cast<float>(dj) + x_frac;
+    if (fabsf(delta) >= 0.15f) {
+        const float sv = wrap_sgn * fast_sin_halfpi_f32(delta * pi_inv_n);
+        return N_j * __frcp_rn(sv);
+    }
+    const float sign_cs = meta_col[2 * stride];
+    const float sign_ss = meta_col[3 * stride];
+    constexpr float kPiF = 3.14159265358979323846f;
+    const float u = kPiF * delta;
+    const float u2 = u * u;
+    const float v2 = u2 * inv_n2;
+    const float B = 1.0f - v2 * (1.0f / 6.0f - v2 * (1.0f / 120.0f - v2 * (1.0f / 5040.0f)));
+    const float A1 = 1.0f - u2 * (1.0f / 6.0f - u2 * (1.0f / 120.0f - u2 * (1.0f / 5040.0f)));
+    const float A2 = u2 * (0.125f - u2 * (1.0f / 128.0f - u2 * (1.0f / 5120.0f - u2 * (1.0f / 294912.0f))));
+    return wrap_sgn * fmaf(A1, sign_cs, A2 * sign_ss) * __frcp_rn(B);
+}
+
+__device__ __forceinline__ float eval_spatial_site_fwd_fast_f32(
+    const float* __restrict__ meta_col,
+    int64_t stride,
+    bool is_b,
+    const SpatialAxisF32& ax_o,
+    const SpatialAxisF32& ax_i,
+    float rec_thresh,
+    int j,
+    float N_j,
+    float sv
+) {
+    if (fabsf(sv) >= rec_thresh) {
+        return N_j * __frcp_rn(sv);
+    }
+    const int n = is_b ? ax_i.n : ax_o.n;
+    const int half_n = is_b ? ax_i.half_n : ax_o.half_n;
+    const float pi_inv_n = is_b ? ax_i.pi_inv_n : ax_o.pi_inv_n;
+    const float inv_n2 = is_b ? ax_i.inv_n2 : ax_o.inv_n2;
+    return eval_spatial_site_fwd_cold_f32(meta_col, stride, n, half_n, pi_inv_n, inv_n2, j, N_j);
+}
+
+// Pure-FP32 direct single-site value from compact 32B SMEM SpatialKMeta (cold branch only).
+__device__ __forceinline__ float eval_spatial_site_k_cold_f32(
+    const SpatialKMeta& m,
+    int n,
+    int half_n,
+    float pi_inv_n,
+    float inv_n2,
+    int j,
+    float N_j
 ) {
     int dj = m.x_int - j;
     float wrap_sgn = 1.0f;
-    if (dj < -ax.half_n) {
-        dj += ax.n;
+    if (dj < -half_n) {
+        dj += n;
         wrap_sgn = -1.0f;
-    } else if (dj > ax.half_n) {
-        dj -= ax.n;
+    } else if (dj > half_n) {
+        dj -= n;
         wrap_sgn = -1.0f;
     }
     const float delta = static_cast<float>(dj) + m.x_frac;
     if (fabsf(delta) >= 0.15f) {
-        const float phi = delta * ax.pi_inv_n;
-        const float sv = wrap_sgn * fast_sin_halfpi_f32(phi);
-        return select_mod4(m.N, r_mod4) * __frcp_rn(sv);
+        const float sv = wrap_sgn * fast_sin_halfpi_f32(delta * pi_inv_n);
+        return N_j * __frcp_rn(sv);
     }
     constexpr float kPiF = 3.14159265358979323846f;
     const float u = kPiF * delta;
     const float u2 = u * u;
-    const float v2 = u2 * ax.inv_n2;
+    const float v2 = u2 * inv_n2;
     const float B = 1.0f - v2 * (1.0f / 6.0f - v2 * (1.0f / 120.0f - v2 * (1.0f / 5040.0f)));
     const float A1 = 1.0f - u2 * (1.0f / 6.0f - u2 * (1.0f / 120.0f - u2 * (1.0f / 5040.0f)));
     const float A2 = u2 * (0.125f - u2 * (1.0f / 128.0f - u2 * (1.0f / 5120.0f - u2 * (1.0f / 294912.0f))));
     return wrap_sgn * fmaf(A1, m.sign_cs, A2 * m.sign_ss) * __frcp_rn(B);
 }
 
-__device__ __forceinline__ float eval_spatial_site_val_rec_f32(
-    const SpatialBwdAxisMeta& m,
-    const SpatialAxisF32& ax,
+__device__ __forceinline__ float eval_spatial_site_k_rec_f32(
+    const SpatialKMeta& m,
+    bool is_stage2,
+    const SpatialAxisF32& ax_o,
+    const SpatialAxisF32& ax_i,
+    float rec_thresh,
     int j,
-    int r_mod4,
+    float N_j,
     float sv
 ) {
-    if (fabsf(sv) >= ax.rec_thresh) {
-        return select_mod4(m.N, r_mod4) * __frcp_rn(sv);
+    if (fabsf(sv) >= rec_thresh) {
+        return N_j * __frcp_rn(sv);
     }
-    return eval_spatial_site_val_from_bwd_f32(m, ax, j, r_mod4);
+    const int n = is_stage2 ? ax_o.n : ax_i.n;
+    const int half_n = is_stage2 ? ax_o.half_n : ax_i.half_n;
+    const float pi_inv_n = is_stage2 ? ax_o.pi_inv_n : ax_i.pi_inv_n;
+    const float inv_n2 = is_stage2 ? ax_o.inv_n2 : ax_i.inv_n2;
+    return eval_spatial_site_k_cold_f32(m, n, half_n, pi_inv_n, inv_n2, j, N_j);
 }
 
-// Pure-FP32 direct single-site value + derivatives (cold near-singularity fallback).
-__device__ __forceinline__ void eval_spatial_site_bwd_f32(
+// Low-register Pure-FP32 direct single-site value + derivatives (cold near-singularity fallback).
+// Sequential T1/dT1 then T2/dT2 evaluation cuts peak live temporaries from ~14 -> 6 regs!
+__device__ __forceinline__ void eval_spatial_site_bwd_cold_f32(
     const SpatialBwdAxisMeta& m,
-    const SpatialAxisF32& ax,
+    int n,
+    int half_n,
+    float pi_inv_n,
+    float inv_n2,
+    float pi_inv_h,
+    float pi_inv_nh,
     int j,
     int r_mod4,
     float& f_out,
@@ -641,48 +895,62 @@ __device__ __forceinline__ void eval_spatial_site_bwd_f32(
     constexpr float kPiF = 3.14159265358979323846f;
     int dj = m.x_int - j;
     float wrap_sgn = 1.0f;
-    if (dj < -ax.half_n) {
-        dj += ax.n;
+    if (dj < -half_n) {
+        dj += n;
         wrap_sgn = -1.0f;
-    } else if (dj > ax.half_n) {
-        dj -= ax.n;
+    } else if (dj > half_n) {
+        dj -= n;
         wrap_sgn = -1.0f;
     }
     const float delta = static_cast<float>(dj) + m.x_frac;
     if (fabsf(delta) >= 0.15f) {
-        const float phi = delta * ax.pi_inv_n;
+        const float phi = delta * pi_inv_n;
         const float sv = wrap_sgn * fast_sin_halfpi_f32(phi);
         const float cv = wrap_sgn * fast_cos_halfpi_f32(phi);
         const float inv_sv = __frcp_rn(sv);
-        const float f = select_mod4(m.N, r_mod4) * inv_sv;
+        const float f = m.N[r_mod4] * inv_sv;
         f_out = f;
-        dfds_out = select_mod4(m.N_ds, r_mod4) * inv_sv;
-        dfdc_out = fmaf(-f, ax.pi_inv_nh * cv, select_mod4(m.dN, r_mod4)) * inv_sv;
+        dfds_out = m.N_ds[r_mod4] * inv_sv;
+        dfdc_out = fmaf(-f, pi_inv_nh * cv, m.dN[r_mod4]) * inv_sv;
         return;
     }
     const float u = kPiF * delta;
     const float u2 = u * u;
-    const float v2 = u2 * ax.inv_n2;
+    const float v2 = u2 * inv_n2;
     const float B = 1.0f - v2 * (1.0f / 6.0f - v2 * (1.0f / 120.0f - v2 * (1.0f / 5040.0f)));
-    const float dB = ax.inv_n2 * u * (-1.0f / 3.0f + v2 * (1.0f / 30.0f - v2 * (1.0f / 840.0f)));
+    const float invB = __frcp_rn(B);
+    const float dB_invB =
+        inv_n2 * u * (-1.0f / 3.0f + v2 * (1.0f / 30.0f - v2 * (1.0f / 840.0f))) * invB;
+    const float w_cs = wrap_sgn * m.sign_cs;
+    const float w_ss = wrap_sgn * m.sign_ss;
+
+    // Term 1: T1 = A1 / B, dT1 = (dA1 - T1 * dB) / B
     const float A1 = 1.0f - u2 * (1.0f / 6.0f - u2 * (1.0f / 120.0f - u2 * (1.0f / 5040.0f)));
     const float dA1 = u * (-1.0f / 3.0f + u2 * (1.0f / 30.0f - u2 * (1.0f / 840.0f)));
-    const float A2 = u2 * (0.125f - u2 * (1.0f / 128.0f - u2 * (1.0f / 5120.0f - u2 * (1.0f / 294912.0f))));
-    const float dA2 = u * (0.25f - u2 * (1.0f / 32.0f - u2 * (3.0f / 2560.0f - u2 * (1.0f / 36864.0f))));
-    const float invB = __frcp_rn(B);
-    const float invB2 = invB * invB;
     const float T1 = A1 * invB;
+    const float dT1 = fmaf(-T1, dB_invB, dA1 * invB);
+    const float f_acc = T1 * w_cs;
+    const float ds_acc = -T1 * w_ss;
+    const float dc_acc = dT1 * w_cs;
+
+    // Term 2: T2 = A2 / B, dT2 = (dA2 - T2 * dB) / B
+    const float A2 =
+        u2 * (0.125f - u2 * (1.0f / 128.0f - u2 * (1.0f / 5120.0f - u2 * (1.0f / 294912.0f))));
+    const float dA2 =
+        u * (0.25f - u2 * (1.0f / 32.0f - u2 * (3.0f / 2560.0f - u2 * (1.0f / 36864.0f))));
     const float T2 = A2 * invB;
-    const float dT1 = fmaf(dA1, B, -A1 * dB) * invB2;
-    const float dT2 = fmaf(dA2, B, -A2 * dB) * invB2;
-    f_out = wrap_sgn * fmaf(T1, m.sign_cs, T2 * m.sign_ss);
-    dfds_out = wrap_sgn * fmaf(T2, m.sign_cs, -T1 * m.sign_ss);
-    dfdc_out = wrap_sgn * fmaf(dT1, m.sign_cs, dT2 * m.sign_ss) * ax.pi_inv_h;
+    const float dT2 = fmaf(-T2, dB_invB, dA2 * invB);
+    f_out = fmaf(T2, w_ss, f_acc);
+    dfds_out = fmaf(T2, w_cs, ds_acc);
+    dfdc_out = fmaf(dT2, w_ss, dc_acc) * pi_inv_h;
 }
 
 __device__ __forceinline__ void eval_spatial_site_bwd_rec_f32(
     const SpatialBwdAxisMeta& m,
-    const SpatialAxisF32& ax,
+    bool is_stage2,
+    const SpatialAxisF32& ax_o,
+    const SpatialAxisF32& ax_i,
+    float rec_thresh,
     int j,
     int r_mod4,
     float sv,
@@ -691,85 +959,113 @@ __device__ __forceinline__ void eval_spatial_site_bwd_rec_f32(
     float& dfdc_out,
     float& dfds_out
 ) {
-    if (fabsf(sv) >= ax.rec_thresh) {
+    const float pi_inv_nh = is_stage2 ? ax_i.pi_inv_nh : ax_o.pi_inv_nh;
+    if (fabsf(sv) >= rec_thresh) {
         const float inv_sv = __frcp_rn(sv);
-        const float f = select_mod4(m.N, r_mod4) * inv_sv;
+        const float f = m.N[r_mod4] * inv_sv;
         f_out = f;
-        dfds_out = select_mod4(m.N_ds, r_mod4) * inv_sv;
-        dfdc_out = fmaf(-f, ax.pi_inv_nh * cv, select_mod4(m.dN, r_mod4)) * inv_sv;
+        dfds_out = m.N_ds[r_mod4] * inv_sv;
+        dfdc_out = fmaf(-f, pi_inv_nh * cv, m.dN[r_mod4]) * inv_sv;
         return;
     }
-    eval_spatial_site_bwd_f32(m, ax, j, r_mod4, f_out, dfdc_out, dfds_out);
+    const int n = is_stage2 ? ax_i.n : ax_o.n;
+    const int half_n = is_stage2 ? ax_i.half_n : ax_o.half_n;
+    const float pi_inv_n = is_stage2 ? ax_i.pi_inv_n : ax_o.pi_inv_n;
+    const float inv_n2 = is_stage2 ? ax_i.inv_n2 : ax_o.inv_n2;
+    const float pi_inv_h = is_stage2 ? ax_i.pi_inv_h : ax_o.pi_inv_h;
+    eval_spatial_site_bwd_cold_f32(
+        m, n, half_n, pi_inv_n, inv_n2, pi_inv_h, pi_inv_nh, j, r_mod4, f_out, dfdc_out, dfds_out
+    );
 }
 
-__device__ __forceinline__ void load_spatial_bwd_meta_tile_16(
+template <int BA>
+__device__ __forceinline__ void load_spatial_k_meta_tile(
     const SpatialBwdMeta* __restrict__ meta,
-    SpatialBwdMeta s_meta[16],
-    int a0,
-    int a_end,
-    int tid,
-    int num_threads
+    SpatialKMeta s_k[BA],
+    int a_base,
+    int atoms,
+    bool is_stage2,
+    int tid
 ) {
-    const float4* src = reinterpret_cast<const float4*>(meta + a0);
-    float4* dst = reinterpret_cast<float4*>(s_meta);
-    const int valid_vecs = (a0 + 16 <= a_end) ? 128 : ((a_end - a0) * 8);
-    for (int idx = tid; idx < 128; idx += num_threads) {
-        dst[idx] = (idx < valid_vecs) ? src[idx] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (tid < BA * 2) {
+        const int al = tid >> 1;
+        const int v_idx = tid & 1;
+        const int ag = a_base + al;
+        float4* dst = reinterpret_cast<float4*>(&s_k[al]);
+        if (ag < atoms) {
+            const SpatialBwdAxisMeta& src_ax = is_stage2 ? meta[ag].o : meta[ag].i;
+            dst[v_idx] = reinterpret_cast<const float4*>(&src_ax)[v_idx];
+        } else {
+            dst[v_idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
     }
 }
 
-// Single Horner init at j0 + exact (dc1, s1) and (dc8, s8) rotations across (j0, j0+1, j0+8, j0+9).
-__device__ __forceinline__ void reduce_spatial_atom_pair_f32(
+// Single Horner init at j0 + compensated (dc1, s1) and (dc8, s8) rotations across N_TILES pairs
+// with a SINGLE inline eval_spatial_site_bwd_rec_f32 call (0B stack, 0B register spills!).
+template <int N_TILES>
+__device__ __forceinline__ void reduce_spatial_atom_tiles_f32(
     const SpatialBwdAxisMeta& atom,
-    const SpatialAxisF32& ax_out,
-    int j0,
     bool is_stage2,
-    float u0,
-    float u1,
-    float u2,
-    float u3,
+    const SpatialAxisF32& ax_o,
+    const SpatialAxisF32& ax_i,
+    float rec_thresh,
+    int j0,
+    const float u_e[N_TILES],
+    const float u_o[N_TILES],
     float& acc_da,
     float& acc_dc,
     float& acc_ds
 ) {
-    if (j0 >= ax_out.n) return;
+    const int out_n = is_stage2 ? ax_i.n : ax_o.n;
+    if (j0 >= out_n) return;
     const int r0 = j0 & 3;
-    float sv0, cv0;
-    spatial_init_sincos_f32(atom.x_int, atom.x_frac, ax_out, j0, sv0, cv0);
-    {
-        float f, dfc, dfs;
-        eval_spatial_site_bwd_rec_f32(atom, ax_out, j0, r0, sv0, cv0, f, dfc, dfs);
-        if (!is_stage2) acc_da = fmaf(f, u0, acc_da);
-        acc_dc = fmaf(dfc, u0, acc_dc);
-        acc_ds = fmaf(dfs, u0, acc_ds);
-    }
-    if (j0 + 1 < ax_out.n) {
-        float sv1 = sv0, cv1 = cv0;
-        spatial_step_sincos_f32(sv1, cv1, ax_out.dc_step, ax_out.s_step);
-        float f, dfc, dfs;
-        eval_spatial_site_bwd_rec_f32(atom, ax_out, j0 + 1, r0 + 1, sv1, cv1, f, dfc, dfs);
-        if (!is_stage2) acc_da = fmaf(f, u1, acc_da);
-        acc_dc = fmaf(dfc, u1, acc_dc);
-        acc_ds = fmaf(dfs, u1, acc_ds);
-    }
-    const int j1 = j0 + 8;
-    if (j1 < ax_out.n) {
-        float sv8 = sv0, cv8 = cv0;
-        spatial_step_sincos_f32(sv8, cv8, ax_out.dc8_step, ax_out.s8_step);
-        {
-            float f, dfc, dfs;
-            eval_spatial_site_bwd_rec_f32(atom, ax_out, j1, r0, sv8, cv8, f, dfc, dfs);
-            if (!is_stage2) acc_da = fmaf(f, u2, acc_da);
-            acc_dc = fmaf(dfc, u2, acc_dc);
-            acc_ds = fmaf(dfs, u2, acc_ds);
+
+    float sv_b, cv_b;
+    spatial_init_sincos_scalar_f32(
+        atom.x_int,
+        atom.x_frac,
+        out_n,
+        is_stage2 ? ax_i.half_n : ax_o.half_n,
+        is_stage2 ? ax_i.pi_inv_n : ax_o.pi_inv_n,
+        j0,
+        sv_b,
+        cv_b
+    );
+    #pragma unroll 1
+    for (int ns = 0; ns < N_TILES; ++ns) {
+        float sv = sv_b;
+        float cv = cv_b;
+        #pragma unroll 1
+        for (int sub = 0; sub < 2; ++sub) {
+            const int j = j0 + ns * 8 + sub;
+            if (j < out_n) {
+                const float u_val =
+                    sub ? select_tile<N_TILES>(u_o, ns) : select_tile<N_TILES>(u_e, ns);
+                float f, dfc, dfs;
+                eval_spatial_site_bwd_rec_f32(
+                    atom, is_stage2, ax_o, ax_i, rec_thresh, j, r0 + sub, sv, cv, f, dfc, dfs
+                );
+                if (!is_stage2) acc_da = fmaf(f, u_val, acc_da);
+                acc_dc = fmaf(dfc, u_val, acc_dc);
+                acc_ds = fmaf(dfs, u_val, acc_ds);
+            }
+            if (sub == 0) {
+                spatial_step_sincos_f32(
+                    sv,
+                    cv,
+                    is_stage2 ? ax_i.dc_step : ax_o.dc_step,
+                    is_stage2 ? ax_i.s_step : ax_o.s_step
+                );
+            }
         }
-        if (j1 + 1 < ax_out.n) {
-            spatial_step_sincos_f32(sv8, cv8, ax_out.dc_step, ax_out.s_step);
-            float f, dfc, dfs;
-            eval_spatial_site_bwd_rec_f32(atom, ax_out, j1 + 1, r0 + 1, sv8, cv8, f, dfc, dfs);
-            if (!is_stage2) acc_da = fmaf(f, u3, acc_da);
-            acc_dc = fmaf(dfc, u3, acc_dc);
-            acc_ds = fmaf(dfs, u3, acc_ds);
+        if (ns + 1 < N_TILES) {
+            spatial_step_sincos_f32(
+                sv_b,
+                cv_b,
+                is_stage2 ? ax_i.dc8_step : ax_o.dc8_step,
+                is_stage2 ? ax_i.s8_step : ax_o.s8_step
+            );
         }
     }
 }
@@ -1041,7 +1337,11 @@ void spatial_direct_fwd_exact_f32_kernel(
                     for (int k = 0; k < 8; ++k) {
                         const int j = j_base + k;
                         sA[a_loc][s_grp * 8 + k] =
-                            (j < no) ? eval_spatial_site_fwd_rec_f32(mo, ax_o, j, k & 3, sv) : 0.0f;
+                            (j < no)
+                                ? eval_spatial_site_fwd_rec_f32(
+                                      mo, ax_o, ax_o.rec_thresh_exact, j, k & 3, sv
+                                  )
+                                : 0.0f;
                         if (k < 7) spatial_step_sincos_f32(sv, cv, ax_o.dc_step, ax_o.s_step);
                     }
                 } else {
@@ -1062,7 +1362,11 @@ void spatial_direct_fwd_exact_f32_kernel(
                     for (int k = 0; k < 8; ++k) {
                         const int j = j_base + k;
                         sB[a_loc][s_grp * 8 + k] =
-                            (j < ni) ? eval_spatial_site_fwd_rec_f32(mi, ax_i, j, k & 3, sv) : 0.0f;
+                            (j < ni)
+                                ? eval_spatial_site_fwd_rec_f32(
+                                      mi, ax_i, ax_i.rec_thresh_exact, j, k & 3, sv
+                                  )
+                                : 0.0f;
                         if (k < 7) spatial_step_sincos_f32(sv, cv, ax_i.dc_step, ax_i.s_step);
                     }
                 } else {
@@ -1084,7 +1388,11 @@ void spatial_direct_fwd_exact_f32_kernel(
                 for (int k = 0; k < 8; ++k) {
                     const int j = jo_base + k;
                     sA[a_loc][s_grp * 8 + k] =
-                        (j < no) ? eval_spatial_site_fwd_rec_f32(mo, ax_o, j, k & 3, sv) : 0.0f;
+                        (j < no)
+                            ? eval_spatial_site_fwd_rec_f32(
+                                  mo, ax_o, ax_o.rec_thresh_exact, j, k & 3, sv
+                              )
+                            : 0.0f;
                     if (k < 7) spatial_step_sincos_f32(sv, cv, ax_o.dc_step, ax_o.s_step);
                 }
             } else {
@@ -1099,7 +1407,11 @@ void spatial_direct_fwd_exact_f32_kernel(
                 for (int k = 0; k < 8; ++k) {
                     const int j = ji_base + k;
                     sB[a_loc][s_grp * 8 + k] =
-                        (j < ni) ? eval_spatial_site_fwd_rec_f32(mi, ax_i, j, k & 3, sv) : 0.0f;
+                        (j < ni)
+                            ? eval_spatial_site_fwd_rec_f32(
+                                  mi, ax_i, ax_i.rec_thresh_exact, j, k & 3, sv
+                              )
+                            : 0.0f;
                     if (k < 7) spatial_step_sincos_f32(sv, cv, ax_i.dc_step, ax_i.s_step);
                 }
             } else {
@@ -1275,11 +1587,11 @@ __global__ void spatial_direct_fwd_exact_f64_kernel(
 
 // =============================================================================
 // FORWARD KERNEL 2: TF32 Tensor Core Zero-FP64 Zero-sincosf Spatial GEMM
-// Supports ALL 4 tile shapes: 32x32, 32x64, 64x32, 64x64 (optimal rectangular!)
+// Supports ALL 4 tile shapes: 32x32, 32x64, 64x32, 64x64 (<= 64 regs on mma.sync!)
 // =============================================================================
 
 template <int BM, int BN>
-__global__ __launch_bounds__(128, (BM == 64 && BN == 64) ? 4 : 6)
+__global__ __launch_bounds__(128, (BM == 64 && BN == 64) ? ArchTraits::kFwd64MinBlocks : 8)
 void spatial_direct_fwd_tf32_kernel(
     SpatialFwdMetaSoA meta,
     float* __restrict__ w_out,
@@ -1292,23 +1604,20 @@ void spatial_direct_fwd_tf32_kernel(
 ) {
     static_assert((BM == 32 || BM == 64) && (BN == 32 || BN == 64), "TF32 supports 32/64 x 32/64");
     constexpr int BK = 16;
-    constexpr int SITES_M = BM / 4;  // 8 or 16
-    constexpr int SITES_N = BN / 4;  // 8 or 16
+    constexpr int QUADS_M = BM / 16;  // 2 or 4
+    constexpr int QUADS_N = BN / 16;  // 2 or 4
 
     const int no = ax_o.n;
     const int ni = ax_i.n;
     const int slice = static_cast<int>(blockIdx.y);
     const int a_start = static_cast<int>((static_cast<int64_t>(atoms) * slice) / split_k);
     const int a_end = static_cast<int>((static_cast<int64_t>(atoms) * (slice + 1)) / split_k);
-    float* __restrict__ w_slice = w_out + static_cast<int64_t>(slice) * no * ni;
 
     int bm_idx = 0;
     int bn_idx = 0;
     swizzle_cta_2d(
         static_cast<int>(blockIdx.x), grid_m, grid_n, ArchTraits::kL2SwizzleGroupM, bm_idx, bn_idx
     );
-    const int row_block = bm_idx * BM;
-    const int col_block = bn_idx * BN;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
@@ -1318,6 +1627,10 @@ void spatial_direct_fwd_tf32_kernel(
 
 #if TORCHCST_SPLIT_FOURIER_HAS_WGMMA
     if constexpr (BM == 64 && BN == 64) {
+        const int row_block = bm_idx * BM;
+        const int col_block = bn_idx * BN;
+        float* __restrict__ w_slice = w_out + static_cast<int64_t>(slice) * no * ni;
+
         alignas(128) __shared__ uint32_t sA_wg[8][4][8][4];
         alignas(128) __shared__ uint32_t sB_wg[8][4][8][4];
 
@@ -1344,7 +1657,9 @@ void spatial_direct_fwd_tf32_kernel(
                         const int r = s_grp * 16 + k;
                         const int j = j_base + k;
                         const float v = (j < no)
-                                            ? eval_spatial_site_fwd_rec_f32(mo, ax_o, j, k & 3, sv)
+                                            ? eval_spatial_site_fwd_rec_f32(
+                                                  mo, ax_o, ax_o.rec_thresh_low, j, k & 3, sv
+                                              )
                                             : 0.0f;
                         sA_wg[r >> 3][k_blk][r & 7][k_in] = tf32_from_float(v);
                         if (k < 15) spatial_step_sincos_f32(sv, cv, ax_o.dc_step, ax_o.s_step);
@@ -1368,7 +1683,9 @@ void spatial_direct_fwd_tf32_kernel(
                         const int c = s_grp * 16 + k;
                         const int j = j_base + k;
                         const float v = (j < ni)
-                                            ? eval_spatial_site_fwd_rec_f32(mi, ax_i, j, k & 3, sv)
+                                            ? eval_spatial_site_fwd_rec_f32(
+                                                  mi, ax_i, ax_i.rec_thresh_low, j, k & 3, sv
+                                              )
                                             : 0.0f;
                         sB_wg[c >> 3][k_blk][c & 7][k_in] = tf32_from_float(v);
                         if (k < 15) spatial_step_sincos_f32(sv, cv, ax_i.dc_step, ax_i.s_step);
@@ -1398,17 +1715,16 @@ void spatial_direct_fwd_tf32_kernel(
 
         const int r0 = row_block + warp_id * 16 + g_id;
         const int r1 = r0 + 8;
+        float* __restrict__ row0_ptr = (r0 < no) ? (w_slice + static_cast<int64_t>(r0) * ni) : nullptr;
+        float* __restrict__ row1_ptr = (r1 < no) ? (w_slice + static_cast<int64_t>(r1) * ni) : nullptr;
         #pragma unroll
         for (int nb = 0; nb < 8; ++nb) {
             const int c0 = col_block + nb * 8 + 2 * t_in_g;
-            const int c1 = c0 + 1;
-            if (r0 < no) {
-                if (c0 < ni) w_slice[static_cast<int64_t>(r0) * ni + c0] = acc[4 * nb + 0];
-                if (c1 < ni) w_slice[static_cast<int64_t>(r0) * ni + c1] = acc[4 * nb + 1];
+            if (row0_ptr != nullptr) {
+                store_out_pair<float>(row0_ptr, c0, ni, acc[4 * nb + 0], acc[4 * nb + 1]);
             }
-            if (r1 < no) {
-                if (c0 < ni) w_slice[static_cast<int64_t>(r1) * ni + c0] = acc[4 * nb + 2];
-                if (c1 < ni) w_slice[static_cast<int64_t>(r1) * ni + c1] = acc[4 * nb + 3];
+            if (row1_ptr != nullptr) {
+                store_out_pair<float>(row1_ptr, c0, ni, acc[4 * nb + 2], acc[4 * nb + 3]);
             }
         }
         return;
@@ -1422,9 +1738,6 @@ void spatial_direct_fwd_tf32_kernel(
     alignas(16) __shared__ uint32_t sA[BM][STRIDE];
     alignas(16) __shared__ uint32_t sB[BN][STRIDE];
 
-    const int wm = warp_id >> 1;
-    const int wn = warp_id & 1;
-
     float acc[WM_TILES][WN_TILES][4];
     #pragma unroll
     for (int ms = 0; ms < WM_TILES; ++ms) {
@@ -1435,71 +1748,76 @@ void spatial_direct_fwd_tf32_kernel(
         }
     }
 
+    // Hoist single-axis parameters ONCE per thread (warp-uniform is_b) -> <= 64 regs!
+    const bool is_b = (tid >= 64);
     const int a_loc = tid & 15;
+    const int s_grp = (tid & 63) >> 4;
+    const int n_quads = is_b ? QUADS_N : QUADS_M;
+    const int row_loc_base = s_grp * (n_quads * 4);
+    const int j_base = (is_b ? (bn_idx * BN) : (bm_idx * BM)) + row_loc_base;
+    const int dim_lim = is_b ? ni : no;
+    const float ax_dc = is_b ? ax_i.dc_step : ax_o.dc_step;
+    const float ax_ss = is_b ? ax_i.s_step : ax_o.s_step;
+    const float ax_thresh = is_b ? ax_i.rec_thresh_low : ax_o.rec_thresh_low;
+    uint32_t* s_dst_base = (is_b ? &sB[0][0] : &sA[0][0]) + row_loc_base * STRIDE + a_loc;
+    const float* meta_cur =
+        meta.data + static_cast<int64_t>(is_b ? 8 : 0) * meta.stride + a_start + a_loc;
 
-    for (int a0 = a_start; a0 < a_end; a0 += BK) {
-        const int ag = a0 + a_loc;
-        const bool valid_atom = ag < a_end;
-        if (tid < 64) {
-            const int s_grp = tid >> 4;
-            const int j_base = row_block + s_grp * SITES_M;
-            if (valid_atom && j_base < no) {
-                const SpatialFwdAxisMeta mo = meta.load_axis(0, ag);
-                float sv, cv;
-                spatial_init_sincos_f32(mo.x_int, mo.x_frac, ax_o, j_base, sv, cv);
-                #pragma unroll
-                for (int k = 0; k < SITES_M; ++k) {
-                    const int r = s_grp * SITES_M + k;
-                    const int j = j_base + k;
-                    const float v = (j < no)
-                                        ? eval_spatial_site_fwd_rec_f32(mo, ax_o, j, k & 3, sv)
-                                        : 0.0f;
-                    sA[r][a_loc] = tf32_from_float(v);
-                    if (k + 1 < SITES_M) spatial_step_sincos_f32(sv, cv, ax_o.dc_step, ax_o.s_step);
-                }
+    for (int a0 = a_start; a0 < a_end; a0 += BK, meta_cur += BK) {
+        const bool active = ((a0 + a_loc) < a_end) && (j_base < dim_lim);
+        float sv = 0.0f, cv = 1.0f;
+        float N0 = 0.0f, N1 = 0.0f, N2 = 0.0f, N3 = 0.0f;
+        if (active) {
+            const int32_t x_int = __float_as_int(meta_cur[0 * meta.stride]);
+            const float x_frac = meta_cur[1 * meta.stride];
+            if (is_b) {
+                spatial_init_sincos_f32(x_int, x_frac, ax_i, j_base, sv, cv);
             } else {
-                #pragma unroll
-                for (int k = 0; k < SITES_M; ++k) {
-                    sA[s_grp * SITES_M + k][a_loc] = 0u;
+                spatial_init_sincos_f32(x_int, x_frac, ax_o, j_base, sv, cv);
+            }
+            N0 = meta_cur[4 * meta.stride];
+            N1 = meta_cur[5 * meta.stride];
+            N2 = meta_cur[6 * meta.stride];
+            N3 = meta_cur[7 * meta.stride];
+        }
+        #pragma unroll 1
+        for (int q = 0; q < n_quads; ++q) {
+            const int j_q = j_base + q * 4;
+            uint32_t u0 = 0u, u1 = 0u, u2 = 0u, u3 = 0u;
+            if (active && j_q < dim_lim) {
+                u0 = tf32_from_float(eval_spatial_site_fwd_fast_f32(
+                    meta_cur, meta.stride, is_b, ax_o, ax_i, ax_thresh, j_q + 0, N0, sv
+                ));
+                spatial_step_sincos_f32(sv, cv, ax_dc, ax_ss);
+                u1 = tf32_from_float(eval_spatial_site_fwd_fast_f32(
+                    meta_cur, meta.stride, is_b, ax_o, ax_i, ax_thresh, j_q + 1, N1, sv
+                ));
+                spatial_step_sincos_f32(sv, cv, ax_dc, ax_ss);
+                u2 = tf32_from_float(eval_spatial_site_fwd_fast_f32(
+                    meta_cur, meta.stride, is_b, ax_o, ax_i, ax_thresh, j_q + 2, N2, sv
+                ));
+                spatial_step_sincos_f32(sv, cv, ax_dc, ax_ss);
+                u3 = tf32_from_float(eval_spatial_site_fwd_fast_f32(
+                    meta_cur, meta.stride, is_b, ax_o, ax_i, ax_thresh, j_q + 3, N3, sv
+                ));
+                if (q + 1 < n_quads) {
+                    spatial_step_sincos_f32(sv, cv, ax_dc, ax_ss);
                 }
             }
-        } else {
-            const int s_grp = (tid - 64) >> 4;
-            const int j_base = col_block + s_grp * SITES_N;
-            if (valid_atom && j_base < ni) {
-                const SpatialFwdAxisMeta mi = meta.load_axis(8, ag);
-                float sv, cv;
-                spatial_init_sincos_f32(mi.x_int, mi.x_frac, ax_i, j_base, sv, cv);
-                #pragma unroll
-                for (int k = 0; k < SITES_N; ++k) {
-                    const int c = s_grp * SITES_N + k;
-                    const int j = j_base + k;
-                    const float v = (j < ni)
-                                        ? eval_spatial_site_fwd_rec_f32(mi, ax_i, j, k & 3, sv)
-                                        : 0.0f;
-                    sB[c][a_loc] = tf32_from_float(v);
-                    if (k + 1 < SITES_N) spatial_step_sincos_f32(sv, cv, ax_i.dc_step, ax_i.s_step);
-                }
-            } else {
-                #pragma unroll
-                for (int k = 0; k < SITES_N; ++k) {
-                    sB[s_grp * SITES_N + k][a_loc] = 0u;
-                }
-            }
+            s_dst_base[(q * 4 + 0) * STRIDE] = u0;
+            s_dst_base[(q * 4 + 1) * STRIDE] = u1;
+            s_dst_base[(q * 4 + 2) * STRIDE] = u2;
+            s_dst_base[(q * 4 + 3) * STRIDE] = u3;
         }
         __syncthreads();
 
+        const int wm = warp_id >> 1;
+        const int wn = warp_id & 1;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
             const int k_off = ks * 8;
-            uint32_t a_frag[WM_TILES][4];
             uint32_t b_frag[WN_TILES][2];
-            #pragma unroll
-            for (int ms = 0; ms < WM_TILES; ++ms) {
-                const int r_base = wm * (BM / 2) + ms * 16;
-                ldmatrix_x4(a_frag[ms], &sA[r_base + (lane & 15)][k_off + (lane >> 4) * 4]);
-            }
             #pragma unroll
             for (int ns = 0; ns < WN_TILES; ++ns) {
                 const int c_base = wn * (BN / 2) + ns * 8;
@@ -1507,9 +1825,12 @@ void spatial_direct_fwd_tf32_kernel(
             }
             #pragma unroll
             for (int ms = 0; ms < WM_TILES; ++ms) {
+                uint32_t a_frag[4];
+                const int r_base = wm * (BM / 2) + ms * 16;
+                ldmatrix_x4(a_frag, &sA[r_base + (lane & 15)][k_off + (lane >> 4) * 4]);
                 #pragma unroll
                 for (int ns = 0; ns < WN_TILES; ++ns) {
-                    mma_m16n8k8_tf32(acc[ms][ns], a_frag[ms], b_frag[ns], acc[ms][ns]);
+                    mma_m16n8k8_tf32(acc[ms][ns], a_frag, b_frag[ns], acc[ms][ns]);
                 }
             }
         }
@@ -1538,21 +1859,31 @@ void spatial_direct_fwd_tf32_kernel(
         __syncthreads();
     }
 
+    int ep_bm = 0;
+    int ep_bn = 0;
+    swizzle_cta_2d(
+        static_cast<int>(blockIdx.x), grid_m, grid_n, ArchTraits::kL2SwizzleGroupM, ep_bm, ep_bn
+    );
+    const int row_block = ep_bm * BM;
+    const int col_block = ep_bn * BN;
+    const int wm = warp_id >> 1;
+    const int wn = warp_id & 1;
+    float* __restrict__ w_slice = w_out + static_cast<int64_t>(slice) * no * ni;
+
     #pragma unroll
     for (int ms = 0; ms < WM_TILES; ++ms) {
         const int r0 = row_block + wm * (BM / 2) + ms * 16 + g_id;
         const int r1 = r0 + 8;
+        float* __restrict__ row0_ptr = (r0 < no) ? (w_slice + static_cast<int64_t>(r0) * ni) : nullptr;
+        float* __restrict__ row1_ptr = (r1 < no) ? (w_slice + static_cast<int64_t>(r1) * ni) : nullptr;
         #pragma unroll
         for (int ns = 0; ns < WN_TILES; ++ns) {
             const int c0 = col_block + wn * (BN / 2) + ns * 8 + 2 * t_in_g;
-            const int c1 = c0 + 1;
-            if (r0 < no) {
-                if (c0 < ni) w_slice[static_cast<int64_t>(r0) * ni + c0] = acc[ms][ns][0];
-                if (c1 < ni) w_slice[static_cast<int64_t>(r0) * ni + c1] = acc[ms][ns][1];
+            if (row0_ptr != nullptr) {
+                store_out_pair<float>(row0_ptr, c0, ni, acc[ms][ns][0], acc[ms][ns][1]);
             }
-            if (r1 < no) {
-                if (c0 < ni) w_slice[static_cast<int64_t>(r1) * ni + c0] = acc[ms][ns][2];
-                if (c1 < ni) w_slice[static_cast<int64_t>(r1) * ni + c1] = acc[ms][ns][3];
+            if (row1_ptr != nullptr) {
+                store_out_pair<float>(row1_ptr, c0, ni, acc[ms][ns][2], acc[ms][ns][3]);
             }
         }
     }
@@ -1560,15 +1891,15 @@ void spatial_direct_fwd_tf32_kernel(
 
 // =============================================================================
 // FORWARD KERNEL 3: BF16 Tensor Core Zero-FP64 Zero-sincosf Spatial GEMM
-// Supports ALL 4 tile shapes (32x32, 32x64, 64x32, 64x64), compensated
-// recurrence (~3x fewer ALU ops), and warp-butterfly 32-bit bf16x2 SMEM stores!
+// Supports ALL 4 tile shapes (32x32, 32x64, 64x32, 64x64), direct FP32 or BF16
+// output epilogue (OutT), and <= 64 regs on mma.sync (8 blocks/SM occupancy)!
 // =============================================================================
 
-template <int BM, int BN>
-__global__ __launch_bounds__(128, (BM == 64 && BN == 64) ? 4 : 6)
+template <int BM, int BN, typename OutT>
+__global__ __launch_bounds__(128, (BM == 64 && BN == 64) ? ArchTraits::kFwd64MinBlocks : 8)
 void spatial_direct_fwd_bf16_kernel(
     SpatialFwdMetaSoA meta,
-    float* __restrict__ w_out,
+    OutT* __restrict__ w_out,
     int atoms,
     SpatialAxisF32 ax_o,
     SpatialAxisF32 ax_i,
@@ -1578,23 +1909,20 @@ void spatial_direct_fwd_bf16_kernel(
 ) {
     static_assert((BM == 32 || BM == 64) && (BN == 32 || BN == 64), "BF16 supports 32/64 x 32/64");
     constexpr int BK = 16;
-    constexpr int PAIRS_M = BM / 8;  // 4 or 8
-    constexpr int PAIRS_N = BN / 8;  // 4 or 8
+    constexpr int QUADS_M = BM / 16;  // 2 or 4
+    constexpr int QUADS_N = BN / 16;  // 2 or 4
 
     const int no = ax_o.n;
     const int ni = ax_i.n;
     const int slice = static_cast<int>(blockIdx.y);
     const int a_start = static_cast<int>((static_cast<int64_t>(atoms) * slice) / split_k);
     const int a_end = static_cast<int>((static_cast<int64_t>(atoms) * (slice + 1)) / split_k);
-    float* __restrict__ w_slice = w_out + static_cast<int64_t>(slice) * no * ni;
 
     int bm_idx = 0;
     int bn_idx = 0;
     swizzle_cta_2d(
         static_cast<int>(blockIdx.x), grid_m, grid_n, ArchTraits::kL2SwizzleGroupM, bm_idx, bn_idx
     );
-    const int row_block = bm_idx * BM;
-    const int col_block = bn_idx * BN;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
@@ -1605,6 +1933,10 @@ void spatial_direct_fwd_bf16_kernel(
 
 #if TORCHCST_SPLIT_FOURIER_HAS_WGMMA
     if constexpr (BM == 64 && BN == 64) {
+        const int row_block = bm_idx * BM;
+        const int col_block = bn_idx * BN;
+        OutT* __restrict__ w_slice = w_out + static_cast<int64_t>(slice) * no * ni;
+
         alignas(128) __shared__ uint32_t sA_wg[8][2][8][4];
         alignas(128) __shared__ uint32_t sB_wg[8][2][8][4];
 
@@ -1635,9 +1967,17 @@ void spatial_direct_fwd_bf16_kernel(
                     const int j = j_base + dp * 2;
                     float v0 = 0.0f, v1 = 0.0f;
                     if (active) {
-                        if (j < no) v0 = eval_spatial_site_fwd_rec_f32(mo, ax_o, j, (dp * 2) & 3, sv);
+                        if (j < no) {
+                            v0 = eval_spatial_site_fwd_rec_f32(
+                                mo, ax_o, ax_o.rec_thresh_low, j, (dp * 2) & 3, sv
+                            );
+                        }
                         spatial_step_sincos_f32(sv, cv, ax_o.dc_step, ax_o.s_step);
-                        if (j + 1 < no) v1 = eval_spatial_site_fwd_rec_f32(mo, ax_o, j + 1, (dp * 2 + 1) & 3, sv);
+                        if (j + 1 < no) {
+                            v1 = eval_spatial_site_fwd_rec_f32(
+                                mo, ax_o, ax_o.rec_thresh_low, j + 1, (dp * 2 + 1) & 3, sv
+                            );
+                        }
                         if (dp < 7) spatial_step_sincos_f32(sv, cv, ax_o.dc_step, ax_o.s_step);
                     }
                     const uint32_t packed = shfl_pack_bf16_pair_row(v0, v1, lane_odd);
@@ -1660,9 +2000,17 @@ void spatial_direct_fwd_bf16_kernel(
                     const int j = j_base + dp * 2;
                     float v0 = 0.0f, v1 = 0.0f;
                     if (active) {
-                        if (j < ni) v0 = eval_spatial_site_fwd_rec_f32(mi, ax_i, j, (dp * 2) & 3, sv);
+                        if (j < ni) {
+                            v0 = eval_spatial_site_fwd_rec_f32(
+                                mi, ax_i, ax_i.rec_thresh_low, j, (dp * 2) & 3, sv
+                            );
+                        }
                         spatial_step_sincos_f32(sv, cv, ax_i.dc_step, ax_i.s_step);
-                        if (j + 1 < ni) v1 = eval_spatial_site_fwd_rec_f32(mi, ax_i, j + 1, (dp * 2 + 1) & 3, sv);
+                        if (j + 1 < ni) {
+                            v1 = eval_spatial_site_fwd_rec_f32(
+                                mi, ax_i, ax_i.rec_thresh_low, j + 1, (dp * 2 + 1) & 3, sv
+                            );
+                        }
                         if (dp < 7) spatial_step_sincos_f32(sv, cv, ax_i.dc_step, ax_i.s_step);
                     }
                     const uint32_t packed = shfl_pack_bf16_pair_row(v0, v1, lane_odd);
@@ -1683,17 +2031,16 @@ void spatial_direct_fwd_bf16_kernel(
 
         const int r0 = row_block + warp_id * 16 + g_id;
         const int r1 = r0 + 8;
+        OutT* __restrict__ row0_ptr = (r0 < no) ? (w_slice + static_cast<int64_t>(r0) * ni) : nullptr;
+        OutT* __restrict__ row1_ptr = (r1 < no) ? (w_slice + static_cast<int64_t>(r1) * ni) : nullptr;
         #pragma unroll
         for (int nb = 0; nb < 8; ++nb) {
             const int c0 = col_block + nb * 8 + 2 * t_in_g;
-            const int c1 = c0 + 1;
-            if (r0 < no) {
-                if (c0 < ni) w_slice[static_cast<int64_t>(r0) * ni + c0] = acc[4 * nb + 0];
-                if (c1 < ni) w_slice[static_cast<int64_t>(r0) * ni + c1] = acc[4 * nb + 1];
+            if (row0_ptr != nullptr) {
+                store_out_pair<OutT>(row0_ptr, c0, ni, acc[4 * nb + 0], acc[4 * nb + 1]);
             }
-            if (r1 < no) {
-                if (c0 < ni) w_slice[static_cast<int64_t>(r1) * ni + c0] = acc[4 * nb + 2];
-                if (c1 < ni) w_slice[static_cast<int64_t>(r1) * ni + c1] = acc[4 * nb + 3];
+            if (row1_ptr != nullptr) {
+                store_out_pair<OutT>(row1_ptr, c0, ni, acc[4 * nb + 2], acc[4 * nb + 3]);
             }
         }
         return;
@@ -1707,9 +2054,6 @@ void spatial_direct_fwd_bf16_kernel(
     alignas(16) __shared__ uint32_t sA[BM][STRIDE_U32];
     alignas(16) __shared__ uint32_t sB[BN][STRIDE_U32];
 
-    const int wm = warp_id >> 1;
-    const int wn = warp_id & 1;
-
     float acc[WM_TILES][WN_TILES][4];
     #pragma unroll
     for (int ms = 0; ms < WM_TILES; ++ms) {
@@ -1720,69 +2064,72 @@ void spatial_direct_fwd_bf16_kernel(
         }
     }
 
+    // Hoist single-axis parameters ONCE per thread (warp-uniform is_b) -> <= 64 regs!
+    const bool is_b = (tid >= 64);
     const int a_loc = tid & 15;
-    const int p_col = a_loc >> 1;
+    const int s_grp = (tid & 63) >> 4;
+    const int n_quads = is_b ? QUADS_N : QUADS_M;
+    const int row_loc_base = s_grp * (n_quads * 4);
+    const int j_base = (is_b ? (bn_idx * BN) : (bm_idx * BM)) + row_loc_base;
+    const int dim_lim = is_b ? ni : no;
+    const float ax_dc = is_b ? ax_i.dc_step : ax_o.dc_step;
+    const float ax_ss = is_b ? ax_i.s_step : ax_o.s_step;
+    const float ax_thresh = is_b ? ax_i.rec_thresh_low : ax_o.rec_thresh_low;
+    uint32_t* s_dst_base =
+        (is_b ? &sB[0][0] : &sA[0][0]) + (row_loc_base + lane_odd) * STRIDE_U32 + (a_loc >> 1);
+    const float* meta_cur =
+        meta.data + static_cast<int64_t>(is_b ? 8 : 0) * meta.stride + a_start + a_loc;
 
-    for (int a0 = a_start; a0 < a_end; a0 += BK) {
-        const int ag = a0 + a_loc;
-        const bool valid_atom = ag < a_end;
-        if (tid < 64) {
-            const int s_grp = tid >> 4;
-            const int j_base = row_block + s_grp * (PAIRS_M * 2);
-            const bool active = valid_atom && (j_base < no);
-            SpatialFwdAxisMeta mo{};
-            float sv = 0.0f, cv = 1.0f;
-            if (active) {
-                mo = meta.load_axis(0, ag);
-                spatial_init_sincos_f32(mo.x_int, mo.x_frac, ax_o, j_base, sv, cv);
+    for (int a0 = a_start; a0 < a_end; a0 += BK, meta_cur += BK) {
+        const bool active = ((a0 + a_loc) < a_end) && (j_base < dim_lim);
+        float sv = 0.0f, cv = 1.0f;
+        float N0 = 0.0f, N1 = 0.0f, N2 = 0.0f, N3 = 0.0f;
+        if (active) {
+            const int32_t x_int = __float_as_int(meta_cur[0 * meta.stride]);
+            const float x_frac = meta_cur[1 * meta.stride];
+            if (is_b) {
+                spatial_init_sincos_f32(x_int, x_frac, ax_i, j_base, sv, cv);
+            } else {
+                spatial_init_sincos_f32(x_int, x_frac, ax_o, j_base, sv, cv);
             }
-            #pragma unroll
-            for (int dp = 0; dp < PAIRS_M; ++dp) {
-                const int r = (s_grp * PAIRS_M + dp) * 2;
-                const int j = j_base + dp * 2;
-                float v0 = 0.0f, v1 = 0.0f;
-                if (active) {
-                    if (j < no) v0 = eval_spatial_site_fwd_rec_f32(mo, ax_o, j, (dp * 2) & 3, sv);
-                    spatial_step_sincos_f32(sv, cv, ax_o.dc_step, ax_o.s_step);
-                    if (j + 1 < no) v1 = eval_spatial_site_fwd_rec_f32(mo, ax_o, j + 1, (dp * 2 + 1) & 3, sv);
-                    if (dp + 1 < PAIRS_M) spatial_step_sincos_f32(sv, cv, ax_o.dc_step, ax_o.s_step);
+            N0 = meta_cur[4 * meta.stride];
+            N1 = meta_cur[5 * meta.stride];
+            N2 = meta_cur[6 * meta.stride];
+            N3 = meta_cur[7 * meta.stride];
+        }
+        #pragma unroll 1
+        for (int q = 0; q < n_quads; ++q) {
+            const int j_q = j_base + q * 4;
+            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            if (active && j_q < dim_lim) {
+                v0 = eval_spatial_site_fwd_fast_f32(
+                    meta_cur, meta.stride, is_b, ax_o, ax_i, ax_thresh, j_q + 0, N0, sv
+                );
+                spatial_step_sincos_f32(sv, cv, ax_dc, ax_ss);
+                v1 = eval_spatial_site_fwd_fast_f32(
+                    meta_cur, meta.stride, is_b, ax_o, ax_i, ax_thresh, j_q + 1, N1, sv
+                );
+                spatial_step_sincos_f32(sv, cv, ax_dc, ax_ss);
+                v2 = eval_spatial_site_fwd_fast_f32(
+                    meta_cur, meta.stride, is_b, ax_o, ax_i, ax_thresh, j_q + 2, N2, sv
+                );
+                spatial_step_sincos_f32(sv, cv, ax_dc, ax_ss);
+                v3 = eval_spatial_site_fwd_fast_f32(
+                    meta_cur, meta.stride, is_b, ax_o, ax_i, ax_thresh, j_q + 3, N3, sv
+                );
+                if (q + 1 < n_quads) {
+                    spatial_step_sincos_f32(sv, cv, ax_dc, ax_ss);
                 }
-                sA[r + lane_odd][p_col] = shfl_pack_bf16_pair_row(v0, v1, lane_odd);
             }
-        } else {
-            const int s_grp = (tid - 64) >> 4;
-            const int j_base = col_block + s_grp * (PAIRS_N * 2);
-            const bool active = valid_atom && (j_base < ni);
-            SpatialFwdAxisMeta mi{};
-            float sv = 0.0f, cv = 1.0f;
-            if (active) {
-                mi = meta.load_axis(8, ag);
-                spatial_init_sincos_f32(mi.x_int, mi.x_frac, ax_i, j_base, sv, cv);
-            }
-            #pragma unroll
-            for (int dp = 0; dp < PAIRS_N; ++dp) {
-                const int c = (s_grp * PAIRS_N + dp) * 2;
-                const int j = j_base + dp * 2;
-                float v0 = 0.0f, v1 = 0.0f;
-                if (active) {
-                    if (j < ni) v0 = eval_spatial_site_fwd_rec_f32(mi, ax_i, j, (dp * 2) & 3, sv);
-                    spatial_step_sincos_f32(sv, cv, ax_i.dc_step, ax_i.s_step);
-                    if (j + 1 < ni) v1 = eval_spatial_site_fwd_rec_f32(mi, ax_i, j + 1, (dp * 2 + 1) & 3, sv);
-                    if (dp + 1 < PAIRS_N) spatial_step_sincos_f32(sv, cv, ax_i.dc_step, ax_i.s_step);
-                }
-                sB[c + lane_odd][p_col] = shfl_pack_bf16_pair_row(v0, v1, lane_odd);
-            }
+            s_dst_base[(q * 4 + 0) * STRIDE_U32] = shfl_pack_bf16_pair_row(v0, v1, lane_odd);
+            s_dst_base[(q * 4 + 2) * STRIDE_U32] = shfl_pack_bf16_pair_row(v2, v3, lane_odd);
         }
         __syncthreads();
 
+        const int wm = warp_id >> 1;
+        const int wn = warp_id & 1;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        uint32_t a_frag[WM_TILES][4];
         uint32_t b_frag[WN_TILES][2];
-        #pragma unroll
-        for (int ms = 0; ms < WM_TILES; ++ms) {
-            const int r_base = wm * (BM / 2) + ms * 16;
-            ldmatrix_x4(a_frag[ms], &sA[r_base + (lane & 15)][(lane >> 4) * 4]);
-        }
         #pragma unroll
         for (int ns = 0; ns < WN_TILES; ++ns) {
             const int c_base = wn * (BN / 2) + ns * 8;
@@ -1790,9 +2137,12 @@ void spatial_direct_fwd_bf16_kernel(
         }
         #pragma unroll
         for (int ms = 0; ms < WM_TILES; ++ms) {
+            uint32_t a_frag[4];
+            const int r_base = wm * (BM / 2) + ms * 16;
+            ldmatrix_x4(a_frag, &sA[r_base + (lane & 15)][(lane >> 4) * 4]);
             #pragma unroll
             for (int ns = 0; ns < WN_TILES; ++ns) {
-                mma_m16n8k16_bf16(acc[ms][ns], a_frag[ms], b_frag[ns], acc[ms][ns]);
+                mma_m16n8k16_bf16(acc[ms][ns], a_frag, b_frag[ns], acc[ms][ns]);
             }
         }
 #else
@@ -1825,21 +2175,31 @@ void spatial_direct_fwd_bf16_kernel(
         __syncthreads();
     }
 
+    int ep_bm = 0;
+    int ep_bn = 0;
+    swizzle_cta_2d(
+        static_cast<int>(blockIdx.x), grid_m, grid_n, ArchTraits::kL2SwizzleGroupM, ep_bm, ep_bn
+    );
+    const int row_block = ep_bm * BM;
+    const int col_block = ep_bn * BN;
+    const int wm = warp_id >> 1;
+    const int wn = warp_id & 1;
+    OutT* __restrict__ w_slice = w_out + static_cast<int64_t>(slice) * no * ni;
+
     #pragma unroll
     for (int ms = 0; ms < WM_TILES; ++ms) {
         const int r0 = row_block + wm * (BM / 2) + ms * 16 + g_id;
         const int r1 = r0 + 8;
+        OutT* __restrict__ row0_ptr = (r0 < no) ? (w_slice + static_cast<int64_t>(r0) * ni) : nullptr;
+        OutT* __restrict__ row1_ptr = (r1 < no) ? (w_slice + static_cast<int64_t>(r1) * ni) : nullptr;
         #pragma unroll
         for (int ns = 0; ns < WN_TILES; ++ns) {
             const int c0 = col_block + wn * (BN / 2) + ns * 8 + 2 * t_in_g;
-            const int c1 = c0 + 1;
-            if (r0 < no) {
-                if (c0 < ni) w_slice[static_cast<int64_t>(r0) * ni + c0] = acc[ms][ns][0];
-                if (c1 < ni) w_slice[static_cast<int64_t>(r0) * ni + c1] = acc[ms][ns][1];
+            if (row0_ptr != nullptr) {
+                store_out_pair<OutT>(row0_ptr, c0, ni, acc[ms][ns][0], acc[ms][ns][1]);
             }
-            if (r1 < no) {
-                if (c0 < ni) w_slice[static_cast<int64_t>(r1) * ni + c0] = acc[ms][ns][2];
-                if (c1 < ni) w_slice[static_cast<int64_t>(r1) * ni + c1] = acc[ms][ns][3];
+            if (row1_ptr != nullptr) {
+                store_out_pair<OutT>(row1_ptr, c0, ni, acc[ms][ns][2], acc[ms][ns][3]);
             }
         }
     }
@@ -1848,12 +2208,13 @@ void spatial_direct_fwd_bf16_kernel(
 // =============================================================================
 // FORWARD KERNEL 4: Datacenter Blackwell sm_100a TCGen05 / TMEM Spatial GEMM
 // ZERO FP64, ZERO sincosf, ZERO s_meta SMEM; BM = 128, BN = 64, BK = 16
+// Supports direct FP32 or BF16 output epilogue (OutT) via STG.128 / STG.64!
 // =============================================================================
 
-template <bool USE_BF16>
+template <bool USE_BF16, typename OutT = float>
 __global__ __launch_bounds__(128, 4) void spatial_direct_fwd_tcgen05_kernel(
     SpatialFwdMetaSoA meta,
-    float* __restrict__ w_out,
+    OutT* __restrict__ w_out,
     int atoms,
     SpatialAxisF32 ax_o,
     SpatialAxisF32 ax_i,
@@ -1870,7 +2231,7 @@ __global__ __launch_bounds__(128, 4) void spatial_direct_fwd_tcgen05_kernel(
     const int slice = static_cast<int>(blockIdx.y);
     const int a_start = static_cast<int>((static_cast<int64_t>(atoms) * slice) / split_k);
     const int a_end = static_cast<int>((static_cast<int64_t>(atoms) * (slice + 1)) / split_k);
-    float* __restrict__ w_slice = w_out + static_cast<int64_t>(slice) * no * ni;
+    OutT* __restrict__ w_slice = w_out + static_cast<int64_t>(slice) * no * ni;
 
     int bm_idx = 0;
     int bn_idx = 0;
@@ -1939,9 +2300,17 @@ __global__ __launch_bounds__(128, 4) void spatial_direct_fwd_tcgen05_kernel(
             const int j = jo_base + dp * 2;
             float v0 = 0.0f, v1 = 0.0f;
             if (active_o) {
-                if (j < no) v0 = eval_spatial_site_fwd_rec_f32(mo, ax_o, j, (dp * 2) & 3, svo);
+                if (j < no) {
+                    v0 = eval_spatial_site_fwd_rec_f32(
+                        mo, ax_o, ax_o.rec_thresh_low, j, (dp * 2) & 3, svo
+                    );
+                }
                 spatial_step_sincos_f32(svo, cvo, ax_o.dc_step, ax_o.s_step);
-                if (j + 1 < no) v1 = eval_spatial_site_fwd_rec_f32(mo, ax_o, j + 1, (dp * 2 + 1) & 3, svo);
+                if (j + 1 < no) {
+                    v1 = eval_spatial_site_fwd_rec_f32(
+                        mo, ax_o, ax_o.rec_thresh_low, j + 1, (dp * 2 + 1) & 3, svo
+                    );
+                }
                 if (dp < 7) spatial_step_sincos_f32(svo, cvo, ax_o.dc_step, ax_o.s_step);
             }
             if constexpr (USE_BF16) {
@@ -1959,9 +2328,17 @@ __global__ __launch_bounds__(128, 4) void spatial_direct_fwd_tcgen05_kernel(
             const int j = ji_base + dp * 2;
             float v0 = 0.0f, v1 = 0.0f;
             if (active_i) {
-                if (j < ni) v0 = eval_spatial_site_fwd_rec_f32(mi, ax_i, j, (dp * 2) & 3, svi);
+                if (j < ni) {
+                    v0 = eval_spatial_site_fwd_rec_f32(
+                        mi, ax_i, ax_i.rec_thresh_low, j, (dp * 2) & 3, svi
+                    );
+                }
                 spatial_step_sincos_f32(svi, cvi, ax_i.dc_step, ax_i.s_step);
-                if (j + 1 < ni) v1 = eval_spatial_site_fwd_rec_f32(mi, ax_i, j + 1, (dp * 2 + 1) & 3, svi);
+                if (j + 1 < ni) {
+                    v1 = eval_spatial_site_fwd_rec_f32(
+                        mi, ax_i, ax_i.rec_thresh_low, j + 1, (dp * 2 + 1) & 3, svi
+                    );
+                }
                 if (dp < 3) spatial_step_sincos_f32(svi, cvi, ax_i.dc_step, ax_i.s_step);
             }
             if constexpr (USE_BF16) {
@@ -1999,17 +2376,14 @@ __global__ __launch_bounds__(128, 4) void spatial_direct_fwd_tcgen05_kernel(
 
     tcgen05_fence_after();
     const int ro = row_block + warp_id * 32 + lane;
+    OutT* __restrict__ row_ptr = (ro < no) ? (w_slice + static_cast<int64_t>(ro) * ni) : nullptr;
     #pragma unroll
     for (int col = 0; col < BN; col += 4) {
         float vals[4];
         tmem_ld_32x32b_x4(vals, tmem_base + static_cast<uint32_t>(col));
         tcgen05_wait_ld();
-        if (ro < no) {
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const int ci = col_block + col + k;
-                if (ci < ni) w_slice[static_cast<int64_t>(ro) * ni + ci] = vals[k];
-            }
+        if (row_ptr != nullptr) {
+            store_out_quad<OutT>(row_ptr, col_block + col, ni, vals[0], vals[1], vals[2], vals[3]);
         }
     }
     tcgen05_fence_before();
@@ -2059,9 +2433,17 @@ __global__ __launch_bounds__(128, 4) void spatial_direct_fwd_tcgen05_kernel(
                     const int j = j_base + dp * 2;
                     float v0 = 0.0f, v1 = 0.0f;
                     if (active) {
-                        if (j < no) v0 = eval_spatial_site_fwd_rec_f32(mo, ax_o, j, (dp * 2) & 3, sv);
+                        if (j < no) {
+                            v0 = eval_spatial_site_fwd_rec_f32(
+                                mo, ax_o, ax_o.rec_thresh_low, j, (dp * 2) & 3, sv
+                            );
+                        }
                         spatial_step_sincos_f32(sv, cv, ax_o.dc_step, ax_o.s_step);
-                        if (j + 1 < no) v1 = eval_spatial_site_fwd_rec_f32(mo, ax_o, j + 1, (dp * 2 + 1) & 3, sv);
+                        if (j + 1 < no) {
+                            v1 = eval_spatial_site_fwd_rec_f32(
+                                mo, ax_o, ax_o.rec_thresh_low, j + 1, (dp * 2 + 1) & 3, sv
+                            );
+                        }
                         if (dp < 7) spatial_step_sincos_f32(sv, cv, ax_o.dc_step, ax_o.s_step);
                     }
                     if constexpr (USE_BF16) {
@@ -2087,9 +2469,17 @@ __global__ __launch_bounds__(128, 4) void spatial_direct_fwd_tcgen05_kernel(
                     const int j = j_base + dp * 2;
                     float v0 = 0.0f, v1 = 0.0f;
                     if (active) {
-                        if (j < ni) v0 = eval_spatial_site_fwd_rec_f32(mi, ax_i, j, (dp * 2) & 3, sv);
+                        if (j < ni) {
+                            v0 = eval_spatial_site_fwd_rec_f32(
+                                mi, ax_i, ax_i.rec_thresh_low, j, (dp * 2) & 3, sv
+                            );
+                        }
                         spatial_step_sincos_f32(sv, cv, ax_i.dc_step, ax_i.s_step);
-                        if (j + 1 < ni) v1 = eval_spatial_site_fwd_rec_f32(mi, ax_i, j + 1, (dp * 2 + 1) & 3, sv);
+                        if (j + 1 < ni) {
+                            v1 = eval_spatial_site_fwd_rec_f32(
+                                mi, ax_i, ax_i.rec_thresh_low, j + 1, (dp * 2 + 1) & 3, sv
+                            );
+                        }
                         if (dp < 7) spatial_step_sincos_f32(sv, cv, ax_i.dc_step, ax_i.s_step);
                     }
                     if constexpr (USE_BF16) {
@@ -2104,42 +2494,36 @@ __global__ __launch_bounds__(128, 4) void spatial_direct_fwd_tcgen05_kernel(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             if constexpr (USE_BF16) {
-                uint32_t a_frag[2][4];
                 uint32_t b_frag[4][2];
-                #pragma unroll
-                for (int ms = 0; ms < 2; ++ms) {
-                    ldmatrix_x4(a_frag[ms], &sA_fb[wm * 32 + ms * 16 + (lane & 15)][(lane >> 4) * 4]);
-                }
                 #pragma unroll
                 for (int ns = 0; ns < 4; ++ns) {
                     ldmatrix_x2(b_frag[ns], &sB_fb[wn * 32 + ns * 8 + (lane & 7)][((lane >> 3) & 1) * 4]);
                 }
                 #pragma unroll
                 for (int ms = 0; ms < 2; ++ms) {
+                    uint32_t a_frag[4];
+                    ldmatrix_x4(a_frag, &sA_fb[wm * 32 + ms * 16 + (lane & 15)][(lane >> 4) * 4]);
                     #pragma unroll
                     for (int ns = 0; ns < 4; ++ns) {
-                        mma_m16n8k16_bf16(acc[ms][ns], a_frag[ms], b_frag[ns], acc[ms][ns]);
+                        mma_m16n8k16_bf16(acc[ms][ns], a_frag, b_frag[ns], acc[ms][ns]);
                     }
                 }
             } else {
                 #pragma unroll
                 for (int ks = 0; ks < 2; ++ks) {
                     const int k_off = ks * 8;
-                    uint32_t a_frag[2][4];
                     uint32_t b_frag[4][2];
-                    #pragma unroll
-                    for (int ms = 0; ms < 2; ++ms) {
-                        ldmatrix_x4(a_frag[ms], &sA_fb[wm * 32 + ms * 16 + (lane & 15)][k_off + (lane >> 4) * 4]);
-                    }
                     #pragma unroll
                     for (int ns = 0; ns < 4; ++ns) {
                         ldmatrix_x2(b_frag[ns], &sB_fb[wn * 32 + ns * 8 + (lane & 7)][k_off + ((lane >> 3) & 1) * 4]);
                     }
                     #pragma unroll
                     for (int ms = 0; ms < 2; ++ms) {
+                        uint32_t a_frag[4];
+                        ldmatrix_x4(a_frag, &sA_fb[wm * 32 + ms * 16 + (lane & 15)][k_off + (lane >> 4) * 4]);
                         #pragma unroll
                         for (int ns = 0; ns < 4; ++ns) {
-                            mma_m16n8k8_tf32(acc[ms][ns], a_frag[ms], b_frag[ns], acc[ms][ns]);
+                            mma_m16n8k8_tf32(acc[ms][ns], a_frag, b_frag[ns], acc[ms][ns]);
                         }
                     }
                 }
@@ -2191,17 +2575,16 @@ __global__ __launch_bounds__(128, 4) void spatial_direct_fwd_tcgen05_kernel(
         for (int ms = 0; ms < 2; ++ms) {
             const int r0 = r_blk + wm * 32 + ms * 16 + g_id;
             const int r1 = r0 + 8;
+            OutT* __restrict__ row0_ptr = (r0 < no) ? (w_slice + static_cast<int64_t>(r0) * ni) : nullptr;
+            OutT* __restrict__ row1_ptr = (r1 < no) ? (w_slice + static_cast<int64_t>(r1) * ni) : nullptr;
             #pragma unroll
             for (int ns = 0; ns < 4; ++ns) {
                 const int c0 = col_block + wn * 32 + ns * 8 + 2 * t_in_g;
-                const int c1 = c0 + 1;
-                if (r0 < no) {
-                    if (c0 < ni) w_slice[static_cast<int64_t>(r0) * ni + c0] = acc[ms][ns][0];
-                    if (c1 < ni) w_slice[static_cast<int64_t>(r0) * ni + c1] = acc[ms][ns][1];
+                if (row0_ptr != nullptr) {
+                    store_out_pair<OutT>(row0_ptr, c0, ni, acc[ms][ns][0], acc[ms][ns][1]);
                 }
-                if (r1 < no) {
-                    if (c0 < ni) w_slice[static_cast<int64_t>(r1) * ni + c0] = acc[ms][ns][2];
-                    if (c1 < ni) w_slice[static_cast<int64_t>(r1) * ni + c1] = acc[ms][ns][3];
+                if (row1_ptr != nullptr) {
+                    store_out_pair<OutT>(row1_ptr, c0, ni, acc[ms][ns][2], acc[ms][ns][3]);
                 }
             }
         }
@@ -2211,11 +2594,11 @@ __global__ __launch_bounds__(128, 4) void spatial_direct_fwd_tcgen05_kernel(
 
 // =============================================================================
 // BACKWARD KERNEL 1A: FP32_EXACT Zero-FP64 Zero-sincosf Zero-Atomic Backward
-// BOUT = 64 (128 threads), LDG.128 prefetch overlapping 4-step recurrence sF,
-// and 8-step recurrence epilogue!
+// BOUT = 64 (128 threads), 0B stack / 0B register spills, compact 32B s_k SMEM,
+// direct dw -> sDW write before sF build, zero SpatialAxisF32& refs!
 // =============================================================================
 
-__global__ __launch_bounds__(128, 6) void spatial_direct_bwd_exact_f32_kernel(
+__global__ __launch_bounds__(128, 4) void spatial_direct_bwd_exact_f32_kernel(
     const float* __restrict__ p,
     const SpatialBwdMeta* __restrict__ meta,
     const float* __restrict__ dw,
@@ -2235,22 +2618,18 @@ __global__ __launch_bounds__(128, 6) void spatial_direct_bwd_exact_f32_kernel(
     const int by = static_cast<int>(blockIdx.y);
     const bool is_stage2 = (by >= split_t);
     const int slice_id = is_stage2 ? (by - split_t) : by;
-    float* __restrict__ grad_p_slice =
-        grad_p_out + static_cast<int64_t>(slice_id) * static_cast<int64_t>(atoms) * 5;
-
     const int tid = static_cast<int>(threadIdx.x);
-    const SpatialAxisF32 ax_out = is_stage2 ? ax_i : ax_o;
-    const SpatialAxisF32 ax_k = is_stage2 ? ax_o : ax_i;
     const int no = ax_o.n;
     const int ni = ax_i.n;
-    const int out_dim = ax_out.n;
-    const int k_dim = ax_k.n;
+    const int out_dim = is_stage2 ? ni : no;
+    const int k_dim = is_stage2 ? no : ni;
     const int num_out_tiles = (out_dim + BOUT - 1) / BOUT;
 
     // Fast deterministic zero-store early exit for rectangular Split-T idle slices.
     if (slice_id >= num_out_tiles) {
         if (tid < BA && (a_base + tid) < atoms) {
-            float* row_out = &grad_p_slice[static_cast<int64_t>(a_base + tid) * 5];
+            float* row_out =
+                &grad_p_out[(static_cast<int64_t>(slice_id) * atoms + (a_base + tid)) * 5];
             if (!is_stage2) {
                 row_out[0] = 0.0f;
                 row_out[1] = 0.0f;
@@ -2267,21 +2646,17 @@ __global__ __launch_bounds__(128, 6) void spatial_direct_bwd_exact_f32_kernel(
     const int tx = tid & 7;
     const bool dw_align16 = ((reinterpret_cast<uintptr_t>(dw) & 15u) == 0u);
 
-    __shared__ SpatialBwdMeta s_meta[BA];
+    __shared__ SpatialKMeta s_k[BA];
     __shared__ float s_amp[BA];
     alignas(16) __shared__ float sF[BA][BK + 1];
     alignas(16) __shared__ float sDW[BOUT][BK + 1];
 
-    load_spatial_bwd_meta_tile_16(meta, s_meta, a_base, atoms, tid, 128);
+    load_spatial_k_meta_tile<BA>(meta, s_k, a_base, atoms, is_stage2, tid);
     if (tid < BA) {
         const int ag = a_base + tid;
         s_amp[tid] = (ag < atoms) ? p[static_cast<int64_t>(ag) * 5] : 0.0f;
     }
     __syncthreads();
-
-    const int a_glob = a_base + ty;
-    const bool valid_a = a_glob < atoms;
-    const SpatialBwdAxisMeta& mo_ty = is_stage2 ? s_meta[ty].i : s_meta[ty].o;
 
     float acc_da = 0.0f, acc_dc = 0.0f, acc_ds = 0.0f;
 
@@ -2290,89 +2665,95 @@ __global__ __launch_bounds__(128, 6) void spatial_direct_bwd_exact_f32_kernel(
         float u[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
         for (int k0 = 0; k0 < k_dim; k0 += BK) {
-            // 1. Issue global dw loads into registers FIRST so L2/DRAM latency overlaps sF compute!
-            float4 dw_v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            float4 dw_v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            float dw_r[8];
+            // 1. Write dw directly into sDW BEFORE sF build (zero live dw_buf regs across sF!).
             if (!is_stage2 && dw_align16) {
                 const int q_vec = tid & 3;
                 const int r_base = tid >> 2;
                 const int cg = k0 + q_vec * 4;
-                if (cg < ni) {
-                    const int rg0 = out_base + r_base;
-                    const int rg1 = rg0 + 32;
-                    if (rg0 < no) {
-                        dw_v0 = *reinterpret_cast<const float4*>(&dw[static_cast<int64_t>(rg0) * ni + cg]);
-                    }
-                    if (rg1 < no) {
-                        dw_v1 = *reinterpret_cast<const float4*>(&dw[static_cast<int64_t>(rg1) * ni + cg]);
-                    }
-                }
+                const int rg0 = out_base + r_base;
+                const float4 v0 = (cg < ni && rg0 < no)
+                                      ? *reinterpret_cast<const float4*>(
+                                            &dw[static_cast<int64_t>(rg0) * ni + cg]
+                                        )
+                                      : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                sDW[r_base][q_vec * 4 + 0] = v0.x;
+                sDW[r_base][q_vec * 4 + 1] = v0.y;
+                sDW[r_base][q_vec * 4 + 2] = v0.z;
+                sDW[r_base][q_vec * 4 + 3] = v0.w;
+
+                const int rg1 = rg0 + 32;
+                const float4 v1 = (cg < ni && rg1 < no)
+                                      ? *reinterpret_cast<const float4*>(
+                                            &dw[static_cast<int64_t>(rg1) * ni + cg]
+                                        )
+                                      : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                sDW[r_base + 32][q_vec * 4 + 0] = v1.x;
+                sDW[r_base + 32][q_vec * 4 + 1] = v1.y;
+                sDW[r_base + 32][q_vec * 4 + 2] = v1.z;
+                sDW[r_base + 32][q_vec * 4 + 3] = v1.w;
             } else if (!is_stage2) {
                 const int c_loc = tid & 15;
                 const int r_init = tid >> 4;
                 const int cg = k0 + c_loc;
+                const float* row_ptr = dw + static_cast<int64_t>(out_base + r_init) * ni + cg;
                 #pragma unroll
                 for (int it = 0; it < 8; ++it) {
                     const int rg = out_base + r_init + it * 8;
-                    dw_r[it] = (rg < no && cg < ni) ? dw[static_cast<int64_t>(rg) * ni + cg] : 0.0f;
+                    sDW[r_init + it * 8][c_loc] =
+                        (rg < no && cg < ni) ? row_ptr[static_cast<int64_t>(it * 8) * ni] : 0.0f;
                 }
             } else {
                 const int c_loc = tid & 63;
                 const int r_init = tid >> 6;
                 const int cg = out_base + c_loc;
+                const float* col_ptr = dw + static_cast<int64_t>(k0 + r_init) * ni + cg;
                 #pragma unroll
                 for (int it = 0; it < 8; ++it) {
                     const int rg = k0 + r_init + it * 2;
-                    dw_r[it] = (rg < no && cg < ni) ? dw[static_cast<int64_t>(rg) * ni + cg] : 0.0f;
+                    sDW[c_loc][r_init + it * 2] =
+                        (rg < no && cg < ni) ? col_ptr[static_cast<int64_t>(it * 2) * ni] : 0.0f;
                 }
             }
 
-            // 2. While dw loads are in flight, 64 threads fill sF[16][16] via 4-step recurrence!
+            // 2. 64 threads fill sF[16][16] via 4-step recurrence (zero SpatialAxisF32& refs!).
             if (tid < 64) {
                 const int al = tid >> 2;
                 const int q = tid & 3;
                 const int k_loc0 = q * 4;
                 const int j_base = k0 + k_loc0;
                 if ((a_base + al) < atoms && j_base < k_dim) {
-                    const SpatialBwdAxisMeta& mk = is_stage2 ? s_meta[al].o : s_meta[al].i;
+                    const SpatialKMeta& mk = s_k[al];
+                    const int k_half_n = is_stage2 ? ax_o.half_n : ax_i.half_n;
+                    const float k_pi_inv_n = is_stage2 ? ax_o.pi_inv_n : ax_i.pi_inv_n;
+                    const float k_dc = is_stage2 ? ax_o.dc_step : ax_i.dc_step;
+                    const float k_ss = is_stage2 ? ax_o.s_step : ax_i.s_step;
+                    const float k_thresh =
+                        is_stage2 ? ax_o.rec_thresh_exact : ax_i.rec_thresh_exact;
                     float sv, cv;
-                    spatial_init_sincos_f32(mk.x_int, mk.x_frac, ax_k, j_base, sv, cv);
-                    #pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        const int j = j_base + k;
-                        sF[al][k_loc0 + k] =
-                            (j < k_dim) ? eval_spatial_site_val_rec_f32(mk, ax_k, j, k, sv) : 0.0f;
-                        if (k < 3) spatial_step_sincos_f32(sv, cv, ax_k.dc_step, ax_k.s_step);
-                    }
+                    spatial_init_sincos_scalar_f32(
+                        mk.x_int, mk.x_frac, k_dim, k_half_n, k_pi_inv_n, j_base, sv, cv
+                    );
+                    sF[al][k_loc0 + 0] = eval_spatial_site_k_rec_f32(
+                        mk, is_stage2, ax_o, ax_i, k_thresh, j_base + 0, mk.N[0], sv
+                    );
+                    spatial_step_sincos_f32(sv, cv, k_dc, k_ss);
+                    sF[al][k_loc0 + 1] = eval_spatial_site_k_rec_f32(
+                        mk, is_stage2, ax_o, ax_i, k_thresh, j_base + 1, mk.N[1], sv
+                    );
+                    spatial_step_sincos_f32(sv, cv, k_dc, k_ss);
+                    sF[al][k_loc0 + 2] = eval_spatial_site_k_rec_f32(
+                        mk, is_stage2, ax_o, ax_i, k_thresh, j_base + 2, mk.N[2], sv
+                    );
+                    spatial_step_sincos_f32(sv, cv, k_dc, k_ss);
+                    sF[al][k_loc0 + 3] = eval_spatial_site_k_rec_f32(
+                        mk, is_stage2, ax_o, ax_i, k_thresh, j_base + 3, mk.N[3], sv
+                    );
                 } else {
-                    #pragma unroll
-                    for (int k = 0; k < 4; ++k) sF[al][k_loc0 + k] = 0.0f;
+                    sF[al][k_loc0 + 0] = 0.0f;
+                    sF[al][k_loc0 + 1] = 0.0f;
+                    sF[al][k_loc0 + 2] = 0.0f;
+                    sF[al][k_loc0 + 3] = 0.0f;
                 }
-            }
-
-            // 3. Commit prefetched dw registers into sDW.
-            if (!is_stage2 && dw_align16) {
-                const int q_vec = tid & 3;
-                const int r_base = tid >> 2;
-                sDW[r_base][q_vec * 4 + 0] = dw_v0.x;
-                sDW[r_base][q_vec * 4 + 1] = dw_v0.y;
-                sDW[r_base][q_vec * 4 + 2] = dw_v0.z;
-                sDW[r_base][q_vec * 4 + 3] = dw_v0.w;
-                sDW[r_base + 32][q_vec * 4 + 0] = dw_v1.x;
-                sDW[r_base + 32][q_vec * 4 + 1] = dw_v1.y;
-                sDW[r_base + 32][q_vec * 4 + 2] = dw_v1.z;
-                sDW[r_base + 32][q_vec * 4 + 3] = dw_v1.w;
-            } else if (!is_stage2) {
-                const int c_loc = tid & 15;
-                const int r_init = tid >> 4;
-                #pragma unroll
-                for (int it = 0; it < 8; ++it) sDW[r_init + it * 8][c_loc] = dw_r[it];
-            } else {
-                const int c_loc = tid & 63;
-                const int r_init = tid >> 6;
-                #pragma unroll
-                for (int it = 0; it < 8; ++it) sDW[c_loc][r_init + it * 2] = dw_r[it];
             }
             __syncthreads();
 
@@ -2388,22 +2769,45 @@ __global__ __launch_bounds__(128, 6) void spatial_direct_bwd_exact_f32_kernel(
             __syncthreads();
         }
 
-        if (valid_a) {
+        const int a_glob = a_base + ty;
+        if (a_glob < atoms) {
             const int j0 = out_base + tx * 8;
             if (j0 < out_dim) {
+                const SpatialBwdAxisMeta& mo_ty = is_stage2 ? meta[a_glob].i : meta[a_glob].o;
+                const float out_thresh =
+                    is_stage2 ? ax_i.rec_thresh_exact : ax_o.rec_thresh_exact;
                 float sv, cv;
-                spatial_init_sincos_f32(mo_ty.x_int, mo_ty.x_frac, ax_out, j0, sv, cv);
-                #pragma unroll
+                spatial_init_sincos_scalar_f32(
+                    mo_ty.x_int,
+                    mo_ty.x_frac,
+                    out_dim,
+                    is_stage2 ? ax_i.half_n : ax_o.half_n,
+                    is_stage2 ? ax_i.pi_inv_n : ax_o.pi_inv_n,
+                    j0,
+                    sv,
+                    cv
+                );
+                #pragma unroll 1
                 for (int q = 0; q < 8; ++q) {
                     const int j = j0 + q;
                     if (j < out_dim) {
+                        const float uq = select_mod8(u, q);
                         float f, dfc, dfs;
-                        eval_spatial_site_bwd_rec_f32(mo_ty, ax_out, j, q & 3, sv, cv, f, dfc, dfs);
-                        if (!is_stage2) acc_da = fmaf(f, u[q], acc_da);
-                        acc_dc = fmaf(dfc, u[q], acc_dc);
-                        acc_ds = fmaf(dfs, u[q], acc_ds);
+                        eval_spatial_site_bwd_rec_f32(
+                            mo_ty, is_stage2, ax_o, ax_i, out_thresh, j, q & 3, sv, cv, f, dfc, dfs
+                        );
+                        if (!is_stage2) acc_da = fmaf(f, uq, acc_da);
+                        acc_dc = fmaf(dfc, uq, acc_dc);
+                        acc_ds = fmaf(dfs, uq, acc_ds);
                     }
-                    if (q < 7) spatial_step_sincos_f32(sv, cv, ax_out.dc_step, ax_out.s_step);
+                    if (q < 7) {
+                        spatial_step_sincos_f32(
+                            sv,
+                            cv,
+                            is_stage2 ? ax_i.dc_step : ax_o.dc_step,
+                            is_stage2 ? ax_i.s_step : ax_o.s_step
+                        );
+                    }
                 }
             }
         }
@@ -2416,8 +2820,9 @@ __global__ __launch_bounds__(128, 6) void spatial_direct_bwd_exact_f32_kernel(
         acc_ds += __shfl_xor_sync(0xffffffffu, acc_ds, offset);
     }
 
-    if (tx == 0 && valid_a) {
-        float* row_out = &grad_p_slice[static_cast<int64_t>(a_glob) * 5];
+    const int a_glob = a_base + ty;
+    if (tx == 0 && a_glob < atoms) {
+        float* row_out = &grad_p_out[(static_cast<int64_t>(slice_id) * atoms + a_glob) * 5];
         const float amp = s_amp[ty];
         if (!is_stage2) {
             row_out[0] = acc_da;
@@ -2607,11 +3012,12 @@ __global__ void spatial_direct_bwd_exact_f64_kernel(
 
 // =============================================================================
 // BACKWARD KERNEL 2: TF32 Tensor Core Zero-FP64 Zero-sincosf Spatial Backward
-// 128 threads (4 warps), BOUT = 64, LDG.128 prefetch overlapping 4-step
-// recurrence sF, and (dc1, dc8) recurrence epilogue!
+// BA = 16 (1x4 warps) or BA = 32 (2x2 warps), BOUT = 64, compact 32B s_k SMEM,
+// direct dw -> sDW write before sF, 8 blocks/SM occupancy, 0B stack / 0B spills!
 // =============================================================================
 
-__global__ __launch_bounds__(128, 6) void spatial_direct_bwd_tf32_kernel(
+template <int BA>
+__global__ __launch_bounds__(128, 8) void spatial_direct_bwd_tf32_kernel(
     const float* __restrict__ p,
     const SpatialBwdMeta* __restrict__ meta,
     const float* __restrict__ dw,
@@ -2621,10 +3027,13 @@ __global__ __launch_bounds__(128, 6) void spatial_direct_bwd_tf32_kernel(
     SpatialAxisF32 ax_i,
     int split_t
 ) {
-    constexpr int BA = 16;
+    static_assert(BA == 16 || BA == 32, "TF32 backward supports BA=16 or BA=32");
     constexpr int BOUT = 64;
     constexpr int BK = 16;
     constexpr int STRIDE = 20;
+    constexpr int WARPS_M = BA / 16;                        // 1 or 2
+    constexpr int WARPS_N = 4 / WARPS_M;                    // 4 or 2
+    constexpr int N_TILES_PER_WARP = (BOUT / WARPS_N) / 8;  // 2 or 4
 
     const int a_base = static_cast<int>(blockIdx.x) * BA;
     if (a_base >= atoms) return;
@@ -2632,21 +3041,17 @@ __global__ __launch_bounds__(128, 6) void spatial_direct_bwd_tf32_kernel(
     const int by = static_cast<int>(blockIdx.y);
     const bool is_stage2 = (by >= split_t);
     const int slice_id = is_stage2 ? (by - split_t) : by;
-    float* __restrict__ grad_p_slice =
-        grad_p_out + static_cast<int64_t>(slice_id) * static_cast<int64_t>(atoms) * 5;
-
     const int tid = static_cast<int>(threadIdx.x);
-    const SpatialAxisF32 ax_out = is_stage2 ? ax_i : ax_o;
-    const SpatialAxisF32 ax_k = is_stage2 ? ax_o : ax_i;
     const int no = ax_o.n;
     const int ni = ax_i.n;
-    const int out_dim = ax_out.n;
-    const int k_dim = ax_k.n;
+    const int out_dim = is_stage2 ? ni : no;
+    const int k_dim = is_stage2 ? no : ni;
     const int num_out_tiles = (out_dim + BOUT - 1) / BOUT;
 
     if (slice_id >= num_out_tiles) {
         if (tid < BA && (a_base + tid) < atoms) {
-            float* row_out = &grad_p_slice[static_cast<int64_t>(a_base + tid) * 5];
+            float* row_out =
+                &grad_p_out[(static_cast<int64_t>(slice_id) * atoms + (a_base + tid)) * 5];
             if (!is_stage2) {
                 row_out[0] = 0.0f;
                 row_out[1] = 0.0f;
@@ -2659,146 +3064,153 @@ __global__ __launch_bounds__(128, 6) void spatial_direct_bwd_tf32_kernel(
         return;
     }
 
-    const int warp_id = tid >> 5;
-    const int lane = tid & 31;
-    const int g_id = lane >> 2;
-    const int t_in_g = lane & 3;
-    const bool dw_align16 = ((reinterpret_cast<uintptr_t>(dw) & 15u) == 0u);
-
-    __shared__ SpatialBwdMeta s_meta[BA];
+    __shared__ SpatialKMeta s_k[BA];
     __shared__ float s_amp[BA];
     alignas(16) __shared__ uint32_t sF[BA][STRIDE];
     alignas(16) __shared__ uint32_t sDW[BOUT][STRIDE];
-    __shared__ float s_red[4][BA][3];
+    __shared__ float s_red[WARPS_N][BA][3];
 
-    load_spatial_bwd_meta_tile_16(meta, s_meta, a_base, atoms, tid, 128);
+    load_spatial_k_meta_tile<BA>(meta, s_k, a_base, atoms, is_stage2, tid);
     if (tid < BA) {
         const int ag = a_base + tid;
         s_amp[tid] = (ag < atoms) ? p[static_cast<int64_t>(ag) * 5] : 0.0f;
     }
     __syncthreads();
 
-    const int a0_loc = g_id;
-    const int a1_loc = g_id + 8;
-    const bool valid_a0 = (a_base + a0_loc) < atoms;
-    const bool valid_a1 = (a_base + a1_loc) < atoms;
-
-    float da0 = 0.0f, dc0 = 0.0f, ds0 = 0.0f;
-    float da1 = 0.0f, dc1 = 0.0f, ds1 = 0.0f;
+    const bool dw_align16 = ((reinterpret_cast<uintptr_t>(dw) & 15u) == 0u);
 
     for (int tile_idx = slice_id; tile_idx < num_out_tiles; tile_idx += split_t) {
         const int out_base = tile_idx * BOUT;
-        float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+        float acc[N_TILES_PER_WARP][4];
+        #pragma unroll
+        for (int ns = 0; ns < N_TILES_PER_WARP; ++ns) {
+            acc[ns][0] = 0.0f; acc[ns][1] = 0.0f;
+            acc[ns][2] = 0.0f; acc[ns][3] = 0.0f;
+        }
 
         for (int k0 = 0; k0 < k_dim; k0 += BK) {
-            // 1. Issue global dw loads into registers FIRST to hide L2/DRAM latency behind sF!
-            float4 dw_v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            float4 dw_v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            float dw_r[8];
+            // 1. Write dw directly into sDW BEFORE sF build (zero live dw_buf regs across sF!).
             if (!is_stage2 && dw_align16) {
                 const int q_vec = tid & 3;
                 const int r_base = tid >> 2;
                 const int cg = k0 + q_vec * 4;
-                if (cg < ni) {
-                    const int rg0 = out_base + r_base;
-                    const int rg1 = rg0 + 32;
-                    if (rg0 < no) {
-                        dw_v0 = *reinterpret_cast<const float4*>(&dw[static_cast<int64_t>(rg0) * ni + cg]);
-                    }
-                    if (rg1 < no) {
-                        dw_v1 = *reinterpret_cast<const float4*>(&dw[static_cast<int64_t>(rg1) * ni + cg]);
-                    }
-                }
+                const int rg0 = out_base + r_base;
+                const float4 v0 = (cg < ni && rg0 < no)
+                                      ? *reinterpret_cast<const float4*>(
+                                            &dw[static_cast<int64_t>(rg0) * ni + cg]
+                                        )
+                                      : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                sDW[r_base][q_vec * 4 + 0] = tf32_from_float(v0.x);
+                sDW[r_base][q_vec * 4 + 1] = tf32_from_float(v0.y);
+                sDW[r_base][q_vec * 4 + 2] = tf32_from_float(v0.z);
+                sDW[r_base][q_vec * 4 + 3] = tf32_from_float(v0.w);
+
+                const int rg1 = rg0 + 32;
+                const float4 v1 = (cg < ni && rg1 < no)
+                                      ? *reinterpret_cast<const float4*>(
+                                            &dw[static_cast<int64_t>(rg1) * ni + cg]
+                                        )
+                                      : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                sDW[r_base + 32][q_vec * 4 + 0] = tf32_from_float(v1.x);
+                sDW[r_base + 32][q_vec * 4 + 1] = tf32_from_float(v1.y);
+                sDW[r_base + 32][q_vec * 4 + 2] = tf32_from_float(v1.z);
+                sDW[r_base + 32][q_vec * 4 + 3] = tf32_from_float(v1.w);
             } else if (!is_stage2) {
                 const int c_loc = tid & 15;
                 const int r_init = tid >> 4;
                 const int cg = k0 + c_loc;
+                const float* row_ptr = dw + static_cast<int64_t>(out_base + r_init) * ni + cg;
                 #pragma unroll
                 for (int it = 0; it < 8; ++it) {
                     const int rg = out_base + r_init + it * 8;
-                    dw_r[it] = (rg < no && cg < ni) ? dw[static_cast<int64_t>(rg) * ni + cg] : 0.0f;
+                    const float v =
+                        (rg < no && cg < ni) ? row_ptr[static_cast<int64_t>(it * 8) * ni] : 0.0f;
+                    sDW[r_init + it * 8][c_loc] = tf32_from_float(v);
                 }
             } else {
                 const int c_loc = tid & 63;
                 const int r_init = tid >> 6;
                 const int cg = out_base + c_loc;
+                const float* col_ptr = dw + static_cast<int64_t>(k0 + r_init) * ni + cg;
                 #pragma unroll
                 for (int it = 0; it < 8; ++it) {
                     const int rg = k0 + r_init + it * 2;
-                    dw_r[it] = (rg < no && cg < ni) ? dw[static_cast<int64_t>(rg) * ni + cg] : 0.0f;
+                    const float v =
+                        (rg < no && cg < ni) ? col_ptr[static_cast<int64_t>(it * 2) * ni] : 0.0f;
+                    sDW[c_loc][r_init + it * 2] = tf32_from_float(v);
                 }
             }
 
-            // 2. 64 threads fill sF[16][16] via 4-step recurrence while dw is in flight!
-            if (tid < 64) {
+            // 2. Fill sF[BA][16] via 4-step recurrence (128/128 threads active for BA=32!).
+            if (tid < BA * 4) {
                 const int al = tid >> 2;
                 const int q = tid & 3;
                 const int k_loc0 = q * 4;
                 const int j_base = k0 + k_loc0;
                 if ((a_base + al) < atoms && j_base < k_dim) {
-                    const SpatialBwdAxisMeta& mk = is_stage2 ? s_meta[al].o : s_meta[al].i;
+                    const SpatialKMeta& mk = s_k[al];
+                    const int k_half_n = is_stage2 ? ax_o.half_n : ax_i.half_n;
+                    const float k_pi_inv_n = is_stage2 ? ax_o.pi_inv_n : ax_i.pi_inv_n;
+                    const float k_dc = is_stage2 ? ax_o.dc_step : ax_i.dc_step;
+                    const float k_ss = is_stage2 ? ax_o.s_step : ax_i.s_step;
+                    const float k_thresh =
+                        is_stage2 ? ax_o.rec_thresh_low : ax_i.rec_thresh_low;
                     float sv, cv;
-                    spatial_init_sincos_f32(mk.x_int, mk.x_frac, ax_k, j_base, sv, cv);
-                    #pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        const int j = j_base + k;
-                        const float v = (j < k_dim)
-                                            ? eval_spatial_site_val_rec_f32(mk, ax_k, j, k, sv)
-                                            : 0.0f;
-                        sF[al][k_loc0 + k] = tf32_from_float(v);
-                        if (k < 3) spatial_step_sincos_f32(sv, cv, ax_k.dc_step, ax_k.s_step);
-                    }
+                    spatial_init_sincos_scalar_f32(
+                        mk.x_int, mk.x_frac, k_dim, k_half_n, k_pi_inv_n, j_base, sv, cv
+                    );
+                    sF[al][k_loc0 + 0] = tf32_from_float(eval_spatial_site_k_rec_f32(
+                        mk, is_stage2, ax_o, ax_i, k_thresh, j_base + 0, mk.N[0], sv
+                    ));
+                    spatial_step_sincos_f32(sv, cv, k_dc, k_ss);
+                    sF[al][k_loc0 + 1] = tf32_from_float(eval_spatial_site_k_rec_f32(
+                        mk, is_stage2, ax_o, ax_i, k_thresh, j_base + 1, mk.N[1], sv
+                    ));
+                    spatial_step_sincos_f32(sv, cv, k_dc, k_ss);
+                    sF[al][k_loc0 + 2] = tf32_from_float(eval_spatial_site_k_rec_f32(
+                        mk, is_stage2, ax_o, ax_i, k_thresh, j_base + 2, mk.N[2], sv
+                    ));
+                    spatial_step_sincos_f32(sv, cv, k_dc, k_ss);
+                    sF[al][k_loc0 + 3] = tf32_from_float(eval_spatial_site_k_rec_f32(
+                        mk, is_stage2, ax_o, ax_i, k_thresh, j_base + 3, mk.N[3], sv
+                    ));
                 } else {
-                    #pragma unroll
-                    for (int k = 0; k < 4; ++k) sF[al][k_loc0 + k] = 0u;
+                    sF[al][k_loc0 + 0] = 0u;
+                    sF[al][k_loc0 + 1] = 0u;
+                    sF[al][k_loc0 + 2] = 0u;
+                    sF[al][k_loc0 + 3] = 0u;
                 }
-            }
-
-            // 3. Convert & commit prefetched dw into sDW.
-            if (!is_stage2 && dw_align16) {
-                const int q_vec = tid & 3;
-                const int r_base = tid >> 2;
-                sDW[r_base][q_vec * 4 + 0] = tf32_from_float(dw_v0.x);
-                sDW[r_base][q_vec * 4 + 1] = tf32_from_float(dw_v0.y);
-                sDW[r_base][q_vec * 4 + 2] = tf32_from_float(dw_v0.z);
-                sDW[r_base][q_vec * 4 + 3] = tf32_from_float(dw_v0.w);
-                sDW[r_base + 32][q_vec * 4 + 0] = tf32_from_float(dw_v1.x);
-                sDW[r_base + 32][q_vec * 4 + 1] = tf32_from_float(dw_v1.y);
-                sDW[r_base + 32][q_vec * 4 + 2] = tf32_from_float(dw_v1.z);
-                sDW[r_base + 32][q_vec * 4 + 3] = tf32_from_float(dw_v1.w);
-            } else if (!is_stage2) {
-                const int c_loc = tid & 15;
-                const int r_init = tid >> 4;
-                #pragma unroll
-                for (int it = 0; it < 8; ++it) sDW[r_init + it * 8][c_loc] = tf32_from_float(dw_r[it]);
-            } else {
-                const int c_loc = tid & 63;
-                const int r_init = tid >> 6;
-                #pragma unroll
-                for (int it = 0; it < 8; ++it) sDW[c_loc][r_init + it * 2] = tf32_from_float(dw_r[it]);
             }
             __syncthreads();
 
+            const int warp_id = tid >> 5;
+            const int lane = tid & 31;
+            const int a_warp_base = (warp_id / WARPS_N) * 16;
+            const int out_warp_base = (warp_id % WARPS_N) * (BOUT / WARPS_N);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
                 const int k_off = ks * 8;
                 uint32_t a_frag[4];
-                ldmatrix_x4(a_frag, &sF[lane & 15][k_off + (lane >> 4) * 4]);
+                ldmatrix_x4(a_frag, &sF[a_warp_base + (lane & 15)][k_off + (lane >> 4) * 4]);
                 #pragma unroll
-                for (int ns = 0; ns < 2; ++ns) {
+                for (int ns = 0; ns < N_TILES_PER_WARP; ++ns) {
                     uint32_t b_frag[2];
                     ldmatrix_x2(
                         b_frag,
-                        &sDW[warp_id * 16 + ns * 8 + (lane & 7)][k_off + ((lane >> 3) & 1) * 4]
+                        &sDW[out_warp_base + ns * 8 + (lane & 7)][k_off + ((lane >> 3) & 1) * 4]
                     );
                     mma_m16n8k8_tf32(acc[ns], a_frag, b_frag, acc[ns]);
                 }
             }
 #else
+            const int g_id = lane >> 2;
+            const int t_in_g = lane & 3;
+            const int a0_loc = a_warp_base + g_id;
+            const int a1_loc = a_warp_base + g_id + 8;
             #pragma unroll
-            for (int ns = 0; ns < 2; ++ns) {
-                const int c0 = warp_id * 16 + ns * 8 + 2 * t_in_g;
+            for (int ns = 0; ns < N_TILES_PER_WARP; ++ns) {
+                const int c0 = out_warp_base + ns * 8 + 2 * t_in_g;
                 const int c1 = c0 + 1;
                 for (int k = 0; k < BK; ++k) {
                     const float fa0 = __uint_as_float(sF[a0_loc][k]);
@@ -2815,52 +3227,100 @@ __global__ __launch_bounds__(128, 6) void spatial_direct_bwd_tf32_kernel(
             __syncthreads();
         }
 
-        const int j0 = out_base + warp_id * 16 + 2 * t_in_g;
-        if (valid_a0) {
-            const SpatialBwdAxisMeta& mo0 = is_stage2 ? s_meta[a0_loc].i : s_meta[a0_loc].o;
-            reduce_spatial_atom_pair_f32(
-                mo0, ax_out, j0, is_stage2,
-                acc[0][0], acc[0][1], acc[1][0], acc[1][1], da0, dc0, ds0
-            );
-        }
-        if (valid_a1) {
-            const SpatialBwdAxisMeta& mo1 = is_stage2 ? s_meta[a1_loc].i : s_meta[a1_loc].o;
-            reduce_spatial_atom_pair_f32(
-                mo1, ax_out, j0, is_stage2,
-                acc[0][2], acc[0][3], acc[1][2], acc[1][3], da1, dc1, ds1
-            );
-        }
-    }
+        const int warp_id = tid >> 5;
+        const int lane = tid & 31;
+        const int g_id = lane >> 2;
+        const int t_in_g = lane & 3;
+        const int a_warp_base = (warp_id / WARPS_N) * 16;
+        const int wn = warp_id % WARPS_N;
+        const int out_warp_base = wn * (BOUT / WARPS_N);
+        const int a0_loc = a_warp_base + g_id;
+        const int a0_glob = a_base + a0_loc;
+        const int j0 = out_base + out_warp_base + 2 * t_in_g;
+        const float out_thresh = is_stage2 ? ax_i.rec_thresh_exact : ax_o.rec_thresh_exact;
 
-    #pragma unroll
-    for (int offset = 2; offset >= 1; offset >>= 1) {
-        if (!is_stage2) {
-            da0 += __shfl_xor_sync(0xffffffffu, da0, offset);
-            da1 += __shfl_xor_sync(0xffffffffu, da1, offset);
+        {
+            float da = 0.0f, dc = 0.0f, ds = 0.0f;
+            if (a0_glob < atoms) {
+                float u_e[N_TILES_PER_WARP], u_o[N_TILES_PER_WARP];
+                #pragma unroll
+                for (int ns = 0; ns < N_TILES_PER_WARP; ++ns) {
+                    u_e[ns] = acc[ns][0];
+                    u_o[ns] = acc[ns][1];
+                }
+                const SpatialBwdAxisMeta& mo0 = is_stage2 ? meta[a0_glob].i : meta[a0_glob].o;
+                reduce_spatial_atom_tiles_f32<N_TILES_PER_WARP>(
+                    mo0, is_stage2, ax_o, ax_i, out_thresh, j0, u_e, u_o, da, dc, ds
+                );
+            }
+            #pragma unroll
+            for (int offset = 2; offset >= 1; offset >>= 1) {
+                if (!is_stage2) da += __shfl_xor_sync(0xffffffffu, da, offset);
+                dc += __shfl_xor_sync(0xffffffffu, dc, offset);
+                ds += __shfl_xor_sync(0xffffffffu, ds, offset);
+            }
+            if (t_in_g == 0) {
+                if (tile_idx == slice_id) {
+                    if (!is_stage2) s_red[wn][a0_loc][0] = da;
+                    s_red[wn][a0_loc][1] = dc;
+                    s_red[wn][a0_loc][2] = ds;
+                } else {
+                    if (!is_stage2) s_red[wn][a0_loc][0] += da;
+                    s_red[wn][a0_loc][1] += dc;
+                    s_red[wn][a0_loc][2] += ds;
+                }
+            }
         }
-        dc0 += __shfl_xor_sync(0xffffffffu, dc0, offset);
-        ds0 += __shfl_xor_sync(0xffffffffu, ds0, offset);
-        dc1 += __shfl_xor_sync(0xffffffffu, dc1, offset);
-        ds1 += __shfl_xor_sync(0xffffffffu, ds1, offset);
-    }
-
-    if (t_in_g == 0) {
-        s_red[warp_id][a0_loc][0] = da0;
-        s_red[warp_id][a0_loc][1] = dc0;
-        s_red[warp_id][a0_loc][2] = ds0;
-        s_red[warp_id][a1_loc][0] = da1;
-        s_red[warp_id][a1_loc][1] = dc1;
-        s_red[warp_id][a1_loc][2] = ds1;
+        {
+            float da = 0.0f, dc = 0.0f, ds = 0.0f;
+            const int a1_glob = a0_glob + 8;
+            if (a1_glob < atoms) {
+                float u_e[N_TILES_PER_WARP], u_o[N_TILES_PER_WARP];
+                #pragma unroll
+                for (int ns = 0; ns < N_TILES_PER_WARP; ++ns) {
+                    u_e[ns] = acc[ns][2];
+                    u_o[ns] = acc[ns][3];
+                }
+                const SpatialBwdAxisMeta& mo1 = is_stage2 ? meta[a1_glob].i : meta[a1_glob].o;
+                reduce_spatial_atom_tiles_f32<N_TILES_PER_WARP>(
+                    mo1, is_stage2, ax_o, ax_i, out_thresh, j0, u_e, u_o, da, dc, ds
+                );
+            }
+            #pragma unroll
+            for (int offset = 2; offset >= 1; offset >>= 1) {
+                if (!is_stage2) da += __shfl_xor_sync(0xffffffffu, da, offset);
+                dc += __shfl_xor_sync(0xffffffffu, dc, offset);
+                ds += __shfl_xor_sync(0xffffffffu, ds, offset);
+            }
+            if (t_in_g == 0) {
+                const int a1_loc = a0_loc + 8;
+                if (tile_idx == slice_id) {
+                    if (!is_stage2) s_red[wn][a1_loc][0] = da;
+                    s_red[wn][a1_loc][1] = dc;
+                    s_red[wn][a1_loc][2] = ds;
+                } else {
+                    if (!is_stage2) s_red[wn][a1_loc][0] += da;
+                    s_red[wn][a1_loc][1] += dc;
+                    s_red[wn][a1_loc][2] += ds;
+                }
+            }
+        }
     }
     __syncthreads();
 
     if (tid < BA && (a_base + tid) < atoms) {
         const float amp = s_amp[tid];
-        float* row_out = &grad_p_slice[static_cast<int64_t>(a_base + tid) * 5];
-        const float sum_dc = s_red[0][tid][1] + s_red[1][tid][1] + s_red[2][tid][1] + s_red[3][tid][1];
-        const float sum_ds = s_red[0][tid][2] + s_red[1][tid][2] + s_red[2][tid][2] + s_red[3][tid][2];
+        float* row_out =
+            &grad_p_out[(static_cast<int64_t>(slice_id) * atoms + (a_base + tid)) * 5];
+        float sum_da = 0.0f, sum_dc = 0.0f, sum_ds = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < WARPS_N; ++w) {
+            if (!is_stage2) sum_da += s_red[w][tid][0];
+            sum_dc += s_red[w][tid][1];
+            sum_ds += s_red[w][tid][2];
+        }
         if (!is_stage2) {
-            row_out[0] = s_red[0][tid][0] + s_red[1][tid][0] + s_red[2][tid][0] + s_red[3][tid][0];
+            row_out[0] = sum_da;
             row_out[1] = amp * sum_dc;
             row_out[2] = amp * sum_ds;
         } else {
@@ -2872,24 +3332,28 @@ __global__ __launch_bounds__(128, 6) void spatial_direct_bwd_tf32_kernel(
 
 // =============================================================================
 // BACKWARD KERNEL 3: BF16 Tensor Core Zero-FP64 Zero-sincosf Spatial Backward
-// 128 threads (4 warps), BOUT = 64, LDG.128 prefetch overlapping 4-step
-// recurrence sF, and (dc1, dc8) recurrence epilogue!
+// BA = 16 (1x4 warps) or BA = 32 (2x2 warps), native DwT = __nv_bfloat16
+// direct LDG.64->STS.64 zero-cvt loads before sF, 8 blocks/SM, 0B stack/spills!
 // =============================================================================
 
-__global__ __launch_bounds__(128, 6) void spatial_direct_bwd_bf16_kernel(
+template <int BA, typename DwT>
+__global__ __launch_bounds__(128, 8) void spatial_direct_bwd_bf16_kernel(
     const float* __restrict__ p,
     const SpatialBwdMeta* __restrict__ meta,
-    const float* __restrict__ dw,
+    const DwT* __restrict__ dw,
     float* __restrict__ grad_p_out,
     int atoms,
     SpatialAxisF32 ax_o,
     SpatialAxisF32 ax_i,
     int split_t
 ) {
-    constexpr int BA = 16;
+    static_assert(BA == 16 || BA == 32, "BF16 backward supports BA=16 or BA=32");
     constexpr int BOUT = 64;
     constexpr int BK = 16;
     constexpr int STRIDE = 12;
+    constexpr int WARPS_M = BA / 16;                        // 1 or 2
+    constexpr int WARPS_N = 4 / WARPS_M;                    // 4 or 2
+    constexpr int N_TILES_PER_WARP = (BOUT / WARPS_N) / 8;  // 2 or 4
 
     const int a_base = static_cast<int>(blockIdx.x) * BA;
     if (a_base >= atoms) return;
@@ -2897,21 +3361,17 @@ __global__ __launch_bounds__(128, 6) void spatial_direct_bwd_bf16_kernel(
     const int by = static_cast<int>(blockIdx.y);
     const bool is_stage2 = (by >= split_t);
     const int slice_id = is_stage2 ? (by - split_t) : by;
-    float* __restrict__ grad_p_slice =
-        grad_p_out + static_cast<int64_t>(slice_id) * static_cast<int64_t>(atoms) * 5;
-
     const int tid = static_cast<int>(threadIdx.x);
-    const SpatialAxisF32 ax_out = is_stage2 ? ax_i : ax_o;
-    const SpatialAxisF32 ax_k = is_stage2 ? ax_o : ax_i;
     const int no = ax_o.n;
     const int ni = ax_i.n;
-    const int out_dim = ax_out.n;
-    const int k_dim = ax_k.n;
+    const int out_dim = is_stage2 ? ni : no;
+    const int k_dim = is_stage2 ? no : ni;
     const int num_out_tiles = (out_dim + BOUT - 1) / BOUT;
 
     if (slice_id >= num_out_tiles) {
         if (tid < BA && (a_base + tid) < atoms) {
-            float* row_out = &grad_p_slice[static_cast<int64_t>(a_base + tid) * 5];
+            float* row_out =
+                &grad_p_out[(static_cast<int64_t>(slice_id) * atoms + (a_base + tid)) * 5];
             if (!is_stage2) {
                 row_out[0] = 0.0f;
                 row_out[1] = 0.0f;
@@ -2924,154 +3384,212 @@ __global__ __launch_bounds__(128, 6) void spatial_direct_bwd_bf16_kernel(
         return;
     }
 
-    const int warp_id = tid >> 5;
-    const int lane = tid & 31;
-    const int g_id = lane >> 2;
-    const int t_in_g = lane & 3;
-    const bool dw_align16 = ((reinterpret_cast<uintptr_t>(dw) & 15u) == 0u);
-
-    __shared__ SpatialBwdMeta s_meta[BA];
+    __shared__ SpatialKMeta s_k[BA];
     __shared__ float s_amp[BA];
     alignas(16) __shared__ uint32_t sF[BA][STRIDE];
     alignas(16) __shared__ uint32_t sDW[BOUT][STRIDE];
-    __shared__ float s_red[4][BA][3];
+    __shared__ float s_red[WARPS_N][BA][3];
 
-    load_spatial_bwd_meta_tile_16(meta, s_meta, a_base, atoms, tid, 128);
+    load_spatial_k_meta_tile<BA>(meta, s_k, a_base, atoms, is_stage2, tid);
     if (tid < BA) {
         const int ag = a_base + tid;
         s_amp[tid] = (ag < atoms) ? p[static_cast<int64_t>(ag) * 5] : 0.0f;
     }
     __syncthreads();
 
-    const int a0_loc = g_id;
-    const int a1_loc = g_id + 8;
-    const bool valid_a0 = (a_base + a0_loc) < atoms;
-    const bool valid_a1 = (a_base + a1_loc) < atoms;
-
-    float da0 = 0.0f, dc0 = 0.0f, ds0 = 0.0f;
-    float da1 = 0.0f, dc1 = 0.0f, ds1 = 0.0f;
+    const bool dw_aligned = std::is_same_v<DwT, __nv_bfloat16>
+                                ? ((reinterpret_cast<uintptr_t>(dw) & 7u) == 0u)
+                                : ((reinterpret_cast<uintptr_t>(dw) & 15u) == 0u);
 
     for (int tile_idx = slice_id; tile_idx < num_out_tiles; tile_idx += split_t) {
         const int out_base = tile_idx * BOUT;
-        float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+        float acc[N_TILES_PER_WARP][4];
+        #pragma unroll
+        for (int ns = 0; ns < N_TILES_PER_WARP; ++ns) {
+            acc[ns][0] = 0.0f; acc[ns][1] = 0.0f;
+            acc[ns][2] = 0.0f; acc[ns][3] = 0.0f;
+        }
 
         for (int k0 = 0; k0 < k_dim; k0 += BK) {
-            // 1. Prefetch dw into registers FIRST so L2/DRAM latency hides behind sF compute!
-            float4 dw_v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            float4 dw_v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            float dw_r0[4], dw_r1[4];
-            if (!is_stage2 && dw_align16) {
-                const int q_vec = tid & 3;
-                const int r_base = tid >> 2;
-                const int cg = k0 + q_vec * 4;
-                if (cg < ni) {
+            // 1. Write dw directly into sDW BEFORE sF build (zero live dw_buf regs across sF!).
+            if constexpr (std::is_same_v<DwT, __nv_bfloat16>) {
+                if (!is_stage2 && dw_aligned) {
+                    const int q_vec = tid & 3;
+                    const int r_base = tid >> 2;
+                    const int cg = k0 + q_vec * 4;
                     const int rg0 = out_base + r_base;
+                    const uint2 u0 = (cg < ni && rg0 < no)
+                                         ? *reinterpret_cast<const uint2*>(
+                                               &dw[static_cast<int64_t>(rg0) * ni + cg]
+                                           )
+                                         : make_uint2(0u, 0u);
                     const int rg1 = rg0 + 32;
-                    if (rg0 < no) {
-                        dw_v0 = *reinterpret_cast<const float4*>(&dw[static_cast<int64_t>(rg0) * ni + cg]);
+                    const uint2 u1 = (cg < ni && rg1 < no)
+                                         ? *reinterpret_cast<const uint2*>(
+                                               &dw[static_cast<int64_t>(rg1) * ni + cg]
+                                           )
+                                         : make_uint2(0u, 0u);
+                    *reinterpret_cast<uint2*>(&sDW[r_base][q_vec * 2]) = u0;
+                    *reinterpret_cast<uint2*>(&sDW[r_base + 32][q_vec * 2]) = u1;
+                } else if (!is_stage2) {
+                    const int p_idx = tid & 7;
+                    const int r_init = tid >> 3;
+                    const int cg0 = k0 + 2 * p_idx;
+                    const DwT* row_ptr = dw + static_cast<int64_t>(out_base + r_init) * ni + cg0;
+                    #pragma unroll
+                    for (int it = 0; it < 4; ++it) {
+                        const int rg = out_base + r_init + it * 16;
+                        uint32_t packed = 0u;
+                        if (rg < no && cg0 < ni) {
+                            const DwT* rp = row_ptr + static_cast<int64_t>(it * 16) * ni;
+                            const uint16_t b0 = bf16_raw_u16(rp[0]);
+                            const uint16_t b1 = (cg0 + 1 < ni) ? bf16_raw_u16(rp[1]) : 0u;
+                            packed = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+                        }
+                        sDW[r_init + it * 16][p_idx] = packed;
                     }
-                    if (rg1 < no) {
-                        dw_v1 = *reinterpret_cast<const float4*>(&dw[static_cast<int64_t>(rg1) * ni + cg]);
+                } else {
+                    const int c_loc = tid & 63;
+                    const int p_init = tid >> 6;
+                    const int cg = out_base + c_loc;
+                    const DwT* col_ptr = dw + static_cast<int64_t>(k0 + 2 * p_init) * ni + cg;
+                    #pragma unroll
+                    for (int it = 0; it < 4; ++it) {
+                        const int p_idx = p_init + it * 2;
+                        const int rg0 = k0 + 2 * p_idx;
+                        uint32_t packed = 0u;
+                        if (rg0 < no && cg < ni) {
+                            const uint16_t b0 = bf16_raw_u16(col_ptr[0]);
+                            const uint16_t b1 = bf16_raw_u16(col_ptr[ni]);
+                            packed = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+                        }
+                        sDW[c_loc][p_idx] = packed;
+                        col_ptr += static_cast<int64_t>(4) * ni;
                     }
-                }
-            } else if (!is_stage2) {
-                const int p_idx = tid & 7;
-                const int r_init = tid >> 3;
-                const int cg0 = k0 + 2 * p_idx;
-                const int cg1 = cg0 + 1;
-                #pragma unroll
-                for (int it = 0; it < 4; ++it) {
-                    const int rg = out_base + r_init + it * 16;
-                    dw_r0[it] = (rg < no && cg0 < ni) ? dw[static_cast<int64_t>(rg) * ni + cg0] : 0.0f;
-                    dw_r1[it] = (rg < no && cg1 < ni) ? dw[static_cast<int64_t>(rg) * ni + cg1] : 0.0f;
                 }
             } else {
-                const int c_loc = tid & 63;
-                const int p_init = tid >> 6;
-                const int cg = out_base + c_loc;
-                #pragma unroll
-                for (int it = 0; it < 4; ++it) {
-                    const int p_idx = p_init + it * 2;
-                    const int rg0 = k0 + 2 * p_idx;
-                    const int rg1 = rg0 + 1;
-                    dw_r0[it] = (rg0 < no && cg < ni) ? dw[static_cast<int64_t>(rg0) * ni + cg] : 0.0f;
-                    dw_r1[it] = (rg1 < no && cg < ni) ? dw[static_cast<int64_t>(rg1) * ni + cg] : 0.0f;
+                if (!is_stage2 && dw_aligned) {
+                    const int q_vec = tid & 3;
+                    const int r_base = tid >> 2;
+                    const int cg = k0 + q_vec * 4;
+                    const int rg0 = out_base + r_base;
+                    const float4 v0 = (cg < ni && rg0 < no)
+                                          ? *reinterpret_cast<const float4*>(
+                                                &dw[static_cast<int64_t>(rg0) * ni + cg]
+                                            )
+                                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    *reinterpret_cast<uint2*>(&sDW[r_base][q_vec * 2]) =
+                        make_uint2(pack_bf16x2(v0.x, v0.y), pack_bf16x2(v0.z, v0.w));
+
+                    const int rg1 = rg0 + 32;
+                    const float4 v1 = (cg < ni && rg1 < no)
+                                          ? *reinterpret_cast<const float4*>(
+                                                &dw[static_cast<int64_t>(rg1) * ni + cg]
+                                            )
+                                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    *reinterpret_cast<uint2*>(&sDW[r_base + 32][q_vec * 2]) =
+                        make_uint2(pack_bf16x2(v1.x, v1.y), pack_bf16x2(v1.z, v1.w));
+                } else if (!is_stage2) {
+                    const int p_idx = tid & 7;
+                    const int r_init = tid >> 3;
+                    const int cg0 = k0 + 2 * p_idx;
+                    const float* row_ptr = dw + static_cast<int64_t>(out_base + r_init) * ni + cg0;
+                    #pragma unroll
+                    for (int it = 0; it < 4; ++it) {
+                        const int rg = out_base + r_init + it * 16;
+                        float d0 = 0.0f, d1 = 0.0f;
+                        if (rg < no && cg0 < ni) {
+                            const float* rp = row_ptr + static_cast<int64_t>(it * 16) * ni;
+                            d0 = rp[0];
+                            d1 = (cg0 + 1 < ni) ? rp[1] : 0.0f;
+                        }
+                        sDW[r_init + it * 16][p_idx] = pack_bf16x2(d0, d1);
+                    }
+                } else {
+                    const int c_loc = tid & 63;
+                    const int p_init = tid >> 6;
+                    const int cg = out_base + c_loc;
+                    const float* col_ptr = dw + static_cast<int64_t>(k0 + 2 * p_init) * ni + cg;
+                    #pragma unroll
+                    for (int it = 0; it < 4; ++it) {
+                        const int p_idx = p_init + it * 2;
+                        const int rg0 = k0 + 2 * p_idx;
+                        float d0 = 0.0f, d1 = 0.0f;
+                        if (rg0 < no && cg < ni) {
+                            d0 = col_ptr[0];
+                            d1 = col_ptr[ni];
+                        }
+                        sDW[c_loc][p_idx] = pack_bf16x2(d0, d1);
+                        col_ptr += static_cast<int64_t>(4) * ni;
+                    }
                 }
             }
 
-            // 2. 64 threads fill sF[16][8] via 4-step recurrence while dw is in flight!
-            if (tid < 64) {
+            // 2. Fill sF[BA][8] via 4-step recurrence (128/128 threads active for BA=32!).
+            if (tid < BA * 4) {
                 const int al = tid >> 2;
                 const int q = tid & 3;
                 const int j_base = k0 + q * 4;
                 if ((a_base + al) < atoms && j_base < k_dim) {
-                    const SpatialBwdAxisMeta& mk = is_stage2 ? s_meta[al].o : s_meta[al].i;
+                    const SpatialKMeta& mk = s_k[al];
+                    const int k_half_n = is_stage2 ? ax_o.half_n : ax_i.half_n;
+                    const float k_pi_inv_n = is_stage2 ? ax_o.pi_inv_n : ax_i.pi_inv_n;
+                    const float k_dc = is_stage2 ? ax_o.dc_step : ax_i.dc_step;
+                    const float k_ss = is_stage2 ? ax_o.s_step : ax_i.s_step;
+                    const float k_thresh =
+                        is_stage2 ? ax_o.rec_thresh_low : ax_i.rec_thresh_low;
                     float sv, cv;
-                    spatial_init_sincos_f32(mk.x_int, mk.x_frac, ax_k, j_base, sv, cv);
-                    const float v0 = (j_base + 0 < k_dim)
-                                         ? eval_spatial_site_val_rec_f32(mk, ax_k, j_base + 0, 0, sv)
-                                         : 0.0f;
-                    spatial_step_sincos_f32(sv, cv, ax_k.dc_step, ax_k.s_step);
-                    const float v1 = (j_base + 1 < k_dim)
-                                         ? eval_spatial_site_val_rec_f32(mk, ax_k, j_base + 1, 1, sv)
-                                         : 0.0f;
-                    spatial_step_sincos_f32(sv, cv, ax_k.dc_step, ax_k.s_step);
-                    const float v2 = (j_base + 2 < k_dim)
-                                         ? eval_spatial_site_val_rec_f32(mk, ax_k, j_base + 2, 2, sv)
-                                         : 0.0f;
-                    spatial_step_sincos_f32(sv, cv, ax_k.dc_step, ax_k.s_step);
-                    const float v3 = (j_base + 3 < k_dim)
-                                         ? eval_spatial_site_val_rec_f32(mk, ax_k, j_base + 3, 3, sv)
-                                         : 0.0f;
-                    sF[al][q * 2 + 0] = pack_bf16x2(v0, v1);
-                    sF[al][q * 2 + 1] = pack_bf16x2(v2, v3);
+                    spatial_init_sincos_scalar_f32(
+                        mk.x_int, mk.x_frac, k_dim, k_half_n, k_pi_inv_n, j_base, sv, cv
+                    );
+                    const float v0 = eval_spatial_site_k_rec_f32(
+                        mk, is_stage2, ax_o, ax_i, k_thresh, j_base + 0, mk.N[0], sv
+                    );
+                    spatial_step_sincos_f32(sv, cv, k_dc, k_ss);
+                    const float v1 = eval_spatial_site_k_rec_f32(
+                        mk, is_stage2, ax_o, ax_i, k_thresh, j_base + 1, mk.N[1], sv
+                    );
+                    const uint32_t p0 = pack_bf16x2(v0, v1);
+                    spatial_step_sincos_f32(sv, cv, k_dc, k_ss);
+                    const float v2 = eval_spatial_site_k_rec_f32(
+                        mk, is_stage2, ax_o, ax_i, k_thresh, j_base + 2, mk.N[2], sv
+                    );
+                    spatial_step_sincos_f32(sv, cv, k_dc, k_ss);
+                    const float v3 = eval_spatial_site_k_rec_f32(
+                        mk, is_stage2, ax_o, ax_i, k_thresh, j_base + 3, mk.N[3], sv
+                    );
+                    *reinterpret_cast<uint2*>(&sF[al][q * 2]) =
+                        make_uint2(p0, pack_bf16x2(v2, v3));
                 } else {
-                    sF[al][q * 2 + 0] = 0u;
-                    sF[al][q * 2 + 1] = 0u;
-                }
-            }
-
-            // 3. Pack & commit prefetched dw registers into sDW.
-            if (!is_stage2 && dw_align16) {
-                const int q_vec = tid & 3;
-                const int r_base = tid >> 2;
-                sDW[r_base][q_vec * 2 + 0] = pack_bf16x2(dw_v0.x, dw_v0.y);
-                sDW[r_base][q_vec * 2 + 1] = pack_bf16x2(dw_v0.z, dw_v0.w);
-                sDW[r_base + 32][q_vec * 2 + 0] = pack_bf16x2(dw_v1.x, dw_v1.y);
-                sDW[r_base + 32][q_vec * 2 + 1] = pack_bf16x2(dw_v1.z, dw_v1.w);
-            } else if (!is_stage2) {
-                const int p_idx = tid & 7;
-                const int r_init = tid >> 3;
-                #pragma unroll
-                for (int it = 0; it < 4; ++it) {
-                    sDW[r_init + it * 16][p_idx] = pack_bf16x2(dw_r0[it], dw_r1[it]);
-                }
-            } else {
-                const int c_loc = tid & 63;
-                const int p_init = tid >> 6;
-                #pragma unroll
-                for (int it = 0; it < 4; ++it) {
-                    sDW[c_loc][p_init + it * 2] = pack_bf16x2(dw_r0[it], dw_r1[it]);
+                    *reinterpret_cast<uint2*>(&sF[al][q * 2]) = make_uint2(0u, 0u);
                 }
             }
             __syncthreads();
 
+            const int warp_id = tid >> 5;
+            const int lane = tid & 31;
+            const int a_warp_base = (warp_id / WARPS_N) * 16;
+            const int out_warp_base = (warp_id % WARPS_N) * (BOUT / WARPS_N);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             uint32_t a_frag[4];
-            ldmatrix_x4(a_frag, &sF[lane & 15][(lane >> 4) * 4]);
+            ldmatrix_x4(a_frag, &sF[a_warp_base + (lane & 15)][(lane >> 4) * 4]);
             #pragma unroll
-            for (int ns = 0; ns < 2; ++ns) {
+            for (int ns = 0; ns < N_TILES_PER_WARP; ++ns) {
                 uint32_t b_frag[2];
                 ldmatrix_x2(
                     b_frag,
-                    &sDW[warp_id * 16 + ns * 8 + (lane & 7)][((lane >> 3) & 1) * 4]
+                    &sDW[out_warp_base + ns * 8 + (lane & 7)][((lane >> 3) & 1) * 4]
                 );
                 mma_m16n8k16_bf16(acc[ns], a_frag, b_frag, acc[ns]);
             }
 #else
+            const int g_id = lane >> 2;
+            const int t_in_g = lane & 3;
+            const int a0_loc = a_warp_base + g_id;
+            const int a1_loc = a_warp_base + g_id + 8;
             #pragma unroll
-            for (int ns = 0; ns < 2; ++ns) {
-                const int c0 = warp_id * 16 + ns * 8 + 2 * t_in_g;
+            for (int ns = 0; ns < N_TILES_PER_WARP; ++ns) {
+                const int c0 = out_warp_base + ns * 8 + 2 * t_in_g;
                 const int c1 = c0 + 1;
                 for (int kp = 0; kp < 8; ++kp) {
                     __nv_bfloat162 va0, va1, vb0, vb1;
@@ -3093,52 +3611,100 @@ __global__ __launch_bounds__(128, 6) void spatial_direct_bwd_bf16_kernel(
             __syncthreads();
         }
 
-        const int j0 = out_base + warp_id * 16 + 2 * t_in_g;
-        if (valid_a0) {
-            const SpatialBwdAxisMeta& mo0 = is_stage2 ? s_meta[a0_loc].i : s_meta[a0_loc].o;
-            reduce_spatial_atom_pair_f32(
-                mo0, ax_out, j0, is_stage2,
-                acc[0][0], acc[0][1], acc[1][0], acc[1][1], da0, dc0, ds0
-            );
-        }
-        if (valid_a1) {
-            const SpatialBwdAxisMeta& mo1 = is_stage2 ? s_meta[a1_loc].i : s_meta[a1_loc].o;
-            reduce_spatial_atom_pair_f32(
-                mo1, ax_out, j0, is_stage2,
-                acc[0][2], acc[0][3], acc[1][2], acc[1][3], da1, dc1, ds1
-            );
-        }
-    }
+        const int warp_id = tid >> 5;
+        const int lane = tid & 31;
+        const int g_id = lane >> 2;
+        const int t_in_g = lane & 3;
+        const int a_warp_base = (warp_id / WARPS_N) * 16;
+        const int wn = warp_id % WARPS_N;
+        const int out_warp_base = wn * (BOUT / WARPS_N);
+        const int a0_loc = a_warp_base + g_id;
+        const int a0_glob = a_base + a0_loc;
+        const int j0 = out_base + out_warp_base + 2 * t_in_g;
+        const float out_thresh = is_stage2 ? ax_i.rec_thresh_low : ax_o.rec_thresh_low;
 
-    #pragma unroll
-    for (int offset = 2; offset >= 1; offset >>= 1) {
-        if (!is_stage2) {
-            da0 += __shfl_xor_sync(0xffffffffu, da0, offset);
-            da1 += __shfl_xor_sync(0xffffffffu, da1, offset);
+        {
+            float da = 0.0f, dc = 0.0f, ds = 0.0f;
+            if (a0_glob < atoms) {
+                float u_e[N_TILES_PER_WARP], u_o[N_TILES_PER_WARP];
+                #pragma unroll
+                for (int ns = 0; ns < N_TILES_PER_WARP; ++ns) {
+                    u_e[ns] = acc[ns][0];
+                    u_o[ns] = acc[ns][1];
+                }
+                const SpatialBwdAxisMeta& mo0 = is_stage2 ? meta[a0_glob].i : meta[a0_glob].o;
+                reduce_spatial_atom_tiles_f32<N_TILES_PER_WARP>(
+                    mo0, is_stage2, ax_o, ax_i, out_thresh, j0, u_e, u_o, da, dc, ds
+                );
+            }
+            #pragma unroll
+            for (int offset = 2; offset >= 1; offset >>= 1) {
+                if (!is_stage2) da += __shfl_xor_sync(0xffffffffu, da, offset);
+                dc += __shfl_xor_sync(0xffffffffu, dc, offset);
+                ds += __shfl_xor_sync(0xffffffffu, ds, offset);
+            }
+            if (t_in_g == 0) {
+                if (tile_idx == slice_id) {
+                    if (!is_stage2) s_red[wn][a0_loc][0] = da;
+                    s_red[wn][a0_loc][1] = dc;
+                    s_red[wn][a0_loc][2] = ds;
+                } else {
+                    if (!is_stage2) s_red[wn][a0_loc][0] += da;
+                    s_red[wn][a0_loc][1] += dc;
+                    s_red[wn][a0_loc][2] += ds;
+                }
+            }
         }
-        dc0 += __shfl_xor_sync(0xffffffffu, dc0, offset);
-        ds0 += __shfl_xor_sync(0xffffffffu, ds0, offset);
-        dc1 += __shfl_xor_sync(0xffffffffu, dc1, offset);
-        ds1 += __shfl_xor_sync(0xffffffffu, ds1, offset);
-    }
-
-    if (t_in_g == 0) {
-        s_red[warp_id][a0_loc][0] = da0;
-        s_red[warp_id][a0_loc][1] = dc0;
-        s_red[warp_id][a0_loc][2] = ds0;
-        s_red[warp_id][a1_loc][0] = da1;
-        s_red[warp_id][a1_loc][1] = dc1;
-        s_red[warp_id][a1_loc][2] = ds1;
+        {
+            float da = 0.0f, dc = 0.0f, ds = 0.0f;
+            const int a1_glob = a0_glob + 8;
+            if (a1_glob < atoms) {
+                float u_e[N_TILES_PER_WARP], u_o[N_TILES_PER_WARP];
+                #pragma unroll
+                for (int ns = 0; ns < N_TILES_PER_WARP; ++ns) {
+                    u_e[ns] = acc[ns][2];
+                    u_o[ns] = acc[ns][3];
+                }
+                const SpatialBwdAxisMeta& mo1 = is_stage2 ? meta[a1_glob].i : meta[a1_glob].o;
+                reduce_spatial_atom_tiles_f32<N_TILES_PER_WARP>(
+                    mo1, is_stage2, ax_o, ax_i, out_thresh, j0, u_e, u_o, da, dc, ds
+                );
+            }
+            #pragma unroll
+            for (int offset = 2; offset >= 1; offset >>= 1) {
+                if (!is_stage2) da += __shfl_xor_sync(0xffffffffu, da, offset);
+                dc += __shfl_xor_sync(0xffffffffu, dc, offset);
+                ds += __shfl_xor_sync(0xffffffffu, ds, offset);
+            }
+            if (t_in_g == 0) {
+                const int a1_loc = a0_loc + 8;
+                if (tile_idx == slice_id) {
+                    if (!is_stage2) s_red[wn][a1_loc][0] = da;
+                    s_red[wn][a1_loc][1] = dc;
+                    s_red[wn][a1_loc][2] = ds;
+                } else {
+                    if (!is_stage2) s_red[wn][a1_loc][0] += da;
+                    s_red[wn][a1_loc][1] += dc;
+                    s_red[wn][a1_loc][2] += ds;
+                }
+            }
+        }
     }
     __syncthreads();
 
     if (tid < BA && (a_base + tid) < atoms) {
         const float amp = s_amp[tid];
-        float* row_out = &grad_p_slice[static_cast<int64_t>(a_base + tid) * 5];
-        const float sum_dc = s_red[0][tid][1] + s_red[1][tid][1] + s_red[2][tid][1] + s_red[3][tid][1];
-        const float sum_ds = s_red[0][tid][2] + s_red[1][tid][2] + s_red[2][tid][2] + s_red[3][tid][2];
+        float* row_out =
+            &grad_p_out[(static_cast<int64_t>(slice_id) * atoms + (a_base + tid)) * 5];
+        float sum_da = 0.0f, sum_dc = 0.0f, sum_ds = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < WARPS_N; ++w) {
+            if (!is_stage2) sum_da += s_red[w][tid][0];
+            sum_dc += s_red[w][tid][1];
+            sum_ds += s_red[w][tid][2];
+        }
         if (!is_stage2) {
-            row_out[0] = s_red[0][tid][0] + s_red[1][tid][0] + s_red[2][tid][0] + s_red[3][tid][0];
+            row_out[0] = sum_da;
             row_out[1] = amp * sum_dc;
             row_out[2] = amp * sum_ds;
         } else {
@@ -3151,7 +3717,7 @@ __global__ __launch_bounds__(128, 6) void spatial_direct_bwd_bf16_kernel(
 }  // namespace spatial_direct_detail
 
 // =============================================================================
-// Public Launch Entry Points (100% deterministic, zero atomics, v3 Turbo)
+// Public Launch Entry Points (100% deterministic, zero atomics, Round-4 Turbo)
 // =============================================================================
 
 inline void launch_spatial_direct_forward(
@@ -3168,7 +3734,13 @@ inline void launch_spatial_direct_forward(
             w.size(0) == no && w.size(1) == ni,
         "w must be contiguous CUDA [no, ni]"
     );
-    TORCH_CHECK(p.scalar_type() == w.scalar_type(), "p and w must share dtype");
+    const bool p_is_f64 = (p.scalar_type() == at::kDouble);
+    const bool w_is_bf16 = (w.scalar_type() == at::kBFloat16);
+    TORCH_CHECK(
+        (p_is_f64 && w.scalar_type() == at::kDouble) ||
+            (p.scalar_type() == at::kFloat && (w.scalar_type() == at::kFloat || w_is_bf16)),
+        "spatial_direct requires (float32, float32|bfloat16) or (float64, float64)"
+    );
     TORCH_CHECK(
         no >= 8 && (no % 4 == 0) && ni >= 8 && (ni % 4 == 0),
         "no and ni must be multiples of 4 >= 8"
@@ -3188,7 +3760,7 @@ inline void launch_spatial_direct_forward(
     const int sm_count = spatial_direct_detail::get_device_sm_count(dev);
     const int sm_arch = current_sm_arch(dev);
 
-    if (p_c.scalar_type() == at::kDouble) {
+    if (p_is_f64) {
         const bool use_small_tile = (no <= 128 && ni <= 128) || (std::min(no, ni) <= 64);
         const int bm = use_small_tile ? 32 : 64;
         const int bn = use_small_tile ? 32 : 64;
@@ -3223,7 +3795,6 @@ inline void launch_spatial_direct_forward(
         return;
     }
 
-    TORCH_CHECK(p_c.scalar_type() == at::kFloat, "spatial_direct requires float32 or float64");
     const double inv_ho = split_fourier_inv_speed(no);
     const double inv_hi = split_fourier_inv_speed(ni);
     spatial_direct_detail::SpatialFwdMetaSoA meta{};
@@ -3241,21 +3812,35 @@ inline void launch_spatial_direct_forward(
         const int split_k = spatial_direct_detail::choose_fwd_split_k(
             grid_m, grid_n, atoms, numel, sizeof(float), sm_count, sm_arch
         );
-        at::Tensor partials;
-        float* w_dst = w.data_ptr<float>();
-        if (split_k > 1) {
-            partials = at::empty({split_k, no, ni}, w.options());
-            w_dst = partials.data_ptr<float>();
-        }
         const dim3 grid(static_cast<unsigned int>(grid_m * grid_n), static_cast<unsigned int>(split_k));
+        if (prec == PrecisionMode::BF16 && w_is_bf16 && split_k == 1) {
+            auto* w_bf16 = reinterpret_cast<__nv_bfloat16*>(w.data_ptr<at::BFloat16>());
+            spatial_direct_detail::spatial_direct_fwd_tcgen05_kernel<true, __nv_bfloat16>
+                <<<grid, 128, 0, stream>>>(meta, w_bf16, atoms, ax_o, ax_i, grid_m, grid_n, 1);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            return;
+        }
+        at::Tensor partials;
+        float* w_dst = nullptr;
+        if (split_k > 1 || w_is_bf16) {
+            partials = at::empty({split_k, no, ni}, p_c.options());
+            w_dst = partials.data_ptr<float>();
+        } else {
+            w_dst = w.data_ptr<float>();
+        }
         if (prec == PrecisionMode::BF16) {
-            spatial_direct_detail::spatial_direct_fwd_tcgen05_kernel<true>
+            spatial_direct_detail::spatial_direct_fwd_tcgen05_kernel<true, float>
                 <<<grid, 128, 0, stream>>>(meta, w_dst, atoms, ax_o, ax_i, grid_m, grid_n, split_k);
         } else {
-            spatial_direct_detail::spatial_direct_fwd_tcgen05_kernel<false>
+            spatial_direct_detail::spatial_direct_fwd_tcgen05_kernel<false, float>
                 <<<grid, 128, 0, stream>>>(meta, w_dst, atoms, ax_o, ax_i, grid_m, grid_n, split_k);
         }
-        if (split_k > 1) {
+        if (w_is_bf16) {
+            auto* w_bf16 = reinterpret_cast<__nv_bfloat16*>(w.data_ptr<at::BFloat16>());
+            spatial_direct_detail::launch_reduce_split_slices_to_bf16(
+                partials.data_ptr<float>(), w_bf16, numel, split_k, stream
+            );
+        } else if (split_k > 1) {
             spatial_direct_detail::launch_reduce_split_slices(
                 partials.data_ptr<float>(), w.data_ptr<float>(), numel, split_k, stream
             );
@@ -3275,10 +3860,12 @@ inline void launch_spatial_direct_forward(
             grid_m, grid_n, atoms, numel, sizeof(float), sm_count, sm_arch
         );
         at::Tensor partials;
-        float* w_dst = w.data_ptr<float>();
-        if (split_k > 1) {
-            partials = at::empty({split_k, no, ni}, w.options());
+        float* w_dst = nullptr;
+        if (split_k > 1 || w_is_bf16) {
+            partials = at::empty({split_k, no, ni}, p_c.options());
             w_dst = partials.data_ptr<float>();
+        } else {
+            w_dst = w.data_ptr<float>();
         }
         const dim3 grid(static_cast<unsigned int>(grid_m * grid_n), static_cast<unsigned int>(split_k));
         if (use_small_tile) {
@@ -3288,7 +3875,12 @@ inline void launch_spatial_direct_forward(
             spatial_direct_detail::spatial_direct_fwd_exact_f32_kernel<64, 64, 16, 4, 4>
                 <<<grid, 256, 0, stream>>>(meta, w_dst, atoms, ax_o, ax_i, grid_m, grid_n, split_k);
         }
-        if (split_k > 1) {
+        if (w_is_bf16) {
+            auto* w_bf16 = reinterpret_cast<__nv_bfloat16*>(w.data_ptr<at::BFloat16>());
+            spatial_direct_detail::launch_reduce_split_slices_to_bf16(
+                partials.data_ptr<float>(), w_bf16, numel, split_k, stream
+            );
+        } else if (split_k > 1) {
             spatial_direct_detail::launch_reduce_split_slices(
                 partials.data_ptr<float>(), w.data_ptr<float>(), numel, split_k, stream
             );
@@ -3305,13 +3897,36 @@ inline void launch_spatial_direct_forward(
     const int split_k = spatial_direct_detail::choose_fwd_split_k(
         grid_m, grid_n, atoms, numel, sizeof(float), sm_count, sm_arch
     );
-    at::Tensor partials;
-    float* w_dst = w.data_ptr<float>();
-    if (split_k > 1) {
-        partials = at::empty({split_k, no, ni}, w.options());
-        w_dst = partials.data_ptr<float>();
-    }
     const dim3 grid(static_cast<unsigned int>(grid_m * grid_n), static_cast<unsigned int>(split_k));
+
+    // Direct zero-copy fused BF16 epilogue when split_k == 1 (eliminates w.to(bf16)!).
+    if (prec == PrecisionMode::BF16 && w_is_bf16 && split_k == 1) {
+        auto* w_bf16 = reinterpret_cast<__nv_bfloat16*>(w.data_ptr<at::BFloat16>());
+        if (bm == 32 && bn == 32) {
+            spatial_direct_detail::spatial_direct_fwd_bf16_kernel<32, 32, __nv_bfloat16>
+                <<<grid, 128, 0, stream>>>(meta, w_bf16, atoms, ax_o, ax_i, grid_m, grid_n, 1);
+        } else if (bm == 32 && bn == 64) {
+            spatial_direct_detail::spatial_direct_fwd_bf16_kernel<32, 64, __nv_bfloat16>
+                <<<grid, 128, 0, stream>>>(meta, w_bf16, atoms, ax_o, ax_i, grid_m, grid_n, 1);
+        } else if (bm == 64 && bn == 32) {
+            spatial_direct_detail::spatial_direct_fwd_bf16_kernel<64, 32, __nv_bfloat16>
+                <<<grid, 128, 0, stream>>>(meta, w_bf16, atoms, ax_o, ax_i, grid_m, grid_n, 1);
+        } else {
+            spatial_direct_detail::spatial_direct_fwd_bf16_kernel<64, 64, __nv_bfloat16>
+                <<<grid, 128, 0, stream>>>(meta, w_bf16, atoms, ax_o, ax_i, grid_m, grid_n, 1);
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+    }
+
+    at::Tensor partials;
+    float* w_dst = nullptr;
+    if (split_k > 1 || w_is_bf16) {
+        partials = at::empty({split_k, no, ni}, p_c.options());
+        w_dst = partials.data_ptr<float>();
+    } else {
+        w_dst = w.data_ptr<float>();
+    }
 
     if (prec == PrecisionMode::TF32) {
         if (bm == 32 && bn == 32) {
@@ -3329,20 +3944,25 @@ inline void launch_spatial_direct_forward(
         }
     } else {
         if (bm == 32 && bn == 32) {
-            spatial_direct_detail::spatial_direct_fwd_bf16_kernel<32, 32>
+            spatial_direct_detail::spatial_direct_fwd_bf16_kernel<32, 32, float>
                 <<<grid, 128, 0, stream>>>(meta, w_dst, atoms, ax_o, ax_i, grid_m, grid_n, split_k);
         } else if (bm == 32 && bn == 64) {
-            spatial_direct_detail::spatial_direct_fwd_bf16_kernel<32, 64>
+            spatial_direct_detail::spatial_direct_fwd_bf16_kernel<32, 64, float>
                 <<<grid, 128, 0, stream>>>(meta, w_dst, atoms, ax_o, ax_i, grid_m, grid_n, split_k);
         } else if (bm == 64 && bn == 32) {
-            spatial_direct_detail::spatial_direct_fwd_bf16_kernel<64, 32>
+            spatial_direct_detail::spatial_direct_fwd_bf16_kernel<64, 32, float>
                 <<<grid, 128, 0, stream>>>(meta, w_dst, atoms, ax_o, ax_i, grid_m, grid_n, split_k);
         } else {
-            spatial_direct_detail::spatial_direct_fwd_bf16_kernel<64, 64>
+            spatial_direct_detail::spatial_direct_fwd_bf16_kernel<64, 64, float>
                 <<<grid, 128, 0, stream>>>(meta, w_dst, atoms, ax_o, ax_i, grid_m, grid_n, split_k);
         }
     }
-    if (split_k > 1) {
+    if (w_is_bf16) {
+        auto* w_bf16 = reinterpret_cast<__nv_bfloat16*>(w.data_ptr<at::BFloat16>());
+        spatial_direct_detail::launch_reduce_split_slices_to_bf16(
+            partials.data_ptr<float>(), w_bf16, numel, split_k, stream
+        );
+    } else if (split_k > 1) {
         spatial_direct_detail::launch_reduce_split_slices(
             partials.data_ptr<float>(), w.data_ptr<float>(), numel, split_k, stream
         );
@@ -3369,9 +3989,13 @@ inline void launch_spatial_direct_backward(
             grad_p.size(0) == p.size(0) && grad_p.size(1) == 5,
         "grad_p must be contiguous CUDA [A, 5]"
     );
+    const bool p_is_f64 = (p.scalar_type() == at::kDouble);
+    const bool dw_is_bf16 = (dw.scalar_type() == at::kBFloat16);
     TORCH_CHECK(
-        p.scalar_type() == dw.scalar_type() && p.scalar_type() == grad_p.scalar_type(),
-        "p, dw, and grad_p must share dtype"
+        (p_is_f64 && dw.scalar_type() == at::kDouble && grad_p.scalar_type() == at::kDouble) ||
+            (p.scalar_type() == at::kFloat && grad_p.scalar_type() == at::kFloat &&
+             (dw.scalar_type() == at::kFloat || dw_is_bf16)),
+        "spatial_direct backward requires (float32, float32|bfloat16, float32) or all float64"
     );
     TORCH_CHECK(
         no >= 8 && (no % 4 == 0) && ni >= 8 && (ni % 4 == 0),
@@ -3386,15 +4010,15 @@ inline void launch_spatial_direct_backward(
     const at::Tensor p_c = p.is_contiguous() ? p : p.contiguous();
     const at::Tensor dw_c = dw.is_contiguous() ? dw : dw.contiguous();
 
-    constexpr int BA = 16;
-    const int grid_a = (atoms + BA - 1) / BA;
     const int dev = p.get_device();
     const int sm_count = spatial_direct_detail::get_device_sm_count(dev);
     const int sm_arch = current_sm_arch(dev);
     const int64_t grad_numel = static_cast<int64_t>(atoms) * 5;
 
-    if (p_c.scalar_type() == at::kDouble) {
+    if (p_is_f64) {
+        constexpr int BA_F64 = 16;
         constexpr int BOUT_F64 = 32;
+        const int grid_a = (atoms + BA_F64 - 1) / BA_F64;
         const int num_tiles_o = (no + BOUT_F64 - 1) / BOUT_F64;
         const int num_tiles_i = (ni + BOUT_F64 - 1) / BOUT_F64;
         const int split_t = spatial_direct_detail::choose_bwd_split_t(
@@ -3423,10 +4047,15 @@ inline void launch_spatial_direct_backward(
         return;
     }
 
-    TORCH_CHECK(p_c.scalar_type() == at::kFloat, "spatial_direct requires float32 or float64");
     constexpr int BOUT_F32 = 64;
     const int num_tiles_o = (no + BOUT_F32 - 1) / BOUT_F32;
     const int num_tiles_i = (ni + BOUT_F32 - 1) / BOUT_F32;
+    const int grid_a32 = (atoms + 31) / 32;
+    const int max_ctas32 = 2 * grid_a32 * std::min(8, std::max(num_tiles_o, num_tiles_i));
+    const bool use_ba32 =
+        (prec != PrecisionMode::FP32_EXACT) && (atoms > 512) && (max_ctas32 >= sm_count);
+    const int ba = use_ba32 ? 32 : 16;
+    const int grid_a = (atoms + ba - 1) / ba;
     const int split_t = spatial_direct_detail::choose_bwd_split_t(
         grid_a, num_tiles_o, num_tiles_i, sm_count
     );
@@ -3443,7 +4072,6 @@ inline void launch_spatial_direct_backward(
     const auto ax_i = spatial_direct_detail::make_spatial_axis_f32(ni);
 
     const float* p_ptr = p_c.data_ptr<float>();
-    const float* dw_ptr = dw_c.data_ptr<float>();
     at::Tensor partials;
     float* gp_dst = grad_p.data_ptr<float>();
     if (split_t > 1) {
@@ -3451,15 +4079,54 @@ inline void launch_spatial_direct_backward(
         gp_dst = partials.data_ptr<float>();
     }
 
-    if (prec == PrecisionMode::FP32_EXACT) {
-        spatial_direct_detail::spatial_direct_bwd_exact_f32_kernel
-            <<<grid, 128, 0, stream>>>(p_ptr, meta_ptr, dw_ptr, gp_dst, atoms, ax_o, ax_i, split_t);
-    } else if (prec == PrecisionMode::TF32) {
-        spatial_direct_detail::spatial_direct_bwd_tf32_kernel
-            <<<grid, 128, 0, stream>>>(p_ptr, meta_ptr, dw_ptr, gp_dst, atoms, ax_o, ax_i, split_t);
+    if (prec == PrecisionMode::BF16) {
+        if (dw_is_bf16) {
+            const auto* dw_bf16 =
+                reinterpret_cast<const __nv_bfloat16*>(dw_c.data_ptr<at::BFloat16>());
+            if (use_ba32) {
+                spatial_direct_detail::spatial_direct_bwd_bf16_kernel<32, __nv_bfloat16>
+                    <<<grid, 128, 0, stream>>>(
+                        p_ptr, meta_ptr, dw_bf16, gp_dst, atoms, ax_o, ax_i, split_t
+                    );
+            } else {
+                spatial_direct_detail::spatial_direct_bwd_bf16_kernel<16, __nv_bfloat16>
+                    <<<grid, 128, 0, stream>>>(
+                        p_ptr, meta_ptr, dw_bf16, gp_dst, atoms, ax_o, ax_i, split_t
+                    );
+            }
+        } else {
+            const float* dw_ptr = dw_c.data_ptr<float>();
+            if (use_ba32) {
+                spatial_direct_detail::spatial_direct_bwd_bf16_kernel<32, float>
+                    <<<grid, 128, 0, stream>>>(
+                        p_ptr, meta_ptr, dw_ptr, gp_dst, atoms, ax_o, ax_i, split_t
+                    );
+            } else {
+                spatial_direct_detail::spatial_direct_bwd_bf16_kernel<16, float>
+                    <<<grid, 128, 0, stream>>>(
+                        p_ptr, meta_ptr, dw_ptr, gp_dst, atoms, ax_o, ax_i, split_t
+                    );
+            }
+        }
     } else {
-        spatial_direct_detail::spatial_direct_bwd_bf16_kernel
-            <<<grid, 128, 0, stream>>>(p_ptr, meta_ptr, dw_ptr, gp_dst, atoms, ax_o, ax_i, split_t);
+        at::Tensor dw_f32 = dw_is_bf16 ? dw_c.to(at::kFloat) : dw_c;
+        const float* dw_ptr = dw_f32.data_ptr<float>();
+        if (prec == PrecisionMode::FP32_EXACT) {
+            spatial_direct_detail::spatial_direct_bwd_exact_f32_kernel
+                <<<grid, 128, 0, stream>>>(
+                    p_ptr, meta_ptr, dw_ptr, gp_dst, atoms, ax_o, ax_i, split_t
+                );
+        } else if (use_ba32) {
+            spatial_direct_detail::spatial_direct_bwd_tf32_kernel<32>
+                <<<grid, 128, 0, stream>>>(
+                    p_ptr, meta_ptr, dw_ptr, gp_dst, atoms, ax_o, ax_i, split_t
+                );
+        } else {
+            spatial_direct_detail::spatial_direct_bwd_tf32_kernel<16>
+                <<<grid, 128, 0, stream>>>(
+                    p_ptr, meta_ptr, dw_ptr, gp_dst, atoms, ax_o, ax_i, split_t
+                );
+        }
     }
     if (split_t > 1) {
         spatial_direct_detail::launch_reduce_split_slices(

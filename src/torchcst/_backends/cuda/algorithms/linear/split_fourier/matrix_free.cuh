@@ -1,23 +1,28 @@
 #pragma once
 
-// Matrix-free bounded-chunk Split Fourier forward and backward CUDA kernels (v3 Turbo).
+// Matrix-free bounded-chunk Split Fourier forward and backward CUDA kernels (v5 Extreme Squeeze).
 //
 // Operates strictly in the interleaved spectral domain without ever
 // materializing W[no, ni], dW[no, ni], full F[A, n], or full H[B, A].
 // Uses a 1-warp-per-atom pure-FP32 binary-exponentiation phasor recurrence
-// (single lane-0 FP64 turns reduction per atom, zero FP64 inside the loop)
-// paired with direct cublasGemmEx Tensor Cores:
+// (single lane FP64 multiply with host-precomputed inv_n_speed, ZERO FP64
+// divisions anywhere on device) paired with direct cublasGemmEx Tensor Cores:
 //   - FP32_EXACT : CUBLAS_COMPUTE_32F_PEDANTIC (strict IEEE FP32)
 //   - TF32       : CUBLAS_COMPUTE_32F_FAST_TF32 (SM80+ TF32 Tensor Cores)
 //   - BF16       : CUDA_R_16BF direct basis output & inputs with CUBLAS_COMPUTE_32F
 //
-// v3 Turbo upgrades:
-//   - Rectangular-aware chunk sizing budgeted on (no + ni) (not 2*max(no, ni)),
-//     aligned to multiples of 32 for peak cuBLAS Tensor Core tile efficiency on
-//     MLP shapes (512x2048, 2048x512, 128x384, 16x8, non-pow2 multiples of 4).
-//   - 2 MiB reused H/G scratch buffer keeps B <= 1536 (at C <= 256) in a single
-//     microbatch (up to 3x fewer cuBLAS GEMMs per chunk).
-//   - Zero-modulo 2D grid-stride amp scaling kernel and __ldg BF16 cast kernel.
+// v5 Extreme Squeeze upgrades:
+//   - Fused 2D dual-axis mf_gen_basis_pair_kernel<ElemT, ScaleAmpO, ScaleAmpI>
+//     (blockIdx.y == 0 -> F_o, blockIdx.y == 1 -> F_i) with coalesced 5-lane __ldg
+//     atom load cuts basis kernel launches in HALF across forward and backward!
+//   - mf_reduce_uv_grad_p_kernel runs Lane-0 (out axis) and Lane-1 (in axis) phasor
+//     & band-gain setup IN PARALLEL and sweeps u_chunk / v_chunk with float4
+//     (LDG.E.128) vectorized loads (2x fewer load ops & recurrence steps, exact for
+//     all no, ni >= 8 divisible by 4 including odd n/4!).
+//   - Large Tensor Core chunk budget 2097152 / (no + ni) clamped to [64, 1024]
+//     aligned to multiples of 64 (<= 8 MiB FP32 / <= 4 MiB BF16 basis scratch).
+//   - Direct overwrite of y_hat, dx_hat, and grad_p (safe with at::empty outputs;
+//     explicit zero memset when B == 0 or A == 0).
 //   - 100% CUDA Graph capturable (zero host syncs, zero dynamic allocations inside loops).
 
 #include <ATen/ATen.h>
@@ -40,9 +45,9 @@
 namespace torchcst::split_fourier {
 namespace mf_detail {
 
-constexpr int kWarpsPerBlock = 4;                  // 128 threads = 4 warps = 4 atoms per CTA
-constexpr int kMaxChunkBasisPairFloats = 524288;   // <= 2 MiB combined (F_i + F_o), <= 2 MiB (U + V)
-constexpr int kMaxHgFloats = 524288;               // <= 2 MiB (FP32) / 1 MiB (BF16) reused H/G scratch
+constexpr int kWarpsPerBlock = 4;                   // 128 threads = 4 warps = 4 atoms per CTA
+constexpr int kMaxChunkBasisPairFloats = 2097152;   // <= 8 MiB FP32 / <= 4 MiB BF16 combined (F_i + F_o)
+constexpr int kMaxHgFloats = 1048576;               // <= 4 MiB FP32 / <= 2 MiB BF16 reused H/G scratch
 constexpr int64_t kMaxCachedBf16Bytes = 8LL * 1024LL * 1024LL;
 
 inline c10::cuda::CUDAStream wrap_cuda_stream(cudaStream_t stream, c10::DeviceIndex dev) {
@@ -73,8 +78,7 @@ inline void check_cublas(cublasStatus_t status, const char* op) {
 
 __device__ __forceinline__ void init_warp_phasor(
     float c,
-    double inv_speed,
-    int n,
+    double inv_n_speed,  // precomputed inv_speed / double(n) on host (zero FP64 div!)
     int lane,
     float& init_r,
     float& init_i,
@@ -88,8 +92,7 @@ __device__ __forceinline__ void init_warp_phasor(
     float bdr = 1.0f, bdi = 0.0f;
 
     if (lane == 0) {
-        const double x0 = static_cast<double>(c) * inv_speed;
-        const double step_turns = x0 / static_cast<double>(n);
+        const double step_turns = static_cast<double>(c) * inv_n_speed;
         const double base_turns = 0.5 * step_turns;
         const double s32_turns = step_turns * 32.0;
         const double s1024_turns = step_turns * 1024.0;
@@ -144,6 +147,44 @@ __device__ __forceinline__ void init_warp_phasor(
     init_i = im;
 }
 
+// 5-bit binary exponentiation for even k = 2 * lane (used by float4 LDG.E.128 sweep).
+__device__ __forceinline__ void expand_warp_phasor_even_k(
+    float b0r,
+    float b0i,
+    float p1r,
+    float p1i,
+    int lane,
+    float& init_r,
+    float& init_i) {
+    float r = b0r;
+    float im = b0i;
+    float pr = p1r;
+    float pi_ = p1i;
+    // Square once so (pr, pi_) = exp(i * 2 * step)
+    complex_step(pr, pi_, pr, pi_);
+    if (lane & 1) {
+        complex_step(r, im, pr, pi_);
+    }
+    complex_step(pr, pi_, pr, pi_);
+    if (lane & 2) {
+        complex_step(r, im, pr, pi_);
+    }
+    complex_step(pr, pi_, pr, pi_);
+    if (lane & 4) {
+        complex_step(r, im, pr, pi_);
+    }
+    complex_step(pr, pi_, pr, pi_);
+    if (lane & 8) {
+        complex_step(r, im, pr, pi_);
+    }
+    complex_step(pr, pi_, pr, pi_);
+    if (lane & 16) {
+        complex_step(r, im, pr, pi_);
+    }
+    init_r = r;
+    init_i = im;
+}
+
 __device__ __forceinline__ void store_spectral_pair(float* row, int k, float re, float im) {
     reinterpret_cast<float2*>(row)[k] = make_float2(re, im);
 }
@@ -161,20 +202,24 @@ __device__ __forceinline__ void store_spectral_pair(
 }
 
 // -----------------------------------------------------------------------------
-// Kernel 1: Generate bounded spectral basis chunk F_chunk[c_cur, n]
-// 1 warp per atom, pure-FP32 recurrence with direct float2 / bf16x2 stores.
+// Kernel 1: Fused 2D Dual-Axis Spectral Basis Chunk Generator
+//   blockIdx.y == 0 -> generates F_o[c_cur, no] (ScaleAmpO)
+//   blockIdx.y == 1 -> generates F_i[c_cur, ni] (ScaleAmpI)
+// 1 warp per atom, coalesced 5-lane __ldg atom load, pure-FP32 recurrence with
+// direct float2 / bf16x2 stores. Cuts basis launches in half across fwd & bwd!
 // -----------------------------------------------------------------------------
 
-template <typename ElemT, bool ScaleAmp>
-__global__ __launch_bounds__(128, 8) void mf_gen_basis_kernel(
+template <typename ElemT, bool ScaleAmpO, bool ScaleAmpI>
+__global__ __launch_bounds__(128, 8) void mf_gen_basis_pair_kernel(
     const float* __restrict__ p,
-    ElemT* __restrict__ f_out,
+    ElemT* __restrict__ fo_out,
+    ElemT* __restrict__ fi_out,
     int c_cur,
     int a0,
-    int n,
-    int c_col,
-    int s_col,
-    double inv_speed) {
+    int no,
+    int ni,
+    double inv_n_speed_o,
+    double inv_n_speed_i) {
     const int warp_id = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int a_loc = static_cast<int>(blockIdx.x) * kWarpsPerBlock + warp_id;
@@ -182,32 +227,40 @@ __global__ __launch_bounds__(128, 8) void mf_gen_basis_kernel(
         return;
     }
 
+    const bool is_in = (blockIdx.y != 0);
+    const int n = is_in ? ni : no;
+    const double inv_n_speed = is_in ? inv_n_speed_i : inv_n_speed_o;
+    const bool scale_amp = is_in ? ScaleAmpI : ScaleAmpO;
+    ElemT* row = (is_in ? fi_out : fo_out) + int64_t(a_loc) * n;
+
+    // Coalesced 5-lane __ldg load of (amp, co, so, ci, si)
+    const float* pa = p + int64_t(a0 + a_loc) * 5;
+    const float p_lane = (lane < 5) ? __ldg(pa + lane) : 0.0f;
+    const float amp = __shfl_sync(0xffffffffu, p_lane, 0);
+    const float c_val = __shfl_sync(0xffffffffu, p_lane, is_in ? 3 : 1);
+    const float s_val = __shfl_sync(0xffffffffu, p_lane, is_in ? 4 : 2);
+
     const int half_n = n >> 1;
     const int quarter_n = n >> 2;
-    ElemT* row = f_out + int64_t(a_loc) * n;
 
-    const float* pa = p + int64_t(a0 + a_loc) * 5;
-    const float amp = pa[0];
-    if constexpr (ScaleAmp) {
-        if (amp == 0.0f) {
-            for (int k = lane; k < half_n; k += 32) {
-                store_spectral_pair(row, k, 0.0f, 0.0f);
-            }
-            return;
+    if (scale_amp && amp == 0.0f) {
+        for (int k = lane; k < half_n; k += 32) {
+            store_spectral_pair(row, k, 0.0f, 0.0f);
         }
+        return;
     }
 
     float g_lo = 0.0f;
     float g_hi = 0.0f;
-    split_fourier_band_gains(pa[s_col], n, g_lo, g_hi);
-    if constexpr (ScaleAmp) {
+    split_fourier_band_gains(s_val, n, g_lo, g_hi);
+    if (scale_amp) {
         g_lo *= amp;
         g_hi *= amp;
     }
 
     float blk_r, blk_i, step32_r, step32_i, step1024_r, step1024_i;
     init_warp_phasor(
-        pa[c_col], inv_speed, n, lane, blk_r, blk_i, step32_r, step32_i, step1024_r, step1024_i);
+        c_val, inv_n_speed, lane, blk_r, blk_i, step32_r, step32_i, step1024_r, step1024_i);
 
     for (int k0 = 0; k0 < half_n; k0 += 1024) {
         float cr = blk_r;
@@ -228,9 +281,11 @@ __global__ __launch_bounds__(128, 8) void mf_gen_basis_kernel(
 // Kernel 2: Fused 1-warp-per-atom contraction of U_chunk[c_cur, no] and
 // V_chunk[c_cur, ni] -> grad_p[a0 : a0 + c_cur, 0..4]
 //
-// Exact d_amp = sum_m U_chunk[a, m] * F_o[a, m] = sum_b H[b, a] * G[b, a]
-// (exact even when amp_a == 0, while d_co/d_so/d_ci/d_si are exact 0.0f).
-// Handles arbitrary square and rectangular (no, ni) >= 8 divisible by 4.
+//   - Coalesced 5-lane __ldg atom parameter load.
+//   - Parallel Lane-0 (output axis) / Lane-1 (input axis) phasor & band-gain setup.
+//   - Vectorized float4 (LDG.E.128) sweeps across U_chunk and V_chunk (exact for
+//     all no, ni >= 8 divisible by 4, including odd n/4!).
+//   - Directly overwrites grad_p[a0 : a0 + c_cur, 0..4] (safe with at::empty).
 // -----------------------------------------------------------------------------
 
 __global__ __launch_bounds__(128, 6) void mf_reduce_uv_grad_p_kernel(
@@ -242,8 +297,8 @@ __global__ __launch_bounds__(128, 6) void mf_reduce_uv_grad_p_kernel(
     int a0,
     int no,
     int ni,
-    double inv_speed_o,
-    double inv_speed_i) {
+    double inv_n_speed_o,
+    double inv_n_speed_i) {
     const int warp_id = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int a_loc = static_cast<int>(blockIdx.x) * kWarpsPerBlock + warp_id;
@@ -251,21 +306,47 @@ __global__ __launch_bounds__(128, 6) void mf_reduce_uv_grad_p_kernel(
         return;
     }
 
+    // Coalesced 5-lane __ldg load of (amp, co, so, ci, si)
     const float* pa = p + int64_t(a0 + a_loc) * 5;
-    const float amp = pa[0];
-    const float co = pa[1];
-    const float so = pa[2];
-    const float ci = pa[3];
-    const float si = pa[4];
+    const float p_lane = (lane < 5) ? __ldg(pa + lane) : 0.0f;
+    const float amp = __shfl_sync(0xffffffffu, p_lane, 0);
+    const float co = __shfl_sync(0xffffffffu, p_lane, 1);
+    const float so = __shfl_sync(0xffffffffu, p_lane, 2);
+    const float ci = __shfl_sync(0xffffffffu, p_lane, 3);
+    const float si = __shfl_sync(0xffffffffu, p_lane, 4);
     const bool nonzero_amp = (amp != 0.0f);
 
-    float go_lo, go_hi, dgo_lo, dgo_hi;
-    split_fourier_band_gains_and_ds(so, no, go_lo, go_hi, dgo_lo, dgo_hi);
+    // Parallel Lane-0 (output axis) and Lane-1 (input axis) phasor & band-gain prep!
+    float ax_b0r = 1.0f, ax_b0i = 0.0f;
+    float ax_p1r = 1.0f, ax_p1i = 0.0f;
+    float ax_s64r = 1.0f, ax_s64i = 0.0f;
+    float ax_s2048r = 1.0f, ax_s2048i = 0.0f;
+    float ax_glo = 0.0f, ax_ghi = 0.0f, ax_dglo = 0.0f, ax_dghi = 0.0f;
 
-    const int half_no = no >> 1;
-    const int quarter_no = no >> 2;
-    const float w_scale_o = static_cast<float>((kPi * inv_speed_o) / static_cast<double>(no));
-    const float2* u_row = reinterpret_cast<const float2*>(u_chunk + int64_t(a_loc) * no);
+    if (lane < 2) {
+        const bool is_in = (lane == 1);
+        const float c_ax = is_in ? ci : co;
+        const float s_ax = is_in ? si : so;
+        const int n_ax = is_in ? ni : no;
+        const double inv_ns = is_in ? inv_n_speed_i : inv_n_speed_o;
+
+        split_fourier_band_gains_and_ds(s_ax, n_ax, ax_glo, ax_ghi, ax_dglo, ax_dghi);
+
+        const double step_turns = static_cast<double>(c_ax) * inv_ns;
+        const double base_turns = 0.5 * step_turns;
+        const double s64_turns = step_turns * 64.0;
+        const double s2048_turns = step_turns * 2048.0;
+
+        const float base_red = static_cast<float>((base_turns - rint(base_turns)) * kTwoPi);
+        const float step_red = static_cast<float>((step_turns - rint(step_turns)) * kTwoPi);
+        const float s64_red = static_cast<float>((s64_turns - rint(s64_turns)) * kTwoPi);
+        const float s2048_red = static_cast<float>((s2048_turns - rint(s2048_turns)) * kTwoPi);
+
+        sincosf(base_red, &ax_b0i, &ax_b0r);
+        sincosf(step_red, &ax_p1i, &ax_p1r);
+        sincosf(s64_red, &ax_s64i, &ax_s64r);
+        sincosf(s2048_red, &ax_s2048i, &ax_s2048r);
+    }
 
     float acc_amp = 0.0f;
     float acc_co = 0.0f;
@@ -273,66 +354,118 @@ __global__ __launch_bounds__(128, 6) void mf_reduce_uv_grad_p_kernel(
     float acc_ci = 0.0f;
     float acc_si = 0.0f;
 
-    // Output axis sweep: exact d_amp, plus d_co and d_so
+    // Output axis float4 (LDG.E.128) sweep: exact d_amp, plus d_co and d_so
     {
-        float blk_r, blk_i, step32_r, step32_i, step1024_r, step1024_i;
-        init_warp_phasor(
-            co, inv_speed_o, no, lane, blk_r, blk_i, step32_r, step32_i, step1024_r, step1024_i);
+        const float b0r = __shfl_sync(0xffffffffu, ax_b0r, 0);
+        const float b0i = __shfl_sync(0xffffffffu, ax_b0i, 0);
+        const float p1r = __shfl_sync(0xffffffffu, ax_p1r, 0);
+        const float p1i = __shfl_sync(0xffffffffu, ax_p1i, 0);
+        const float s64r = __shfl_sync(0xffffffffu, ax_s64r, 0);
+        const float s64i = __shfl_sync(0xffffffffu, ax_s64i, 0);
+        const float s2048r = __shfl_sync(0xffffffffu, ax_s2048r, 0);
+        const float s2048i = __shfl_sync(0xffffffffu, ax_s2048i, 0);
+        const float go_lo = __shfl_sync(0xffffffffu, ax_glo, 0);
+        const float go_hi = __shfl_sync(0xffffffffu, ax_ghi, 0);
+        const float dgo_lo = __shfl_sync(0xffffffffu, ax_dglo, 0);
+        const float dgo_hi = __shfl_sync(0xffffffffu, ax_dghi, 0);
 
-        for (int k0 = 0; k0 < half_no; k0 += 1024) {
+        float blk_r, blk_i;
+        expand_warp_phasor_even_k(b0r, b0i, p1r, p1i, lane, blk_r, blk_i);
+
+        const int quarter_no = no >> 2;
+        const float w_scale_o = static_cast<float>(kPi * inv_n_speed_o);
+        const float4* u_row4 = reinterpret_cast<const float4*>(u_chunk + int64_t(a_loc) * no);
+
+        for (int j0 = 0; j0 < quarter_no; j0 += 1024) {
             float cr = blk_r;
             float ci_ = blk_i;
-            const int k_limit = min(half_no, k0 + 1024);
-            for (int k = k0 + lane; k < k_limit; k += 32) {
-                const float2 u = __ldg(u_row + k);
-                const bool lo = k < quarter_no;
-                const float g = lo ? go_lo : go_hi;
-                const float dot_cs = fmaf(cr, u.x, ci_ * u.y);
-                acc_amp = fmaf(g, dot_cs, acc_amp);
+            const int j_limit = min(quarter_no, j0 + 1024);
+            for (int j = j0 + lane; j < j_limit; j += 32) {
+                const float4 u4 = __ldg(u_row4 + j);
+                const float cr1 = fmaf(cr, p1r, -ci_ * p1i);
+                const float ci1 = fmaf(cr, p1i, ci_ * p1r);
+
+                const int k0 = j << 1;
+                const int k1 = k0 + 1;
+                const bool lo0 = k0 < quarter_no;
+                const bool lo1 = k1 < quarter_no;
+
+                const float g0 = lo0 ? go_lo : go_hi;
+                const float g1 = lo1 ? go_lo : go_hi;
+                const float dot0 = fmaf(cr, u4.x, ci_ * u4.y);
+                const float dot1 = fmaf(cr1, u4.z, ci1 * u4.w);
+                acc_amp = fmaf(g0, dot0, acc_amp);
+                acc_amp = fmaf(g1, dot1, acc_amp);
+
                 if (nonzero_amp) {
-                    const float dg = lo ? dgo_lo : dgo_hi;
-                    acc_so = fmaf(dg, dot_cs, acc_so);
-                    const float w_over_h = static_cast<float>(2 * k + 1) * w_scale_o;
-                    acc_co = fmaf(w_over_h * g, fmaf(-ci_, u.x, cr * u.y), acc_co);
+                    const float dg0 = lo0 ? dgo_lo : dgo_hi;
+                    const float dg1 = lo1 ? dgo_lo : dgo_hi;
+                    acc_so = fmaf(dg0, dot0, acc_so);
+                    acc_so = fmaf(dg1, dot1, acc_so);
+                    const float w0 = static_cast<float>(2 * k0 + 1) * w_scale_o;
+                    const float w1 = static_cast<float>(2 * k1 + 1) * w_scale_o;
+                    acc_co = fmaf(w0 * g0, fmaf(-ci_, u4.x, cr * u4.y), acc_co);
+                    acc_co = fmaf(w1 * g1, fmaf(-ci1, u4.z, cr1 * u4.w), acc_co);
                 }
-                complex_step(cr, ci_, step32_r, step32_i);
+                complex_step(cr, ci_, s64r, s64i);
             }
-            if (k0 + 1024 < half_no) {
-                complex_step(blk_r, blk_i, step1024_r, step1024_i);
+            if (j0 + 1024 < quarter_no) {
+                complex_step(blk_r, blk_i, s2048r, s2048i);
             }
         }
     }
 
-    // Input axis sweep: d_ci and d_si (uniform skip when amp == 0)
+    // Input axis float4 (LDG.E.128) sweep: reuses Lane-1 precomputed phasors & gains!
     if (nonzero_amp) {
-        float gi_lo, gi_hi, dgi_lo, dgi_hi;
-        split_fourier_band_gains_and_ds(si, ni, gi_lo, gi_hi, dgi_lo, dgi_hi);
+        const float b0r = __shfl_sync(0xffffffffu, ax_b0r, 1);
+        const float b0i = __shfl_sync(0xffffffffu, ax_b0i, 1);
+        const float p1r = __shfl_sync(0xffffffffu, ax_p1r, 1);
+        const float p1i = __shfl_sync(0xffffffffu, ax_p1i, 1);
+        const float s64r = __shfl_sync(0xffffffffu, ax_s64r, 1);
+        const float s64i = __shfl_sync(0xffffffffu, ax_s64i, 1);
+        const float s2048r = __shfl_sync(0xffffffffu, ax_s2048r, 1);
+        const float s2048i = __shfl_sync(0xffffffffu, ax_s2048i, 1);
+        const float gi_lo = __shfl_sync(0xffffffffu, ax_glo, 1);
+        const float gi_hi = __shfl_sync(0xffffffffu, ax_ghi, 1);
+        const float dgi_lo = __shfl_sync(0xffffffffu, ax_dglo, 1);
+        const float dgi_hi = __shfl_sync(0xffffffffu, ax_dghi, 1);
 
-        const int half_ni = ni >> 1;
+        float blk_r, blk_i;
+        expand_warp_phasor_even_k(b0r, b0i, p1r, p1i, lane, blk_r, blk_i);
+
         const int quarter_ni = ni >> 2;
-        const float w_scale_i = static_cast<float>((kPi * inv_speed_i) / static_cast<double>(ni));
-        const float2* v_row = reinterpret_cast<const float2*>(v_chunk + int64_t(a_loc) * ni);
+        const float w_scale_i = static_cast<float>(kPi * inv_n_speed_i);
+        const float4* v_row4 = reinterpret_cast<const float4*>(v_chunk + int64_t(a_loc) * ni);
 
-        float blk_r, blk_i, step32_r, step32_i, step1024_r, step1024_i;
-        init_warp_phasor(
-            ci, inv_speed_i, ni, lane, blk_r, blk_i, step32_r, step32_i, step1024_r, step1024_i);
-
-        for (int k0 = 0; k0 < half_ni; k0 += 1024) {
+        for (int j0 = 0; j0 < quarter_ni; j0 += 1024) {
             float cr = blk_r;
             float ci_ = blk_i;
-            const int k_limit = min(half_ni, k0 + 1024);
-            for (int k = k0 + lane; k < k_limit; k += 32) {
-                const float2 v = __ldg(v_row + k);
-                const bool lo = k < quarter_ni;
-                const float g = lo ? gi_lo : gi_hi;
-                const float dg = lo ? dgi_lo : dgi_hi;
-                acc_si = fmaf(dg, fmaf(cr, v.x, ci_ * v.y), acc_si);
-                const float w_over_h = static_cast<float>(2 * k + 1) * w_scale_i;
-                acc_ci = fmaf(w_over_h * g, fmaf(-ci_, v.x, cr * v.y), acc_ci);
-                complex_step(cr, ci_, step32_r, step32_i);
+            const int j_limit = min(quarter_ni, j0 + 1024);
+            for (int j = j0 + lane; j < j_limit; j += 32) {
+                const float4 v4 = __ldg(v_row4 + j);
+                const float cr1 = fmaf(cr, p1r, -ci_ * p1i);
+                const float ci1 = fmaf(cr, p1i, ci_ * p1r);
+
+                const int k0 = j << 1;
+                const int k1 = k0 + 1;
+                const bool lo0 = k0 < quarter_ni;
+                const bool lo1 = k1 < quarter_ni;
+
+                const float g0 = lo0 ? gi_lo : gi_hi;
+                const float g1 = lo1 ? gi_lo : gi_hi;
+                const float dg0 = lo0 ? dgi_lo : dgi_hi;
+                const float dg1 = lo1 ? dgi_lo : dgi_hi;
+
+                acc_si = fmaf(dg0, fmaf(cr, v4.x, ci_ * v4.y), acc_si);
+                acc_si = fmaf(dg1, fmaf(cr1, v4.z, ci1 * v4.w), acc_si);
+                const float w0 = static_cast<float>(2 * k0 + 1) * w_scale_i;
+                const float w1 = static_cast<float>(2 * k1 + 1) * w_scale_i;
+                acc_ci = fmaf(w0 * g0, fmaf(-ci_, v4.x, cr * v4.y), acc_ci);
+                acc_ci = fmaf(w1 * g1, fmaf(-ci1, v4.z, cr1 * v4.w), acc_ci);
+                complex_step(cr, ci_, s64r, s64i);
             }
-            if (k0 + 1024 < half_ni) {
-                complex_step(blk_r, blk_i, step1024_r, step1024_i);
+            if (j0 + 1024 < quarter_ni) {
+                complex_step(blk_r, blk_i, s2048r, s2048i);
             }
         }
     }
@@ -432,26 +565,43 @@ inline void launch_scale_cols_amp_inplace(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <bool ScaleAmp>
-inline void launch_gen_basis(
+template <bool ScaleAmpO, bool ScaleAmpI>
+inline void launch_gen_basis_pair(
     const float* p_ptr,
-    void* f_ptr,
+    void* fo_ptr,
+    void* fi_ptr,
     int c_cur,
     int a0,
-    int n,
-    int c_col,
-    int s_col,
-    double inv_speed,
+    int no,
+    int ni,
+    double inv_n_speed_o,
+    double inv_n_speed_i,
     PrecisionMode prec,
     cudaStream_t stream) {
-    const int grid = (c_cur + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    const dim3 grid((c_cur + kWarpsPerBlock - 1) / kWarpsPerBlock, 2);
     const int block = kWarpsPerBlock * 32;
     if (prec == PrecisionMode::BF16) {
-        mf_gen_basis_kernel<__nv_bfloat16, ScaleAmp><<<grid, block, 0, stream>>>(
-            p_ptr, static_cast<__nv_bfloat16*>(f_ptr), c_cur, a0, n, c_col, s_col, inv_speed);
+        mf_gen_basis_pair_kernel<__nv_bfloat16, ScaleAmpO, ScaleAmpI><<<grid, block, 0, stream>>>(
+            p_ptr,
+            static_cast<__nv_bfloat16*>(fo_ptr),
+            static_cast<__nv_bfloat16*>(fi_ptr),
+            c_cur,
+            a0,
+            no,
+            ni,
+            inv_n_speed_o,
+            inv_n_speed_i);
     } else {
-        mf_gen_basis_kernel<float, ScaleAmp><<<grid, block, 0, stream>>>(
-            p_ptr, static_cast<float*>(f_ptr), c_cur, a0, n, c_col, s_col, inv_speed);
+        mf_gen_basis_pair_kernel<float, ScaleAmpO, ScaleAmpI><<<grid, block, 0, stream>>>(
+            p_ptr,
+            static_cast<float*>(fo_ptr),
+            static_cast<float*>(fi_ptr),
+            c_cur,
+            a0,
+            no,
+            ni,
+            inv_n_speed_o,
+            inv_n_speed_i);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -593,12 +743,13 @@ inline void gemm_rm_tn(
 }
 
 // Rectangular-aware chunk sizing budgeted on (no + ni) so combined (F_i + F_o)
-// stays <= 2 MiB (<= 1 MiB in BF16) and Tensor Core chunks align to multiples of 32.
+// stays <= 8 MiB FP32 (<= 4 MiB BF16) and Tensor Core chunks align to multiples
+// of 64 in [64, 1024] for large 128x128 cuBLAS Tensor Core GEMMs!
 inline void choose_chunk_schedule(
     int B, int A, int no, int ni, int& b_micro, int& c_chunk) {
     const int sum_n = std::max(1, no + ni);
-    int c_cap = std::max(32, std::min(512, kMaxChunkBasisPairFloats / sum_n));
-    c_cap = std::max(32, c_cap & ~31);
+    int c_cap = std::max(64, std::min(1024, kMaxChunkBasisPairFloats / sum_n));
+    c_cap = std::max(64, c_cap & ~63);
     c_chunk = std::min(A, c_cap);
     int b_cap = std::max(64, kMaxHgFloats / std::max(1, c_chunk));
     if (b_cap < B && b_cap >= 64) {
@@ -688,18 +839,16 @@ inline void launch_matrix_free_forward(
     void* fo_ptr = fo_buf.data_ptr();
     void* h_ptr = h_buf.data_ptr();
 
-    const double inv_speed_i = split_fourier_inv_speed(ni);
-    const double inv_speed_o = split_fourier_inv_speed(no);
+    const double inv_n_speed_i = split_fourier_inv_speed(ni) / static_cast<double>(ni);
+    const double inv_n_speed_o = split_fourier_inv_speed(no) / static_cast<double>(no);
 
-    // Outer loop over atom chunks: generate F_i and (amp * F_o) ONCE per atom!
+    // Outer loop over atom chunks: fused 2D launch generates (amp * F_o) and F_i ONCE per atom!
     for (int a0 = 0; a0 < A; a0 += c_chunk) {
         const int c_cur = std::min(c_chunk, A - a0);
         const float y_beta = (a0 > 0) ? 1.0f : 0.0f;
 
-        mf_detail::launch_gen_basis</*ScaleAmp=*/false>(
-            p_ptr, fi_ptr, c_cur, a0, ni, /*c_col=*/3, /*s_col=*/4, inv_speed_i, prec, stream);
-        mf_detail::launch_gen_basis</*ScaleAmp=*/true>(
-            p_ptr, fo_ptr, c_cur, a0, no, /*c_col=*/1, /*s_col=*/2, inv_speed_o, prec, stream);
+        mf_detail::launch_gen_basis_pair</*ScaleAmpO=*/true, /*ScaleAmpI=*/false>(
+            p_ptr, fo_ptr, fi_ptr, c_cur, a0, no, ni, inv_n_speed_o, inv_n_speed_i, prec, stream);
 
         for (int b0 = 0; b0 < B; b0 += b_micro) {
             const int b_cur = std::min(b_micro, B - b0);
@@ -855,8 +1004,8 @@ inline void launch_matrix_free_backward(
     float* u_ptr = compute_dp ? u_buf.data_ptr<float>() : nullptr;
     float* v_ptr = compute_dp ? v_buf.data_ptr<float>() : nullptr;
 
-    const double inv_speed_i = split_fourier_inv_speed(ni);
-    const double inv_speed_o = split_fourier_inv_speed(no);
+    const double inv_n_speed_i = split_fourier_inv_speed(ni) / static_cast<double>(ni);
+    const double inv_n_speed_o = split_fourier_inv_speed(no) / static_cast<double>(no);
 
     // Outer loop over atom chunks: generate basis ONCE per atom, accumulate U/V across B_micro,
     // and run ONE warp-per-atom grad_p reduction per chunk with ZERO grad_p atomics!
@@ -864,17 +1013,15 @@ inline void launch_matrix_free_backward(
         const int c_cur = std::min(c_chunk, A - a0);
         const float dx_beta = (a0 > 0) ? 1.0f : 0.0f;
 
-        // Output basis F_o_chunk[c_cur, no] is always unscaled
-        mf_detail::launch_gen_basis</*ScaleAmp=*/false>(
-            p_ptr, fo_ptr, c_cur, a0, no, /*c_col=*/1, /*s_col=*/2, inv_speed_o, prec, stream);
-
-        // Input basis F_i_chunk[c_cur, ni]: fuse amp directly if only compute_dx!
+        // Fused 2D dual-axis basis generation (fuse amp into F_i when only compute_dx!)
         if (!compute_dp) {
-            mf_detail::launch_gen_basis</*ScaleAmp=*/true>(
-                p_ptr, fi_ptr, c_cur, a0, ni, /*c_col=*/3, /*s_col=*/4, inv_speed_i, prec, stream);
+            mf_detail::launch_gen_basis_pair</*ScaleAmpO=*/false, /*ScaleAmpI=*/true>(
+                p_ptr, fo_ptr, fi_ptr, c_cur, a0, no, ni, inv_n_speed_o, inv_n_speed_i, prec,
+                stream);
         } else {
-            mf_detail::launch_gen_basis</*ScaleAmp=*/false>(
-                p_ptr, fi_ptr, c_cur, a0, ni, /*c_col=*/3, /*s_col=*/4, inv_speed_i, prec, stream);
+            mf_detail::launch_gen_basis_pair</*ScaleAmpO=*/false, /*ScaleAmpI=*/false>(
+                p_ptr, fo_ptr, fi_ptr, c_cur, a0, no, ni, inv_n_speed_o, inv_n_speed_i, prec,
+                stream);
         }
 
         for (int b0 = 0; b0 < B; b0 += b_micro) {
@@ -954,7 +1101,7 @@ inline void launch_matrix_free_backward(
             const int grid = (c_cur + mf_detail::kWarpsPerBlock - 1) / mf_detail::kWarpsPerBlock;
             const int block = mf_detail::kWarpsPerBlock * 32;
             mf_detail::mf_reduce_uv_grad_p_kernel<<<grid, block, 0, stream>>>(
-                u_ptr, v_ptr, p_ptr, gp_ptr, c_cur, a0, no, ni, inv_speed_o, inv_speed_i);
+                u_ptr, v_ptr, p_ptr, gp_ptr, c_cur, a0, no, ni, inv_n_speed_o, inv_n_speed_i);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
         }
     }

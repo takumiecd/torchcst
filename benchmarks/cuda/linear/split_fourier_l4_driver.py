@@ -6,9 +6,11 @@ Follows tools/colab-l4-pool/SKILL.md:
   (installs into a temporary job-local directory only if missing from PATH / environment).
 - Runs pytest on tests/test_split_fourier.py and tests/test_split_fourier_cuda.py and
   records exact pass/fail/skip counts to pytest_summary.json. Exits nonzero if pytest fails.
-- Runs Suite 1 (qk), Suite 2 (scaling), and Suite 3 (moment_opt) in clean subprocesses
-  and writes env.json, pytest_summary.json, bench_qk_l4.json, bench_scaling_l4.json, and
-  bench_moment_opt_l4.json under os.environ["CST_JOB_OUTPUT"] (default: ./output/l4_driver).
+- Runs Suite 1 (qk), Suite 2 (scaling), Suite 3 (moment_opt, including rectangular
+  MLP & wide W=8/W=4 NUFFT arms), and Suite 4 (multilayer 24 & 48 tables) in clean
+  subprocesses and writes env.json, pytest_summary.json, bench_qk_l4.json,
+  bench_scaling_l4.json, bench_moment_opt_l4.json, and bench_multilayer_l4.json
+  under os.environ["CST_JOB_OUTPUT"] (default: ./output/l4_driver).
 - Never detaches background processes or modifies system packages.
 """
 
@@ -306,6 +308,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--moment-steps", type=int, default=100, help="Timed steps for Suite 3 (moment_opt)."
     )
+    parser.add_argument(
+        "--multilayer-steps",
+        type=int,
+        default=100,
+        help="Timed steps for Suite 4 (multilayer 24 & 48 tables).",
+    )
     return parser
 
 
@@ -388,6 +396,16 @@ def main(argv: list[str] | None = None) -> int:
                 [
                     "--steps",
                     str(args.moment_steps),
+                    "--warmup",
+                    "12",
+                ],
+            ),
+            (
+                "multilayer",
+                "bench_multilayer_l4.json",
+                [
+                    "--steps",
+                    str(args.multilayer_steps),
                     "--warmup",
                     "12",
                 ],

@@ -19,6 +19,7 @@ from ._coordinate_step import (
     finish_atom_steps,
     prepare_atom_steps,
     run_fused_fourier_steps,
+    try_run_fused_fourier_fast_path,
 )
 from .binding import bind_atom_states, field_specs, validate_binding
 from .state import OptimizerStateAdapter, default_state_adapter
@@ -205,6 +206,8 @@ class CSTOptimizer(Optimizer):
         )
         self.base_optimizer.add_param_group(group)
         bind_atom_states(self.base_optimizer, self._sites, self._state_specs)
+        self.__dict__.pop("_fused_fourier_cache", None)
+        self.__dict__.pop("_group_validation", None)
         self._sync_from_base()
 
     def zero_grad(self, set_to_none: bool = True):
@@ -357,6 +360,16 @@ class CSTOptimizer(Optimizer):
         )
         if allow_fused_fourier and not has_base_hooks:
             _run_health_check(base)
+            if self.check_finite is False and try_run_fused_fourier_fast_path(
+                self,
+                base.param_groups,
+                is_rmsprop=is_rmsprop,
+                require_all_params=True,
+            ):
+                step_code = getattr(base, "_optimizer_step_code", None)
+                if step_code is not None:
+                    step_code()
+                return loss if has_closure else None
             groups = self._validate_groups(base.param_groups)
             protected = {
                 key
@@ -551,6 +564,8 @@ class CSTOptimizer(Optimizer):
         bind_atom_states(
             self.base_optimizer, self._sites, self._state_specs, restored=True
         )
+        self.__dict__.pop("_fused_fourier_cache", None)
+        self.__dict__.pop("_group_validation", None)
         self._sync_from_base()
 
 

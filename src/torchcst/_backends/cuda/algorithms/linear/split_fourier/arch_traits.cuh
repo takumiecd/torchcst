@@ -34,6 +34,7 @@ struct ArchTraits {
     static constexpr int kSmemBytes = 98304;
     static constexpr int kMaxThreadsPerSm = 1536;
     static constexpr int kFp64Ratio = 64;
+    static constexpr int kFwd64MinBlocks = 8;
     static constexpr bool kHasCpAsync = true;
     static constexpr bool kHasMmaSync = true;
     static constexpr bool kHasWgmma = false;
@@ -50,6 +51,7 @@ struct ArchTraits {
     static constexpr int kSmemBytes = 229376;
     static constexpr int kMaxThreadsPerSm = 2048;
     static constexpr int kFp64Ratio = 2;
+    static constexpr int kFwd64MinBlocks = 8;
     static constexpr bool kHasCpAsync = true;
     static constexpr bool kHasMmaSync = true;
     static constexpr bool kHasWgmma = false;
@@ -70,13 +72,15 @@ struct ArchTraits {
     static constexpr int kSmemBytes = 229376;
     static constexpr int kMaxThreadsPerSm = 2048;
     static constexpr int kFp64Ratio = 2;
-    static constexpr bool kHasCpAsync = true;
-    static constexpr bool kHasMmaSync = true;
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+    static constexpr int kFwd64MinBlocks = 4;
     static constexpr bool kHasWgmma = true;
 #else
+    static constexpr int kFwd64MinBlocks = 8;
     static constexpr bool kHasWgmma = false;
 #endif
+    static constexpr bool kHasCpAsync = true;
+    static constexpr bool kHasMmaSync = true;
     static constexpr bool kHasTcgen05 = false;
     static constexpr bool kHasTma = true;
     static constexpr bool kHasFp64Mma = true;
@@ -90,6 +94,7 @@ struct ArchTraits {
     static constexpr int kSmemBytes = 98304;
     static constexpr int kMaxThreadsPerSm = 1536;
     static constexpr int kFp64Ratio = 64;
+    static constexpr int kFwd64MinBlocks = 8;
     static constexpr bool kHasCpAsync = true;
     static constexpr bool kHasMmaSync = true;
     static constexpr bool kHasWgmma = false;
@@ -106,6 +111,7 @@ struct ArchTraits {
     static constexpr int kSmemBytes = 98304;
     static constexpr int kMaxThreadsPerSm = 1536;
     static constexpr int kFp64Ratio = 64;
+    static constexpr int kFwd64MinBlocks = 8;
     static constexpr bool kHasCpAsync = true;
     static constexpr bool kHasMmaSync = true;
     static constexpr bool kHasWgmma = false;
@@ -122,6 +128,7 @@ struct ArchTraits {
     static constexpr int kSmemBytes = 163840;
     static constexpr int kMaxThreadsPerSm = 2048;
     static constexpr int kFp64Ratio = 2;
+    static constexpr int kFwd64MinBlocks = 8;
     static constexpr bool kHasCpAsync = true;
     static constexpr bool kHasMmaSync = true;
     static constexpr bool kHasWgmma = false;
@@ -141,6 +148,7 @@ struct ArchTraits {
     static constexpr int kSmemBytes = 49152;
     static constexpr int kMaxThreadsPerSm = 1024;
     static constexpr int kFp64Ratio = 32;
+    static constexpr int kFwd64MinBlocks = 4;
     static constexpr bool kHasCpAsync = false;
     static constexpr bool kHasMmaSync = false;
     static constexpr bool kHasWgmma = false;

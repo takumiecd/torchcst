@@ -23,6 +23,9 @@ namespace split_fourier_update {
 using torch::Tensor;
 
 constexpr int BLOCK_THREADS = 256;
+constexpr int CST_THREADS = 128;
+constexpr int kMaxHeteroTables = 24;
+constexpr int kMaxUniformTables = 64;
 constexpr int64_t MAX_GRID_X = 2147483647LL;
 constexpr double PI = 3.141592653589793238462643383279502884;
 constexpr double TWO_PI = 6.283185307179586476925286766559005768;
@@ -39,6 +42,19 @@ struct AxisConstants {
     double m;
     double alpha;
     double coef;
+    int32_t width;
+    float m_f;
+    float m2_f;
+    float alpha_f;
+    float coef_f;
+};
+
+struct AxisConstantsF32 {
+    int32_t width;
+    float m_f;
+    float m2_f;
+    float alpha_f;
+    float coef_f;
 };
 
 struct FieldRatios {
@@ -51,7 +67,31 @@ inline AxisConstants make_axis_constants(int64_t width) {
     const double speed = PI * std::sqrt((1.0 - 1.0 / (dw * dw)) / 3.0);
     const double alpha = (PI / dw) / speed;
     const double coef = -0.75 * (dw * dw) / (dw * dw - 1.0);
-    return AxisConstants{m, alpha, coef};
+    const float m_f = static_cast<float>(m);
+    return AxisConstants{
+        m,
+        alpha,
+        coef,
+        static_cast<int32_t>(width),
+        m_f,
+        m_f * m_f,
+        static_cast<float>(alpha),
+        static_cast<float>(coef),
+    };
+}
+
+__device__ __forceinline__ AxisConstantsF32 make_axis_constants_f32(int32_t width) {
+    const float wf = static_cast<float>(width);
+    const float m_f = static_cast<float>(width >> 2);
+    const float w2_f = wf * wf;
+    const float w2m1_f = fmaf(wf, wf, -1.0f);
+    const float alpha_f = rsqrtf(w2m1_f * (1.0f / 3.0f));
+    const float coef_f = -0.75f * w2_f / w2m1_f;
+    return AxisConstantsF32{width, m_f, m_f * m_f, alpha_f, coef_f};
+}
+
+__device__ __forceinline__ AxisConstantsF32 to_axis_f32(const AxisConstants& ax) {
+    return AxisConstantsF32{ax.width, ax.m_f, ax.m2_f, ax.alpha_f, ax.coef_f};
 }
 
 __device__ __forceinline__ double load_step_next(const StepRef& ref) {
@@ -139,12 +179,43 @@ __device__ __forceinline__ T adam_update_v(T v, T g, double beta2) {
     return fma_rn(w2, mul_rn(g, g), v_scaled);
 }
 
+// Pure-FP32 variants taking host-precomputed float constants (zero FP64 ops per atom).
+__device__ __forceinline__ float adam_update_m_fp32(float m, float g, float w1) {
+    return (fabsf(w1) < 0.5f)
+        ? (m + w1 * (g - m))
+        : (g - (g - m) * (1.0f - w1));
+}
+
+__device__ __forceinline__ float adam_update_v_fp32(float v, float g, float b2, float w2) {
+    const float v_scaled = __fmul_rn(v, b2);
+    if (w2 == 1.0f) {
+        return fmaf(g, g, v_scaled);
+    }
+    return fmaf(w2, __fmul_rn(g, g), v_scaled);
+}
+
+inline double host_log_beta(double beta) {
+    return (beta > 0.0) ? std::log(beta) : 0.0;
+}
+
+inline double host_bias_correction_from_log(double log_beta, double t) {
+    return (log_beta == 0.0) ? 1.0 : -std::expm1(t * log_beta);
+}
+
 // Exact FP64 bias correction: 1 - beta^t = -expm1(t * log(beta)), safe for beta = 0 and beta = 1 - 1e-9.
 __device__ __forceinline__ double bias_correction_fp64(double beta, double t) {
     if (beta == 0.0) {
         return 1.0;
     }
     return -expm1(t * log(beta));
+}
+
+// Zero-log variant using host-precomputed log_beta = (beta > 0) ? log(beta) : 0.
+__device__ __forceinline__ double bias_correction_from_log_fp64(double log_beta, double t) {
+    if (log_beta == 0.0) {
+        return 1.0;
+    }
+    return -expm1(t * log_beta);
 }
 
 __device__ __forceinline__ double atomic_add_double(double* address, double val) {
@@ -370,8 +441,9 @@ __device__ __forceinline__ void build_transfer_fp64(
 }
 
 // Fast FP32 overlap + 5x5 transfer for T = float:
-// Keeps only the 3-FMA modular range reduction in FP64 (accurate to 1-3 FP32 ULPs
-// up to dc = 5000+ and width = 16384), running all sincosf/Taylor/3x3/5x5 math in FP32.
+// Hot normal-step path (|dc| < 16 and |theta| < 1.5, i.e. q == 0 guaranteed):
+// executes ZERO FP64 instructions. Cold large-jump branch uses 3-FMA FP64 range
+// reduction so dc up to 5000+ across width = 8..16384 stays within 1-3 FP32 ULPs.
 __device__ __forceinline__ void sinc_d012_fp32_from_trig(
     float x,
     float sx,
@@ -426,27 +498,43 @@ __device__ __forceinline__ void axis_overlap_fp32(
     float old_c,
     float ao,
     float bo,
-    const AxisConstants& ax,
+    const AxisConstantsF32& ax,
     float G[3][3]
 ) {
-    const double theta64 =
-        (static_cast<double>(new_c) - static_cast<double>(old_c)) * ax.alpha;
-    const double q = rint(theta64 * INV_PI);
-    const double tr64 = theta64 - q * PI;
-    const float sig =
-        ((static_cast<long long>(llround(fabs(q))) & 1LL) != 0LL) ? -1.0f : 1.0f;
+    const float m = ax.m_f;
+    const float m2 = ax.m2_f;
+    const float alpha = ax.alpha_f;
 
-    const double mtr64 = ax.m * tr64;
-    const double mtr_trig64 = mtr64 - rint(mtr64 * INV_2PI) * TWO_PI;
-
-    const float m = static_cast<float>(ax.m);
-    const float m2 = m * m;
-    const float alpha = static_cast<float>(ax.alpha);
-    const float tr_f = static_cast<float>(tr64);
-    const float mtr_f = static_cast<float>(mtr64);
+    const float dc_f = new_c - old_c;
+    const float theta_f = dc_f * alpha;
+    float tr_f, mtr_f, mtr_trig_f, sig;
+    if (fabsf(dc_f) < 16.0f && fabsf(theta_f) < 1.5f) {
+        // Hot path: q == 0 guaranteed, |mtr| < 7 rad -> ZERO FP64 instructions.
+        tr_f = theta_f;
+        mtr_f = m * tr_f;
+        mtr_trig_f = mtr_f;
+        sig = 1.0f;
+    } else {
+        // Cold large-jump path: exact FP64 modular range reduction.
+        const double dw = static_cast<double>(ax.width);
+        const double alpha64 = rsqrt((dw * dw - 1.0) * (1.0 / 3.0));
+        const double m64 = static_cast<double>(ax.width >> 2);
+        const double theta64 =
+            (static_cast<double>(new_c) - static_cast<double>(old_c)) * alpha64;
+        const double q = rint(theta64 * INV_PI);
+        const double tr64 = theta64 - q * PI;
+        sig = ((static_cast<long long>(llround(fabs(q))) & 1LL) != 0LL)
+            ? -1.0f
+            : 1.0f;
+        const double mtr64 = m64 * tr64;
+        const double mtr_trig64 = mtr64 - rint(mtr64 * INV_2PI) * TWO_PI;
+        tr_f = static_cast<float>(tr64);
+        mtr_f = static_cast<float>(mtr64);
+        mtr_trig_f = static_cast<float>(mtr_trig64);
+    }
 
     float sm, cm;
-    sincosf(static_cast<float>(mtr_trig64), &sm, &cm);
+    sincosf(mtr_trig_f, &sm, &cm);
 
     float a0, a1_s, a2_s;
     float b0, b1, b2;
@@ -484,8 +572,7 @@ __device__ __forceinline__ void axis_overlap_fp32(
     const float do_p = vo_m;
     const float do_m = -vo_p;
 
-    const float coef = static_cast<float>(ax.coef);
-    const float inv_den = 1.0f / (1.0f + coef * (2.0f * ao * bo));
+    const float inv_den = 1.0f / (1.0f + ax.coef_f * (2.0f * ao * bo));
 
     const float vv_s1 = vn_p * vo_p * s1_p + vn_m * vo_m * s1_m;
     G[0][0] = vn_p * vo_p * c0_p + vn_m * vo_m * c0_m;
@@ -502,8 +589,8 @@ __device__ __forceinline__ void axis_overlap_fp32(
 __device__ __forceinline__ void build_transfer_fp32(
     const float new_p[5],
     const float old_p[5],
-    const AxisConstants& ax_out,
-    const AxisConstants& ax_in,
+    const AxisConstantsF32& ax_out,
+    const AxisConstantsF32& ax_in,
     float ao_out,
     float bo_out,
     float ao_in,
@@ -555,6 +642,233 @@ __device__ __forceinline__ void build_transfer_fp32(
         #pragma unroll
         for (int j = 1; j < 5; ++j) {
             Tmat[i][j] *= ratio;
+        }
+    }
+}
+
+// Shared per-atom FP32 workers reused by single-table and multi-tensor kernels.
+// Executes ZERO FP64 instructions on normal training steps (|dc| < 16 and |theta| < 1.5).
+__device__ __forceinline__ void cst_adam_atom_fp32(
+    float* __restrict__ p,
+    const float* __restrict__ g,
+    float* __restrict__ m,
+    float* __restrict__ v,
+    int64_t base,
+    float lr_f,
+    float w1_f,
+    float b2_f,
+    float w2_f,
+    float eps_f,
+    float movement_penalty_f,
+    float amplitude_weight_decay_f,
+    float inv_bc1,
+    float inv_sqrt_bc2_rms,
+    bool use_prev_rms,
+    const AxisConstantsF32& ax_out,
+    const AxisConstantsF32& ax_in,
+    float rho_f,
+    bool transport_first,
+    bool transport_second,
+    const float ratios[5]
+) {
+    if (lr_f == 0.0f) {
+        #pragma unroll
+        for (int j = 0; j < 5; ++j) {
+            const float g_val = g[base + j];
+            m[base + j] = adam_update_m_fp32(m[base + j], g_val, w1_f);
+            v[base + j] = adam_update_v_fp32(v[base + j], g_val, b2_f, w2_f);
+        }
+        return;
+    }
+
+    float old_f[5];
+    #pragma unroll
+    for (int j = 0; j < 5; ++j) {
+        old_f[j] = p[base + j];
+    }
+
+    const bool has_penalty = (movement_penalty_f > 0.0f);
+    const bool do_transport = transport_first || transport_second;
+
+    float bo_out = 0.0f, ao_out = 1.0f;
+    float bo_in = 0.0f, ao_in = 1.0f;
+    if (has_penalty || do_transport) {
+        sincosf(old_f[2], &bo_out, &ao_out);
+        sincosf(old_f[4], &bo_in, &ao_in);
+    }
+
+    float D[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (has_penalty) {
+        const float a2 = old_f[0] * old_f[0];
+        D[0] = 1.0f;
+        D[1] = a2 * (1.0f + ax_out.coef_f * (2.0f * bo_out * ao_out));
+        D[2] = a2;
+        D[3] = a2 * (1.0f + ax_in.coef_f * (2.0f * bo_in * ao_in));
+        D[4] = a2;
+    }
+
+    const float lr_pen_f = lr_f * movement_penalty_f;
+    const float lr_wd_f = lr_f * amplitude_weight_decay_f;
+
+    float m_new[5];
+    float v_new[5];
+    float new_p_f[5];
+    #pragma unroll
+    for (int j = 0; j < 5; ++j) {
+        const float g_val = g[base + j];
+        const float m_old = m[base + j];
+        const float v_old = v[base + j];
+        const float mn = adam_update_m_fp32(m_old, g_val, w1_f);
+        const float vn = adam_update_v_fp32(v_old, g_val, b2_f, w2_f);
+        m_new[j] = mn;
+        v_new[j] = vn;
+
+        const float v_src = use_prev_rms ? v_old : vn;
+        const float rms_j = sqrtf(fmaxf(0.0f, v_src)) * inv_sqrt_bc2_rms;
+        const float h_j = rms_j + eps_f + lr_pen_f * D[j];
+        const float m_hat_j = mn * inv_bc1;
+        const float delta_j = (-lr_f * m_hat_j / h_j) * ratios[j];
+        float np = old_f[j] + delta_j;
+        if (j == 0 && lr_wd_f != 0.0f) {
+            np -= lr_wd_f * old_f[0];
+        }
+        p[base + j] = np;
+        new_p_f[j] = np;
+    }
+
+    if (do_transport) {
+        float Tmat[5][5];
+        build_transfer_fp32(
+            new_p_f, old_f, ax_out, ax_in, ao_out, bo_out, ao_in, bo_in, rho_f, Tmat
+        );
+
+        if (transport_first) {
+            #pragma unroll
+            for (int i = 0; i < 5; ++i) {
+                float acc = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 5; ++j) {
+                    acc = fmaf(Tmat[i][j], m_new[j], acc);
+                }
+                m[base + i] = acc;
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                m[base + j] = m_new[j];
+            }
+        }
+
+        if (transport_second) {
+            #pragma unroll
+            for (int i = 0; i < 5; ++i) {
+                float acc = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 5; ++j) {
+                    const float tij = Tmat[i][j];
+                    acc = fmaf(tij * tij, v_new[j], acc);
+                }
+                v[base + i] = acc;
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                v[base + j] = v_new[j];
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 5; ++j) {
+            m[base + j] = m_new[j];
+            v[base + j] = v_new[j];
+        }
+    }
+}
+
+__device__ __forceinline__ void cst_rmsprop_atom_fp32(
+    float* __restrict__ p,
+    const float* __restrict__ g,
+    float* __restrict__ v,
+    int64_t base,
+    float lr_f,
+    float alpha_f,
+    float w_alpha_f,
+    float eps_f,
+    float movement_penalty_f,
+    const AxisConstantsF32& ax_out,
+    const AxisConstantsF32& ax_in,
+    float rho_f,
+    bool transport_second,
+    const float ratios[5]
+) {
+    if (lr_f == 0.0f) {
+        #pragma unroll
+        for (int j = 0; j < 5; ++j) {
+            const float g_val = g[base + j];
+            v[base + j] = adam_update_v_fp32(v[base + j], g_val, alpha_f, w_alpha_f);
+        }
+        return;
+    }
+
+    float old_f[5];
+    #pragma unroll
+    for (int j = 0; j < 5; ++j) {
+        old_f[j] = p[base + j];
+    }
+
+    const bool has_penalty = (movement_penalty_f > 0.0f);
+    float bo_out = 0.0f, ao_out = 1.0f;
+    float bo_in = 0.0f, ao_in = 1.0f;
+    if (has_penalty || transport_second) {
+        sincosf(old_f[2], &bo_out, &ao_out);
+        sincosf(old_f[4], &bo_in, &ao_in);
+    }
+
+    float D[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (has_penalty) {
+        const float a2 = old_f[0] * old_f[0];
+        D[0] = 1.0f;
+        D[1] = a2 * (1.0f + ax_out.coef_f * (2.0f * bo_out * ao_out));
+        D[2] = a2;
+        D[3] = a2 * (1.0f + ax_in.coef_f * (2.0f * bo_in * ao_in));
+        D[4] = a2;
+    }
+
+    const float lr_pen_f = lr_f * movement_penalty_f;
+    float v_new[5];
+    float new_p_f[5];
+    #pragma unroll
+    for (int j = 0; j < 5; ++j) {
+        const float g_val = g[base + j];
+        const float vn = adam_update_v_fp32(v[base + j], g_val, alpha_f, w_alpha_f);
+        v_new[j] = vn;
+        const float rms_j = sqrtf(fmaxf(0.0f, vn));
+        const float h_j = rms_j + eps_f + lr_pen_f * D[j];
+        const float delta_j = (-lr_f * g_val / h_j) * ratios[j];
+        const float np = old_f[j] + delta_j;
+        p[base + j] = np;
+        new_p_f[j] = np;
+    }
+
+    if (transport_second) {
+        float Tmat[5][5];
+        build_transfer_fp32(
+            new_p_f, old_f, ax_out, ax_in, ao_out, bo_out, ao_in, bo_in, rho_f, Tmat
+        );
+        #pragma unroll
+        for (int i = 0; i < 5; ++i) {
+            float acc = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                const float tij = Tmat[i][j];
+                acc = fmaf(tij * tij, v_new[j], acc);
+            }
+            v[base + i] = acc;
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 5; ++j) {
+            v[base + j] = v_new[j];
         }
     }
 }
@@ -1083,10 +1397,16 @@ __global__ void cst_adam_kernel(
     T* __restrict__ m,
     T* __restrict__ v,
     StepRef ref,
+    bool bump_step_in_kernel,
     int64_t A,
     double lr,
     double beta1,
     double beta2,
+    double log_beta1,
+    double log_beta2,
+    double host_bc1,
+    double host_inv_sqrt_bc2_rms,
+    bool host_use_prev_rms,
     double eps,
     double movement_penalty,
     double amplitude_weight_decay,
@@ -1097,25 +1417,46 @@ __global__ void cst_adam_kernel(
     bool transport_second,
     FieldRatios ratios
 ) {
-    // Compute grid-uniform FP64 bias corrections once per block (1 thread per 64/128)
-    // so the 1:64 FP64 pipe is never hit by log/expm1/rsqrt per atom.
+    // Compute grid-uniform FP64 bias corrections once per block (1 thread per 128)
+    // using host-precomputed log(beta1), log(beta2) (ZERO device log(double) calls,
+    // and ZERO device expm1(double) calls when step is host-resident!).
+    // When gridDim.x == 1 (A <= 128), thread 0 also writes back the incremented step
+    // directly here (eliminating the 2nd bump_step_kernel launch cleanly with zero race).
     __shared__ double s_bc1;
     __shared__ double s_inv_sqrt_bc2_rms;
     __shared__ float s_inv_bc1_f;
     __shared__ float s_inv_sqrt_bc2_rms_f;
+    __shared__ float s_w1_f;
+    __shared__ float s_b2_f;
+    __shared__ float s_w2_f;
     __shared__ int s_use_prev_rms;
     if (threadIdx.x == 0) {
-        const double t = load_step_next(ref);
-        const double bc1 = bias_correction_fp64(beta1, t);
-        const double bc2 = bias_correction_fp64(beta2, t);
-        const bool use_prev = (movement_penalty > 0.0) && (t > 1.0);
-        const double bc2_rms =
-            use_prev ? bias_correction_fp64(beta2, t - 1.0) : bc2;
-        const double inv_sqrt_bc2 = rsqrt(bc2_rms);
+        double bc1;
+        double inv_sqrt_bc2;
+        bool use_prev;
+        if (ref.kind == 0) {
+            bc1 = host_bc1;
+            inv_sqrt_bc2 = host_inv_sqrt_bc2_rms;
+            use_prev = host_use_prev_rms;
+        } else {
+            const double t = load_step_next(ref);
+            use_prev = (movement_penalty > 0.0) && (t > 1.0);
+            bc1 = bias_correction_from_log_fp64(log_beta1, t);
+            const double bc2_rms = bias_correction_from_log_fp64(
+                log_beta2, use_prev ? (t - 1.0) : t
+            );
+            inv_sqrt_bc2 = rsqrt(bc2_rms);
+            if (bump_step_in_kernel) {
+                store_step(ref, t);
+            }
+        }
         s_bc1 = bc1;
         s_inv_sqrt_bc2_rms = inv_sqrt_bc2;
         s_inv_bc1_f = static_cast<float>(1.0 / bc1);
         s_inv_sqrt_bc2_rms_f = static_cast<float>(inv_sqrt_bc2);
+        s_w1_f = static_cast<float>(1.0 - beta1);
+        s_b2_f = static_cast<float>(beta2);
+        s_w2_f = static_cast<float>(1.0 - beta2);
         s_use_prev_rms = use_prev ? 1 : 0;
     }
     __syncthreads();
@@ -1129,132 +1470,36 @@ __global__ void cst_adam_kernel(
     const bool use_prev_rms = (s_use_prev_rms != 0);
 
     if constexpr (std::is_same_v<T, float>) {
-        float m_new[5];
-        float v_new[5];
-        float old_f[5];
-        float v_old_f[5];
-        #pragma unroll
-        for (int j = 0; j < 5; ++j) {
-            const float g_val = g[base + j];
-            const float m_old = m[base + j];
-            const float v_old = v[base + j];
-            old_f[j] = p[base + j];
-            v_old_f[j] = v_old;
-            m_new[j] = adam_update_m(m_old, g_val, beta1);
-            v_new[j] = adam_update_v(v_old, g_val, beta2);
-        }
-
-        if (lr == 0.0) {
-            #pragma unroll
-            for (int j = 0; j < 5; ++j) {
-                m[base + j] = m_new[j];
-                v[base + j] = v_new[j];
-            }
-            return;
-        }
-
-        const bool has_penalty = (movement_penalty > 0.0);
-        const bool do_transport = transport_first || transport_second;
-
-        float bo_out = 0.0f, ao_out = 1.0f;
-        float bo_in = 0.0f, ao_in = 1.0f;
-        if (has_penalty || do_transport) {
-            sincosf(old_f[2], &bo_out, &ao_out);
-            sincosf(old_f[4], &bo_in, &ao_in);
-        }
-
-        float D[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        if (has_penalty) {
-            const float a2 = old_f[0] * old_f[0];
-            const float coef_o = static_cast<float>(ax_out.coef);
-            const float coef_i = static_cast<float>(ax_in.coef);
-            D[0] = 1.0f;
-            D[1] = a2 * (1.0f + coef_o * (2.0f * bo_out * ao_out));
-            D[2] = a2;
-            D[3] = a2 * (1.0f + coef_i * (2.0f * bo_in * ao_in));
-            D[4] = a2;
-        }
-
-        const float lr_f = static_cast<float>(lr);
-        const float eps_f = static_cast<float>(eps);
-        const float lr_pen_f = static_cast<float>(lr * movement_penalty);
-        const float lr_wd_f = static_cast<float>(lr * amplitude_weight_decay);
-        const float inv_bc1 = s_inv_bc1_f;
-        const float inv_sqrt_bc2_rms = s_inv_sqrt_bc2_rms_f;
-
-        float new_p_f[5];
-        #pragma unroll
-        for (int j = 0; j < 5; ++j) {
-            const float v_src = use_prev_rms ? v_old_f[j] : v_new[j];
-            const float rms_j = sqrtf(fmaxf(0.0f, v_src)) * inv_sqrt_bc2_rms;
-            const float h_j = rms_j + eps_f + lr_pen_f * D[j];
-            const float m_hat_j = m_new[j] * inv_bc1;
-            const float delta_j =
-                (-lr_f * m_hat_j / h_j) * static_cast<float>(ratios.r[j]);
-            float np = old_f[j] + delta_j;
-            if (j == 0 && lr_wd_f != 0.0f) {
-                np -= lr_wd_f * old_f[0];
-            }
-            p[base + j] = np;
-            new_p_f[j] = np;
-        }
-
-        if (do_transport) {
-            float Tmat[5][5];
-            build_transfer_fp32(
-                new_p_f,
-                old_f,
-                ax_out,
-                ax_in,
-                ao_out,
-                bo_out,
-                ao_in,
-                bo_in,
-                static_cast<float>(rho),
-                Tmat
-            );
-
-            if (transport_first) {
-                #pragma unroll
-                for (int i = 0; i < 5; ++i) {
-                    float acc = 0.0f;
-                    #pragma unroll
-                    for (int j = 0; j < 5; ++j) {
-                        acc = fmaf(Tmat[i][j], m_new[j], acc);
-                    }
-                    m[base + i] = acc;
-                }
-            } else {
-                #pragma unroll
-                for (int j = 0; j < 5; ++j) {
-                    m[base + j] = m_new[j];
-                }
-            }
-
-            if (transport_second) {
-                #pragma unroll
-                for (int i = 0; i < 5; ++i) {
-                    float acc = 0.0f;
-                    #pragma unroll
-                    for (int j = 0; j < 5; ++j) {
-                        const float tij = Tmat[i][j];
-                        acc = fmaf(tij * tij, v_new[j], acc);
-                    }
-                    v[base + i] = acc;
-                }
-            } else {
-                #pragma unroll
-                for (int j = 0; j < 5; ++j) {
-                    v[base + j] = v_new[j];
-                }
-            }
-        } else {
-            #pragma unroll
-            for (int j = 0; j < 5; ++j) {
-                m[base + j] = m_new[j];
-                v[base + j] = v_new[j];
-            }
-        }
+        const float ratios_f[5] = {
+            static_cast<float>(ratios.r[0]),
+            static_cast<float>(ratios.r[1]),
+            static_cast<float>(ratios.r[2]),
+            static_cast<float>(ratios.r[3]),
+            static_cast<float>(ratios.r[4]),
+        };
+        cst_adam_atom_fp32(
+            p,
+            g,
+            m,
+            v,
+            base,
+            static_cast<float>(lr),
+            s_w1_f,
+            s_b2_f,
+            s_w2_f,
+            static_cast<float>(eps),
+            static_cast<float>(movement_penalty),
+            static_cast<float>(amplitude_weight_decay),
+            s_inv_bc1_f,
+            s_inv_sqrt_bc2_rms_f,
+            use_prev_rms,
+            to_axis_f32(ax_out),
+            to_axis_f32(ax_in),
+            static_cast<float>(rho),
+            transport_first,
+            transport_second,
+            ratios_f
+        );
     } else {
         T m_new[5];
         T v_new[5];
@@ -1382,9 +1627,12 @@ __global__ void cst_rmsprop_kernel(
     T* __restrict__ p,
     const T* __restrict__ g,
     T* __restrict__ v,
+    StepRef ref,
     int64_t A,
     double lr,
     double alpha,
+    float alpha_f,
+    float w_alpha_f,
     double eps,
     double movement_penalty,
     AxisConstants ax_out,
@@ -1393,6 +1641,12 @@ __global__ void cst_rmsprop_kernel(
     bool transport_second,
     FieldRatios ratios
 ) {
+    // RMSprop has no bias correction, so no other block reads `ref`:
+    // block 0 thread 0 can safely bump `ref` in-place for any A (1 launch total!).
+    if (ref.kind != 0 && blockIdx.x == 0 && threadIdx.x == 0) {
+        store_step(ref, load_step_next(ref));
+    }
+
     const int64_t a = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (a >= A) {
         return;
@@ -1401,91 +1655,29 @@ __global__ void cst_rmsprop_kernel(
     const int64_t base = a * 5;
 
     if constexpr (std::is_same_v<T, float>) {
-        float v_new[5];
-        float old_f[5];
-        float g_f[5];
-        #pragma unroll
-        for (int j = 0; j < 5; ++j) {
-            const float g_val = g[base + j];
-            const float v_old = v[base + j];
-            old_f[j] = p[base + j];
-            g_f[j] = g_val;
-            v_new[j] = adam_update_v(v_old, g_val, alpha);
-        }
-
-        if (lr == 0.0) {
-            #pragma unroll
-            for (int j = 0; j < 5; ++j) {
-                v[base + j] = v_new[j];
-            }
-            return;
-        }
-
-        const bool has_penalty = (movement_penalty > 0.0);
-        float bo_out = 0.0f, ao_out = 1.0f;
-        float bo_in = 0.0f, ao_in = 1.0f;
-        if (has_penalty || transport_second) {
-            sincosf(old_f[2], &bo_out, &ao_out);
-            sincosf(old_f[4], &bo_in, &ao_in);
-        }
-
-        float D[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        if (has_penalty) {
-            const float a2 = old_f[0] * old_f[0];
-            const float coef_o = static_cast<float>(ax_out.coef);
-            const float coef_i = static_cast<float>(ax_in.coef);
-            D[0] = 1.0f;
-            D[1] = a2 * (1.0f + coef_o * (2.0f * bo_out * ao_out));
-            D[2] = a2;
-            D[3] = a2 * (1.0f + coef_i * (2.0f * bo_in * ao_in));
-            D[4] = a2;
-        }
-
-        const float lr_f = static_cast<float>(lr);
-        const float eps_f = static_cast<float>(eps);
-        const float lr_pen_f = static_cast<float>(lr * movement_penalty);
-        float new_p_f[5];
-        #pragma unroll
-        for (int j = 0; j < 5; ++j) {
-            const float rms_j = sqrtf(fmaxf(0.0f, v_new[j]));
-            const float h_j = rms_j + eps_f + lr_pen_f * D[j];
-            const float delta_j =
-                (-lr_f * g_f[j] / h_j) * static_cast<float>(ratios.r[j]);
-            const float np = old_f[j] + delta_j;
-            p[base + j] = np;
-            new_p_f[j] = np;
-        }
-
-        if (transport_second) {
-            float Tmat[5][5];
-            build_transfer_fp32(
-                new_p_f,
-                old_f,
-                ax_out,
-                ax_in,
-                ao_out,
-                bo_out,
-                ao_in,
-                bo_in,
-                static_cast<float>(rho),
-                Tmat
-            );
-            #pragma unroll
-            for (int i = 0; i < 5; ++i) {
-                float acc = 0.0f;
-                #pragma unroll
-                for (int j = 0; j < 5; ++j) {
-                    const float tij = Tmat[i][j];
-                    acc = fmaf(tij * tij, v_new[j], acc);
-                }
-                v[base + i] = acc;
-            }
-        } else {
-            #pragma unroll
-            for (int j = 0; j < 5; ++j) {
-                v[base + j] = v_new[j];
-            }
-        }
+        const float ratios_f[5] = {
+            static_cast<float>(ratios.r[0]),
+            static_cast<float>(ratios.r[1]),
+            static_cast<float>(ratios.r[2]),
+            static_cast<float>(ratios.r[3]),
+            static_cast<float>(ratios.r[4]),
+        };
+        cst_rmsprop_atom_fp32(
+            p,
+            g,
+            v,
+            base,
+            static_cast<float>(lr),
+            alpha_f,
+            w_alpha_f,
+            static_cast<float>(eps),
+            static_cast<float>(movement_penalty),
+            to_axis_f32(ax_out),
+            to_axis_f32(ax_in),
+            static_cast<float>(rho),
+            transport_second,
+            ratios_f
+        );
     } else {
         T v_new[5];
         double old_d[5];
@@ -1555,6 +1747,479 @@ __global__ void cst_rmsprop_kernel(
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 7. True Single-Launch Multi-Tensor FP32 Kernels
+//    - Uniform-hyperparam kernels: up to 64 tables per launch (<= 3.5KB args,
+//      strictly < 4KB cmem[0] including CUDA runtime header!).
+//    - Heterogeneous fallback kernels: up to 24 tables per launch (<= 3.3KB args,
+//      strictly < 4KB cmem[0]!).
+//    Both cache AxisConstantsF32 + bias corrections ONCE per local table in SMEM
+//    and use host-precomputed log(beta) (zero device log(double), zero per-thread
+//    rsqrtf/fdiv for axis constants, zero cudaMalloc, 100% CUDA Graph capturable).
+// ---------------------------------------------------------------------------
+
+struct MultiTableAdamUniformArgs {
+    float* p[kMaxUniformTables];
+    const float* g[kMaxUniformTables];
+    float* m[kMaxUniformTables];
+    float* v[kMaxUniformTables];
+    void* step_ptr[kMaxUniformTables];
+    double log_beta1;
+    double log_beta2;
+    int32_t cum_atoms[kMaxUniformTables + 1];
+    float rho[kMaxUniformTables];
+    float shared_inv_bc1;
+    float shared_inv_sqrt_bc2_rms;
+    float lr;
+    float w1;
+    float b2;
+    float w2;
+    float eps;
+    float movement_penalty;
+    float amplitude_weight_decay;
+    float ratios[5];
+    int32_t num_tables;
+    uint16_t n_out[kMaxUniformTables];
+    uint16_t n_in[kMaxUniformTables];
+    uint8_t step_kind[kMaxUniformTables];
+    uint8_t shared_use_prev_rms;
+    uint8_t transport_first;
+    uint8_t transport_second;
+    uint8_t bump_steps_in_kernel;
+};
+static_assert(
+    sizeof(MultiTableAdamUniformArgs) <= 3600,
+    "MultiTableAdamUniformArgs must stay comfortably below 4KB cmem[0] limit"
+);
+
+struct MultiTableRMSpropUniformArgs {
+    float* p[kMaxUniformTables];
+    const float* g[kMaxUniformTables];
+    float* v[kMaxUniformTables];
+    void* step_ptr[kMaxUniformTables];
+    int32_t cum_atoms[kMaxUniformTables + 1];
+    float rho[kMaxUniformTables];
+    float lr;
+    float alpha_f;
+    float w_alpha_f;
+    float eps;
+    float movement_penalty;
+    float ratios[5];
+    int32_t num_tables;
+    uint16_t n_out[kMaxUniformTables];
+    uint16_t n_in[kMaxUniformTables];
+    uint8_t step_kind[kMaxUniformTables];
+    uint8_t transport_second;
+};
+static_assert(
+    sizeof(MultiTableRMSpropUniformArgs) <= 3100,
+    "MultiTableRMSpropUniformArgs must stay comfortably below 4KB cmem[0] limit"
+);
+
+struct MultiTableAdamArgs {
+    float* p[kMaxHeteroTables];
+    const float* g[kMaxHeteroTables];
+    float* m[kMaxHeteroTables];
+    float* v[kMaxHeteroTables];
+    void* step_ptr[kMaxHeteroTables];
+    double step_val[kMaxHeteroTables];
+    double log_beta1[kMaxHeteroTables];
+    double log_beta2[kMaxHeteroTables];
+    int64_t cum_atoms[kMaxHeteroTables + 1];
+    float lr[kMaxHeteroTables];
+    float w1[kMaxHeteroTables];
+    float b2[kMaxHeteroTables];
+    float w2[kMaxHeteroTables];
+    float eps[kMaxHeteroTables];
+    float movement_penalty[kMaxHeteroTables];
+    float amplitude_weight_decay[kMaxHeteroTables];
+    float rho[kMaxHeteroTables];
+    int32_t n_out[kMaxHeteroTables];
+    int32_t n_in[kMaxHeteroTables];
+    float ratios[kMaxHeteroTables][5];
+    uint8_t step_kind[kMaxHeteroTables];
+    int32_t num_tables;
+    uint8_t transport_first;
+    uint8_t transport_second;
+    uint8_t bump_steps_in_kernel;
+};
+static_assert(
+    sizeof(MultiTableAdamArgs) <= 3500,
+    "MultiTableAdamArgs must stay comfortably below 4KB cmem[0] limit"
+);
+
+struct MultiTableRMSpropArgs {
+    float* p[kMaxHeteroTables];
+    const float* g[kMaxHeteroTables];
+    float* v[kMaxHeteroTables];
+    void* step_ptr[kMaxHeteroTables];
+    int64_t cum_atoms[kMaxHeteroTables + 1];
+    float lr[kMaxHeteroTables];
+    float alpha_f[kMaxHeteroTables];
+    float w_alpha_f[kMaxHeteroTables];
+    float eps[kMaxHeteroTables];
+    float movement_penalty[kMaxHeteroTables];
+    float rho[kMaxHeteroTables];
+    int32_t n_out[kMaxHeteroTables];
+    int32_t n_in[kMaxHeteroTables];
+    float ratios[kMaxHeteroTables][5];
+    uint8_t step_kind[kMaxHeteroTables];
+    int32_t num_tables;
+    uint8_t transport_second;
+};
+static_assert(
+    sizeof(MultiTableRMSpropArgs) <= 2600,
+    "MultiTableRMSpropArgs must stay comfortably below 4KB cmem[0] limit"
+);
+
+struct MultiStepBumpArgs {
+    void* ptr[kMaxUniformTables];
+    uint8_t kind[kMaxUniformTables];
+    int32_t count;
+};
+
+__global__ void bump_steps_multi_kernel(MultiStepBumpArgs args) {
+    const int i = threadIdx.x;
+    if (i < args.count) {
+        const StepRef ref{args.ptr[i], 0.0, static_cast<int>(args.kind[i])};
+        store_step(ref, load_step_next(ref));
+    }
+}
+
+template <typename IndexT>
+__device__ __forceinline__ int find_table_idx(
+    const IndexT* cum_atoms,
+    int num_tables,
+    IndexT global_a
+) {
+    int lo = 0;
+    int hi = num_tables;
+    while (lo + 1 < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (cum_atoms[mid] <= global_a) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+__launch_bounds__(128)
+__global__ void cst_adam_multitensor_uniform_kernel(MultiTableAdamUniformArgs args) {
+    const int32_t total_atoms = args.cum_atoms[args.num_tables];
+    const int32_t block_start =
+        static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x);
+    if (block_start >= total_atoms) {
+        return;
+    }
+    const int32_t block_end =
+        (block_start + static_cast<int32_t>(blockDim.x) - 1 < total_atoms)
+            ? (block_start + static_cast<int32_t>(blockDim.x) - 1)
+            : (total_atoms - 1);
+
+    const int t_first = find_table_idx(args.cum_atoms, args.num_tables, block_start);
+    const int t_last = find_table_idx(args.cum_atoms, args.num_tables, block_end);
+    const int n_local_tables = t_last - t_first + 1;
+
+    // Only 1..n_local_tables threads compute bias corrections (zero device log!)
+    // and AxisConstantsF32 (zero per-thread rsqrtf/fdiv!) into shared memory.
+    __shared__ float s_inv_bc1[kMaxUniformTables];
+    __shared__ float s_inv_sqrt_bc2_rms[kMaxUniformTables];
+    __shared__ uint8_t s_use_prev_rms[kMaxUniformTables];
+    __shared__ AxisConstantsF32 s_ax_out[kMaxUniformTables];
+    __shared__ AxisConstantsF32 s_ax_in[kMaxUniformTables];
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < n_local_tables) {
+        const int ti = t_first + tid;
+        if (args.step_kind[ti] == 0) {
+            s_inv_bc1[tid] = args.shared_inv_bc1;
+            s_inv_sqrt_bc2_rms[tid] = args.shared_inv_sqrt_bc2_rms;
+            s_use_prev_rms[tid] = args.shared_use_prev_rms;
+        } else {
+            const StepRef sref{
+                args.step_ptr[ti],
+                0.0,
+                static_cast<int>(args.step_kind[ti]),
+            };
+            const double t = load_step_next(sref);
+            const bool use_prev = (args.movement_penalty > 0.0f) && (t > 1.0);
+            const double bc1 = bias_correction_from_log_fp64(args.log_beta1, t);
+            const double bc2_rms = bias_correction_from_log_fp64(
+                args.log_beta2, use_prev ? (t - 1.0) : t
+            );
+            s_inv_bc1[tid] = static_cast<float>(1.0 / bc1);
+            s_inv_sqrt_bc2_rms[tid] = static_cast<float>(rsqrt(bc2_rms));
+            s_use_prev_rms[tid] = use_prev ? 1 : 0;
+            if (args.bump_steps_in_kernel) {
+                store_step(sref, t);
+            }
+        }
+
+        const int32_t no = static_cast<int32_t>(args.n_out[ti]);
+        const int32_t ni = static_cast<int32_t>(args.n_in[ti]);
+        const AxisConstantsF32 ax_o = make_axis_constants_f32(no);
+        s_ax_out[tid] = ax_o;
+        s_ax_in[tid] = (ni == no) ? ax_o : make_axis_constants_f32(ni);
+    }
+    __syncthreads();
+
+    const int32_t global_a = block_start + static_cast<int32_t>(threadIdx.x);
+    if (global_a >= total_atoms) {
+        return;
+    }
+
+    const int ti = (t_first == t_last)
+        ? t_first
+        : find_table_idx(args.cum_atoms, args.num_tables, global_a);
+    const int local_ti = ti - t_first;
+    const int64_t base = static_cast<int64_t>(global_a - args.cum_atoms[ti]) * 5;
+
+    cst_adam_atom_fp32(
+        args.p[ti],
+        args.g[ti],
+        args.m[ti],
+        args.v[ti],
+        base,
+        args.lr,
+        args.w1,
+        args.b2,
+        args.w2,
+        args.eps,
+        args.movement_penalty,
+        args.amplitude_weight_decay,
+        s_inv_bc1[local_ti],
+        s_inv_sqrt_bc2_rms[local_ti],
+        s_use_prev_rms[local_ti] != 0,
+        s_ax_out[local_ti],
+        s_ax_in[local_ti],
+        args.rho[ti],
+        args.transport_first != 0,
+        args.transport_second != 0,
+        args.ratios
+    );
+}
+
+__launch_bounds__(128)
+__global__ void cst_rmsprop_multitensor_uniform_kernel(MultiTableRMSpropUniformArgs args) {
+    const int32_t total_atoms = args.cum_atoms[args.num_tables];
+    const int32_t block_start =
+        static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x);
+    if (block_start >= total_atoms) {
+        return;
+    }
+
+    // RMSprop has no bias correction, so block 0 bumps all up to 64 CUDA step counters
+    // in parallel in the same single kernel launch (zero 2nd launch!).
+    const int tid = static_cast<int>(threadIdx.x);
+    if (blockIdx.x == 0 && tid < args.num_tables) {
+        if (args.step_kind[tid] != 0) {
+            const StepRef sref{args.step_ptr[tid], 0.0, static_cast<int>(args.step_kind[tid])};
+            store_step(sref, load_step_next(sref));
+        }
+    }
+
+    const int32_t block_end =
+        (block_start + static_cast<int32_t>(blockDim.x) - 1 < total_atoms)
+            ? (block_start + static_cast<int32_t>(blockDim.x) - 1)
+            : (total_atoms - 1);
+    const int t_first = find_table_idx(args.cum_atoms, args.num_tables, block_start);
+    const int t_last = find_table_idx(args.cum_atoms, args.num_tables, block_end);
+    const int n_local_tables = t_last - t_first + 1;
+
+    __shared__ AxisConstantsF32 s_ax_out[kMaxUniformTables];
+    __shared__ AxisConstantsF32 s_ax_in[kMaxUniformTables];
+    if (tid < n_local_tables) {
+        const int ti = t_first + tid;
+        const int32_t no = static_cast<int32_t>(args.n_out[ti]);
+        const int32_t ni = static_cast<int32_t>(args.n_in[ti]);
+        const AxisConstantsF32 ax_o = make_axis_constants_f32(no);
+        s_ax_out[tid] = ax_o;
+        s_ax_in[tid] = (ni == no) ? ax_o : make_axis_constants_f32(ni);
+    }
+    __syncthreads();
+
+    const int32_t global_a = block_start + static_cast<int32_t>(threadIdx.x);
+    if (global_a >= total_atoms) {
+        return;
+    }
+
+    const int ti = (t_first == t_last)
+        ? t_first
+        : find_table_idx(args.cum_atoms, args.num_tables, global_a);
+    const int local_ti = ti - t_first;
+    const int64_t base = static_cast<int64_t>(global_a - args.cum_atoms[ti]) * 5;
+
+    cst_rmsprop_atom_fp32(
+        args.p[ti],
+        args.g[ti],
+        args.v[ti],
+        base,
+        args.lr,
+        args.alpha_f,
+        args.w_alpha_f,
+        args.eps,
+        args.movement_penalty,
+        s_ax_out[local_ti],
+        s_ax_in[local_ti],
+        args.rho[ti],
+        args.transport_second != 0,
+        args.ratios
+    );
+}
+
+__launch_bounds__(128)
+__global__ void cst_adam_multitensor_kernel(MultiTableAdamArgs args) {
+    const int64_t total_atoms = args.cum_atoms[args.num_tables];
+    const int64_t block_start = static_cast<int64_t>(blockIdx.x) * blockDim.x;
+    if (block_start >= total_atoms) {
+        return;
+    }
+    const int64_t block_end =
+        (block_start + blockDim.x - 1 < total_atoms)
+            ? (block_start + blockDim.x - 1)
+            : (total_atoms - 1);
+
+    const int t_first = find_table_idx(args.cum_atoms, args.num_tables, block_start);
+    const int t_last = find_table_idx(args.cum_atoms, args.num_tables, block_end);
+    const int n_local_tables = t_last - t_first + 1;
+
+    __shared__ float s_inv_bc1[kMaxHeteroTables];
+    __shared__ float s_inv_sqrt_bc2_rms[kMaxHeteroTables];
+    __shared__ uint8_t s_use_prev_rms[kMaxHeteroTables];
+    __shared__ AxisConstantsF32 s_ax_out[kMaxHeteroTables];
+    __shared__ AxisConstantsF32 s_ax_in[kMaxHeteroTables];
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < n_local_tables) {
+        const int ti = t_first + tid;
+        const StepRef sref{
+            args.step_ptr[ti],
+            args.step_val[ti],
+            static_cast<int>(args.step_kind[ti]),
+        };
+        const double t = load_step_next(sref);
+        const bool use_prev = (args.movement_penalty[ti] > 0.0f) && (t > 1.0);
+        const double bc1 = bias_correction_from_log_fp64(args.log_beta1[ti], t);
+        const double bc2_rms = bias_correction_from_log_fp64(
+            args.log_beta2[ti], use_prev ? (t - 1.0) : t
+        );
+        s_inv_bc1[tid] = static_cast<float>(1.0 / bc1);
+        s_inv_sqrt_bc2_rms[tid] = static_cast<float>(rsqrt(bc2_rms));
+        s_use_prev_rms[tid] = use_prev ? 1 : 0;
+
+        const int32_t no = args.n_out[ti];
+        const int32_t ni = args.n_in[ti];
+        const AxisConstantsF32 ax_o = make_axis_constants_f32(no);
+        s_ax_out[tid] = ax_o;
+        s_ax_in[tid] = (ni == no) ? ax_o : make_axis_constants_f32(ni);
+
+        if (args.bump_steps_in_kernel && args.step_kind[ti] != 0) {
+            store_step(sref, t);
+        }
+    }
+    __syncthreads();
+
+    const int64_t global_a = block_start + threadIdx.x;
+    if (global_a >= total_atoms) {
+        return;
+    }
+
+    const int ti = (t_first == t_last)
+        ? t_first
+        : find_table_idx(args.cum_atoms, args.num_tables, global_a);
+    const int local_ti = ti - t_first;
+    const int64_t base = (global_a - args.cum_atoms[ti]) * 5;
+
+    cst_adam_atom_fp32(
+        args.p[ti],
+        args.g[ti],
+        args.m[ti],
+        args.v[ti],
+        base,
+        args.lr[ti],
+        args.w1[ti],
+        args.b2[ti],
+        args.w2[ti],
+        args.eps[ti],
+        args.movement_penalty[ti],
+        args.amplitude_weight_decay[ti],
+        s_inv_bc1[local_ti],
+        s_inv_sqrt_bc2_rms[local_ti],
+        s_use_prev_rms[local_ti] != 0,
+        s_ax_out[local_ti],
+        s_ax_in[local_ti],
+        args.rho[ti],
+        args.transport_first != 0,
+        args.transport_second != 0,
+        args.ratios[ti]
+    );
+}
+
+__launch_bounds__(128)
+__global__ void cst_rmsprop_multitensor_kernel(MultiTableRMSpropArgs args) {
+    const int64_t total_atoms = args.cum_atoms[args.num_tables];
+    const int64_t block_start = static_cast<int64_t>(blockIdx.x) * blockDim.x;
+    if (block_start >= total_atoms) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    if (blockIdx.x == 0 && tid < args.num_tables) {
+        if (args.step_kind[tid] != 0) {
+            const StepRef sref{args.step_ptr[tid], 0.0, static_cast<int>(args.step_kind[tid])};
+            store_step(sref, load_step_next(sref));
+        }
+    }
+
+    const int64_t block_end =
+        (block_start + blockDim.x - 1 < total_atoms)
+            ? (block_start + blockDim.x - 1)
+            : (total_atoms - 1);
+    const int t_first = find_table_idx(args.cum_atoms, args.num_tables, block_start);
+    const int t_last = find_table_idx(args.cum_atoms, args.num_tables, block_end);
+    const int n_local_tables = t_last - t_first + 1;
+
+    __shared__ AxisConstantsF32 s_ax_out[kMaxHeteroTables];
+    __shared__ AxisConstantsF32 s_ax_in[kMaxHeteroTables];
+    if (tid < n_local_tables) {
+        const int ti = t_first + tid;
+        const int32_t no = args.n_out[ti];
+        const int32_t ni = args.n_in[ti];
+        const AxisConstantsF32 ax_o = make_axis_constants_f32(no);
+        s_ax_out[tid] = ax_o;
+        s_ax_in[tid] = (ni == no) ? ax_o : make_axis_constants_f32(ni);
+    }
+    __syncthreads();
+
+    const int64_t global_a = block_start + threadIdx.x;
+    if (global_a >= total_atoms) {
+        return;
+    }
+
+    const int ti = (t_first == t_last)
+        ? t_first
+        : find_table_idx(args.cum_atoms, args.num_tables, global_a);
+    const int local_ti = ti - t_first;
+    const int64_t base = (global_a - args.cum_atoms[ti]) * 5;
+
+    cst_rmsprop_atom_fp32(
+        args.p[ti],
+        args.g[ti],
+        args.v[ti],
+        base,
+        args.lr[ti],
+        args.alpha_f[ti],
+        args.w_alpha_f[ti],
+        args.eps[ti],
+        args.movement_penalty[ti],
+        s_ax_out[local_ti],
+        s_ax_in[local_ti],
+        args.rho[ti],
+        args.transport_second != 0,
+        args.ratios[ti]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1643,6 +2308,36 @@ inline StepRef prepare_step_ref(Tensor& step, const c10::Device& cuda_dev) {
     // increment on CPU without any GPU synchronization and pass by value.
     step.add_(1);
     return StepRef{nullptr, step.item<double>(), 0};
+}
+
+inline void check_optional_step(
+    const std::optional<Tensor>& step_tensor,
+    double step_val,
+    const c10::Device& cuda_dev,
+    bool require_positive_step
+) {
+    if (step_tensor.has_value()) {
+        const Tensor& step = step_tensor.value();
+        TORCH_CHECK(step.dim() == 0 && step.numel() == 1, "step must be a 0-d scalar tensor");
+        if (step.is_cuda()) {
+            TORCH_CHECK(
+                step.device() == cuda_dev,
+                "CUDA step tensor must reside on the same device as parameters"
+            );
+            TORCH_CHECK(
+                step.scalar_type() == torch::kFloat ||
+                    step.scalar_type() == torch::kDouble ||
+                    step.scalar_type() == torch::kLong,
+                "unsupported CUDA step dtype: ",
+                step.scalar_type()
+            );
+        }
+    } else {
+        TORCH_CHECK(
+            std::isfinite(step_val) && (!require_positive_step || step_val >= 1.0),
+            "step_val must be finite (and >= 1 when step_tensor is None for Adam)"
+        );
+    }
 }
 
 inline StepRef prepare_optional_step_ref(
@@ -2081,6 +2776,101 @@ void fused_trust_region_step(
     }
 }
 
+inline void launch_cst_adam_single_prepared(
+    Tensor p,
+    const Tensor& g,
+    Tensor m,
+    Tensor v,
+    const std::optional<Tensor>& step_tensor,
+    const StepRef& ref,
+    double lr,
+    double beta1,
+    double beta2,
+    double eps,
+    double movement_penalty,
+    double amplitude_weight_decay,
+    int64_t n_out,
+    int64_t n_in,
+    bool transport_first,
+    bool transport_second,
+    const FieldRatios& ratios
+) {
+    c10::cuda::CUDAGuard device_guard(p.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(p.device().index());
+
+    const int64_t A = p.size(0);
+    if (A == 0) {
+        if (ref.kind != 0) {
+            bump_step_kernel<<<1, 1, 0, stream>>>(ref);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            step_tensor.value().unsafeGetTensorImpl()->bump_version();
+        }
+        return;
+    }
+
+    const AxisConstants ax_out = make_axis_constants(n_out);
+    const AxisConstants ax_in = make_axis_constants(n_in);
+    const double rho = std::sqrt(static_cast<double>(n_out) / (3.0 * static_cast<double>(A)));
+    const double log_beta1 = host_log_beta(beta1);
+    const double log_beta2 = host_log_beta(beta2);
+    double host_bc1 = 1.0;
+    double host_inv_sqrt_bc2_rms = 1.0;
+    bool host_use_prev_rms = false;
+    if (ref.kind == 0) {
+        const double t = ref.val;
+        host_use_prev_rms = (movement_penalty > 0.0) && (t > 1.0);
+        host_bc1 = host_bias_correction_from_log(log_beta1, t);
+        const double bc2_rms = host_bias_correction_from_log(
+            log_beta2, host_use_prev_rms ? (t - 1.0) : t
+        );
+        host_inv_sqrt_bc2_rms = 1.0 / std::sqrt(bc2_rms);
+    }
+    const int grid = checked_grid_for(A, CST_THREADS);
+    const bool bump_in_kernel = (ref.kind != 0) && (grid == 1);
+
+    AT_DISPATCH_FLOATING_TYPES(p.scalar_type(), "fused_cst_adam_step", [&] {
+        cst_adam_kernel<scalar_t><<<grid, CST_THREADS, 0, stream>>>(
+            p.data_ptr<scalar_t>(),
+            g.data_ptr<scalar_t>(),
+            m.data_ptr<scalar_t>(),
+            v.data_ptr<scalar_t>(),
+            ref,
+            bump_in_kernel,
+            A,
+            lr,
+            beta1,
+            beta2,
+            log_beta1,
+            log_beta2,
+            host_bc1,
+            host_inv_sqrt_bc2_rms,
+            host_use_prev_rms,
+            eps,
+            movement_penalty,
+            amplitude_weight_decay,
+            ax_out,
+            ax_in,
+            rho,
+            transport_first,
+            transport_second,
+            ratios
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    });
+
+    if (ref.kind != 0) {
+        if (!bump_in_kernel) {
+            bump_step_kernel<<<1, 1, 0, stream>>>(ref);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }
+        step_tensor.value().unsafeGetTensorImpl()->bump_version();
+    }
+
+    p.unsafeGetTensorImpl()->bump_version();
+    m.unsafeGetTensorImpl()->bump_version();
+    v.unsafeGetTensorImpl()->bump_version();
+}
+
 void fused_cst_adam_step(
     Tensor p,
     const Tensor& g,
@@ -2115,11 +2905,46 @@ void fused_cst_adam_step(
     );
     check_fourier_widths(n_out, n_in);
     const FieldRatios ratios = parse_field_ratios(field_ratios);
+    StepRef ref = prepare_optional_step_ref(step_tensor, step_val, p.device(), true);
 
+    launch_cst_adam_single_prepared(
+        p,
+        g,
+        m,
+        v,
+        step_tensor,
+        ref,
+        lr,
+        beta1,
+        beta2,
+        eps,
+        movement_penalty,
+        amplitude_weight_decay,
+        n_out,
+        n_in,
+        transport_first,
+        transport_second,
+        ratios
+    );
+}
+
+inline void launch_cst_rmsprop_single_prepared(
+    Tensor p,
+    const Tensor& g,
+    Tensor v,
+    const std::optional<Tensor>& step_tensor,
+    const StepRef& ref,
+    double lr,
+    double alpha,
+    double eps,
+    double movement_penalty,
+    int64_t n_out,
+    int64_t n_in,
+    bool transport_second,
+    const FieldRatios& ratios
+) {
     c10::cuda::CUDAGuard device_guard(p.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(p.device().index());
-
-    StepRef ref = prepare_optional_step_ref(step_tensor, step_val, p.device(), true);
 
     const int64_t A = p.size(0);
     if (A == 0) {
@@ -2134,27 +2959,26 @@ void fused_cst_adam_step(
     const AxisConstants ax_out = make_axis_constants(n_out);
     const AxisConstants ax_in = make_axis_constants(n_in);
     const double rho = std::sqrt(static_cast<double>(n_out) / (3.0 * static_cast<double>(A)));
-    const int threads = (A <= 2048) ? 64 : 128;
-    const int grid = checked_grid_for(A, threads);
+    const float alpha_f = static_cast<float>(alpha);
+    const float w_alpha_f = static_cast<float>(1.0 - alpha);
+    const int grid = checked_grid_for(A, CST_THREADS);
 
-    AT_DISPATCH_FLOATING_TYPES(p.scalar_type(), "fused_cst_adam_step", [&] {
-        cst_adam_kernel<scalar_t><<<grid, threads, 0, stream>>>(
+    AT_DISPATCH_FLOATING_TYPES(p.scalar_type(), "fused_cst_rmsprop_step", [&] {
+        cst_rmsprop_kernel<scalar_t><<<grid, CST_THREADS, 0, stream>>>(
             p.data_ptr<scalar_t>(),
             g.data_ptr<scalar_t>(),
-            m.data_ptr<scalar_t>(),
             v.data_ptr<scalar_t>(),
             ref,
             A,
             lr,
-            beta1,
-            beta2,
+            alpha,
+            alpha_f,
+            w_alpha_f,
             eps,
             movement_penalty,
-            amplitude_weight_decay,
             ax_out,
             ax_in,
             rho,
-            transport_first,
             transport_second,
             ratios
         );
@@ -2162,13 +2986,10 @@ void fused_cst_adam_step(
     });
 
     if (ref.kind != 0) {
-        bump_step_kernel<<<1, 1, 0, stream>>>(ref);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
         step_tensor.value().unsafeGetTensorImpl()->bump_version();
     }
 
     p.unsafeGetTensorImpl()->bump_version();
-    m.unsafeGetTensorImpl()->bump_version();
     v.unsafeGetTensorImpl()->bump_version();
 }
 
@@ -2202,55 +3023,478 @@ void fused_cst_rmsprop_step(
     );
     check_fourier_widths(n_out, n_in);
     const FieldRatios ratios = parse_field_ratios(field_ratios);
-
-    c10::cuda::CUDAGuard device_guard(p.device());
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream(p.device().index());
-
     StepRef ref = prepare_optional_step_ref(step_tensor, step_val, p.device(), false);
 
-    const int64_t A = p.size(0);
-    if (A == 0) {
-        if (ref.kind != 0) {
-            bump_step_kernel<<<1, 1, 0, stream>>>(ref);
-            C10_CUDA_KERNEL_LAUNCH_CHECK();
-            step_tensor.value().unsafeGetTensorImpl()->bump_version();
+    launch_cst_rmsprop_single_prepared(
+        p,
+        g,
+        v,
+        step_tensor,
+        ref,
+        lr,
+        alpha,
+        eps,
+        movement_penalty,
+        n_out,
+        n_in,
+        transport_second,
+        ratios
+    );
+}
+
+inline void launch_cst_adam_uniform_chunks(
+    const std::vector<Tensor>& ps,
+    const std::vector<Tensor>& gs,
+    const std::vector<Tensor>& ms,
+    const std::vector<Tensor>& vs,
+    const std::vector<std::optional<Tensor>>& step_tensors,
+    const std::vector<StepRef>& refs,
+    double shared_step_val,
+    double lr,
+    double beta1,
+    double beta2,
+    double eps,
+    double movement_penalty,
+    double amplitude_weight_decay,
+    const std::vector<int64_t>& n_outs,
+    const std::vector<int64_t>& n_ins,
+    bool transport_first,
+    bool transport_second,
+    const std::array<double, 5>& field_ratios,
+    const c10::Device& dev0
+) {
+    c10::cuda::CUDAGuard device_guard(dev0);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev0.index());
+
+    MultiTableAdamUniformArgs args{};
+    MultiStepBumpArgs bump_args{};
+    std::vector<size_t> chunk_indices;
+    chunk_indices.reserve(kMaxUniformTables);
+
+    const double log_beta1 = host_log_beta(beta1);
+    const double log_beta2 = host_log_beta(beta2);
+    const bool shared_use_prev = (movement_penalty > 0.0) && (shared_step_val > 1.0);
+    const double shared_bc1 = host_bias_correction_from_log(log_beta1, shared_step_val);
+    const double shared_bc2_rms = host_bias_correction_from_log(
+        log_beta2, shared_use_prev ? (shared_step_val - 1.0) : shared_step_val
+    );
+    const float shared_inv_bc1_f = static_cast<float>(1.0 / shared_bc1);
+    const float shared_inv_sqrt_bc2_rms_f = static_cast<float>(1.0 / std::sqrt(shared_bc2_rms));
+    const uint8_t shared_use_prev_u8 = shared_use_prev ? 1 : 0;
+    const float lr_f = static_cast<float>(lr);
+    const float w1_f = static_cast<float>(1.0 - beta1);
+    const float b2_f = static_cast<float>(beta2);
+    const float w2_f = static_cast<float>(1.0 - beta2);
+    const float eps_f = static_cast<float>(eps);
+    const float pen_f = static_cast<float>(movement_penalty);
+    const float wd_f = static_cast<float>(amplitude_weight_decay);
+    float ratios_f[5];
+    for (int j = 0; j < 5; ++j) {
+        ratios_f[j] = static_cast<float>(field_ratios[j]);
+    }
+
+    auto flush_chunk = [&]() {
+        if (args.num_tables == 0) {
+            return;
         }
-        return;
-    }
+        const int32_t total_atoms = args.cum_atoms[args.num_tables];
+        const int grid = checked_grid_for(total_atoms, CST_THREADS);
+        const bool bump_in_kernel = (grid == 1);
+        args.log_beta1 = log_beta1;
+        args.log_beta2 = log_beta2;
+        args.shared_inv_bc1 = shared_inv_bc1_f;
+        args.shared_inv_sqrt_bc2_rms = shared_inv_sqrt_bc2_rms_f;
+        args.shared_use_prev_rms = shared_use_prev_u8;
+        args.lr = lr_f;
+        args.w1 = w1_f;
+        args.b2 = b2_f;
+        args.w2 = w2_f;
+        args.eps = eps_f;
+        args.movement_penalty = pen_f;
+        args.amplitude_weight_decay = wd_f;
+        for (int j = 0; j < 5; ++j) {
+            args.ratios[j] = ratios_f[j];
+        }
+        args.transport_first = transport_first ? 1 : 0;
+        args.transport_second = transport_second ? 1 : 0;
+        args.bump_steps_in_kernel = bump_in_kernel ? 1 : 0;
 
-    const AxisConstants ax_out = make_axis_constants(n_out);
-    const AxisConstants ax_in = make_axis_constants(n_in);
-    const double rho = std::sqrt(static_cast<double>(n_out) / (3.0 * static_cast<double>(A)));
-    const int threads = (A <= 2048) ? 64 : 128;
-    const int grid = checked_grid_for(A, threads);
+        cst_adam_multitensor_uniform_kernel<<<grid, CST_THREADS, 0, stream>>>(args);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
 
-    AT_DISPATCH_FLOATING_TYPES(p.scalar_type(), "fused_cst_rmsprop_step", [&] {
-        cst_rmsprop_kernel<scalar_t><<<grid, threads, 0, stream>>>(
-            p.data_ptr<scalar_t>(),
-            g.data_ptr<scalar_t>(),
-            v.data_ptr<scalar_t>(),
-            A,
-            lr,
-            alpha,
-            eps,
-            movement_penalty,
-            ax_out,
-            ax_in,
-            rho,
-            transport_second,
-            ratios
+        if (!bump_in_kernel && bump_args.count > 0) {
+            bump_steps_multi_kernel<<<1, bump_args.count, 0, stream>>>(bump_args);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }
+
+        for (size_t idx : chunk_indices) {
+            ps[idx].unsafeGetTensorImpl()->bump_version();
+            ms[idx].unsafeGetTensorImpl()->bump_version();
+            vs[idx].unsafeGetTensorImpl()->bump_version();
+            if (step_tensors[idx].has_value() && step_tensors[idx].value().is_cuda()) {
+                step_tensors[idx].value().unsafeGetTensorImpl()->bump_version();
+            }
+        }
+
+        args.num_tables = 0;
+        args.cum_atoms[0] = 0;
+        bump_args.count = 0;
+        chunk_indices.clear();
+    };
+
+    const size_t count = ps.size();
+    args.cum_atoms[0] = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const StepRef& sref = refs[i];
+        const int64_t A = ps[i].size(0);
+        if (A == 0) {
+            if (sref.kind != 0) {
+                bump_step_kernel<<<1, 1, 0, stream>>>(sref);
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+                step_tensors[i].value().unsafeGetTensorImpl()->bump_version();
+            }
+            continue;
+        }
+
+        const int t = args.num_tables;
+        args.p[t] = ps[i].data_ptr<float>();
+        args.g[t] = gs[i].data_ptr<float>();
+        args.m[t] = ms[i].data_ptr<float>();
+        args.v[t] = vs[i].data_ptr<float>();
+        args.step_ptr[t] = sref.ptr;
+        args.step_kind[t] = static_cast<uint8_t>(sref.kind);
+        args.rho[t] = static_cast<float>(
+            std::sqrt(static_cast<double>(n_outs[i]) / (3.0 * static_cast<double>(A)))
         );
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    });
+        args.n_out[t] = static_cast<uint16_t>(n_outs[i]);
+        args.n_in[t] = static_cast<uint16_t>(n_ins[i]);
+        args.cum_atoms[t + 1] = args.cum_atoms[t] + static_cast<int32_t>(A);
+        args.num_tables = t + 1;
+        chunk_indices.push_back(i);
 
-    if (ref.kind != 0) {
-        bump_step_kernel<<<1, 1, 0, stream>>>(ref);
+        if (sref.kind != 0) {
+            const int b = bump_args.count;
+            bump_args.ptr[b] = sref.ptr;
+            bump_args.kind[b] = static_cast<uint8_t>(sref.kind);
+            bump_args.count = b + 1;
+        }
+
+        if (args.num_tables == kMaxUniformTables) {
+            flush_chunk();
+        }
+    }
+    flush_chunk();
+}
+
+inline void launch_cst_adam_hetero_chunks(
+    const std::vector<Tensor>& ps,
+    const std::vector<Tensor>& gs,
+    const std::vector<Tensor>& ms,
+    const std::vector<Tensor>& vs,
+    const std::vector<std::optional<Tensor>>& step_tensors,
+    const std::vector<StepRef>& refs,
+    const std::vector<double>& lrs,
+    const std::vector<double>& beta1s,
+    const std::vector<double>& beta2s,
+    const std::vector<double>& epses,
+    const std::vector<double>& movement_penalties,
+    const std::vector<double>& amplitude_weight_decays,
+    const std::vector<int64_t>& n_outs,
+    const std::vector<int64_t>& n_ins,
+    bool transport_first,
+    bool transport_second,
+    const std::vector<std::array<double, 5>>& field_ratios_list,
+    const c10::Device& dev0
+) {
+    c10::cuda::CUDAGuard device_guard(dev0);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev0.index());
+
+    MultiTableAdamArgs args{};
+    MultiStepBumpArgs bump_args{};
+    std::vector<size_t> chunk_indices;
+    chunk_indices.reserve(kMaxHeteroTables);
+
+    auto flush_chunk = [&]() {
+        if (args.num_tables == 0) {
+            return;
+        }
+        const int64_t total_atoms = args.cum_atoms[args.num_tables];
+        const int grid = checked_grid_for(total_atoms, CST_THREADS);
+        const bool bump_in_kernel = (grid == 1);
+        args.transport_first = transport_first ? 1 : 0;
+        args.transport_second = transport_second ? 1 : 0;
+        args.bump_steps_in_kernel = bump_in_kernel ? 1 : 0;
+
+        cst_adam_multitensor_kernel<<<grid, CST_THREADS, 0, stream>>>(args);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
-        step_tensor.value().unsafeGetTensorImpl()->bump_version();
+
+        if (!bump_in_kernel && bump_args.count > 0) {
+            bump_steps_multi_kernel<<<1, bump_args.count, 0, stream>>>(bump_args);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }
+
+        for (size_t idx : chunk_indices) {
+            ps[idx].unsafeGetTensorImpl()->bump_version();
+            ms[idx].unsafeGetTensorImpl()->bump_version();
+            vs[idx].unsafeGetTensorImpl()->bump_version();
+            if (step_tensors[idx].has_value() && step_tensors[idx].value().is_cuda()) {
+                step_tensors[idx].value().unsafeGetTensorImpl()->bump_version();
+            }
+        }
+
+        args.num_tables = 0;
+        args.cum_atoms[0] = 0;
+        bump_args.count = 0;
+        chunk_indices.clear();
+    };
+
+    const size_t count = ps.size();
+    args.cum_atoms[0] = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const StepRef& sref = refs[i];
+        const int64_t A = ps[i].size(0);
+        if (A == 0) {
+            if (sref.kind != 0) {
+                bump_step_kernel<<<1, 1, 0, stream>>>(sref);
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+                step_tensors[i].value().unsafeGetTensorImpl()->bump_version();
+            }
+            continue;
+        }
+
+        const int t = args.num_tables;
+        args.p[t] = ps[i].data_ptr<float>();
+        args.g[t] = gs[i].data_ptr<float>();
+        args.m[t] = ms[i].data_ptr<float>();
+        args.v[t] = vs[i].data_ptr<float>();
+        args.step_ptr[t] = sref.ptr;
+        args.step_val[t] = sref.val;
+        args.step_kind[t] = static_cast<uint8_t>(sref.kind);
+        args.log_beta1[t] = host_log_beta(beta1s[i]);
+        args.log_beta2[t] = host_log_beta(beta2s[i]);
+        args.lr[t] = static_cast<float>(lrs[i]);
+        args.w1[t] = static_cast<float>(1.0 - beta1s[i]);
+        args.b2[t] = static_cast<float>(beta2s[i]);
+        args.w2[t] = static_cast<float>(1.0 - beta2s[i]);
+        args.eps[t] = static_cast<float>(epses[i]);
+        args.movement_penalty[t] = static_cast<float>(movement_penalties[i]);
+        args.amplitude_weight_decay[t] = static_cast<float>(amplitude_weight_decays[i]);
+        args.rho[t] = static_cast<float>(
+            std::sqrt(static_cast<double>(n_outs[i]) / (3.0 * static_cast<double>(A)))
+        );
+        args.n_out[t] = static_cast<int32_t>(n_outs[i]);
+        args.n_in[t] = static_cast<int32_t>(n_ins[i]);
+        for (int j = 0; j < 5; ++j) {
+            args.ratios[t][j] = static_cast<float>(field_ratios_list[i][j]);
+        }
+        args.cum_atoms[t + 1] = args.cum_atoms[t] + A;
+        args.num_tables = t + 1;
+        chunk_indices.push_back(i);
+
+        if (sref.kind != 0) {
+            const int b = bump_args.count;
+            bump_args.ptr[b] = sref.ptr;
+            bump_args.kind[b] = static_cast<uint8_t>(sref.kind);
+            bump_args.count = b + 1;
+        }
+
+        if (args.num_tables == kMaxHeteroTables) {
+            flush_chunk();
+        }
+    }
+    flush_chunk();
+}
+
+inline void launch_cst_rmsprop_uniform_chunks(
+    const std::vector<Tensor>& ps,
+    const std::vector<Tensor>& gs,
+    const std::vector<Tensor>& vs,
+    const std::vector<std::optional<Tensor>>& step_tensors,
+    const std::vector<StepRef>& refs,
+    double lr,
+    double alpha,
+    double eps,
+    double movement_penalty,
+    const std::vector<int64_t>& n_outs,
+    const std::vector<int64_t>& n_ins,
+    bool transport_second,
+    const std::array<double, 5>& field_ratios,
+    const c10::Device& dev0
+) {
+    c10::cuda::CUDAGuard device_guard(dev0);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev0.index());
+
+    MultiTableRMSpropUniformArgs args{};
+    std::vector<size_t> chunk_indices;
+    chunk_indices.reserve(kMaxUniformTables);
+
+    const float lr_f = static_cast<float>(lr);
+    const float alpha_f = static_cast<float>(alpha);
+    const float w_alpha_f = static_cast<float>(1.0 - alpha);
+    const float eps_f = static_cast<float>(eps);
+    const float pen_f = static_cast<float>(movement_penalty);
+    float ratios_f[5];
+    for (int j = 0; j < 5; ++j) {
+        ratios_f[j] = static_cast<float>(field_ratios[j]);
     }
 
-    p.unsafeGetTensorImpl()->bump_version();
-    v.unsafeGetTensorImpl()->bump_version();
+    auto flush_chunk = [&]() {
+        if (args.num_tables == 0) {
+            return;
+        }
+        const int32_t total_atoms = args.cum_atoms[args.num_tables];
+        const int grid = checked_grid_for(total_atoms, CST_THREADS);
+        args.lr = lr_f;
+        args.alpha_f = alpha_f;
+        args.w_alpha_f = w_alpha_f;
+        args.eps = eps_f;
+        args.movement_penalty = pen_f;
+        for (int j = 0; j < 5; ++j) {
+            args.ratios[j] = ratios_f[j];
+        }
+        args.transport_second = transport_second ? 1 : 0;
+
+        cst_rmsprop_multitensor_uniform_kernel<<<grid, CST_THREADS, 0, stream>>>(args);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        for (size_t idx : chunk_indices) {
+            ps[idx].unsafeGetTensorImpl()->bump_version();
+            vs[idx].unsafeGetTensorImpl()->bump_version();
+            if (step_tensors[idx].has_value() && step_tensors[idx].value().is_cuda()) {
+                step_tensors[idx].value().unsafeGetTensorImpl()->bump_version();
+            }
+        }
+
+        args.num_tables = 0;
+        args.cum_atoms[0] = 0;
+        chunk_indices.clear();
+    };
+
+    const size_t count = ps.size();
+    args.cum_atoms[0] = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const StepRef& sref = refs[i];
+        const int64_t A = ps[i].size(0);
+        if (A == 0) {
+            if (sref.kind != 0) {
+                bump_step_kernel<<<1, 1, 0, stream>>>(sref);
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+                step_tensors[i].value().unsafeGetTensorImpl()->bump_version();
+            }
+            continue;
+        }
+
+        const int t = args.num_tables;
+        args.p[t] = ps[i].data_ptr<float>();
+        args.g[t] = gs[i].data_ptr<float>();
+        args.v[t] = vs[i].data_ptr<float>();
+        args.step_ptr[t] = sref.ptr;
+        args.step_kind[t] = static_cast<uint8_t>(sref.kind);
+        args.rho[t] = static_cast<float>(
+            std::sqrt(static_cast<double>(n_outs[i]) / (3.0 * static_cast<double>(A)))
+        );
+        args.n_out[t] = static_cast<uint16_t>(n_outs[i]);
+        args.n_in[t] = static_cast<uint16_t>(n_ins[i]);
+        args.cum_atoms[t + 1] = args.cum_atoms[t] + static_cast<int32_t>(A);
+        args.num_tables = t + 1;
+        chunk_indices.push_back(i);
+
+        if (args.num_tables == kMaxUniformTables) {
+            flush_chunk();
+        }
+    }
+    flush_chunk();
+}
+
+inline void launch_cst_rmsprop_hetero_chunks(
+    const std::vector<Tensor>& ps,
+    const std::vector<Tensor>& gs,
+    const std::vector<Tensor>& vs,
+    const std::vector<std::optional<Tensor>>& step_tensors,
+    const std::vector<StepRef>& refs,
+    const std::vector<double>& lrs,
+    const std::vector<double>& alphas,
+    const std::vector<double>& epses,
+    const std::vector<double>& movement_penalties,
+    const std::vector<int64_t>& n_outs,
+    const std::vector<int64_t>& n_ins,
+    bool transport_second,
+    const std::vector<std::array<double, 5>>& field_ratios_list,
+    const c10::Device& dev0
+) {
+    c10::cuda::CUDAGuard device_guard(dev0);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev0.index());
+
+    MultiTableRMSpropArgs args{};
+    std::vector<size_t> chunk_indices;
+    chunk_indices.reserve(kMaxHeteroTables);
+
+    auto flush_chunk = [&]() {
+        if (args.num_tables == 0) {
+            return;
+        }
+        const int64_t total_atoms = args.cum_atoms[args.num_tables];
+        const int grid = checked_grid_for(total_atoms, CST_THREADS);
+        args.transport_second = transport_second ? 1 : 0;
+
+        cst_rmsprop_multitensor_kernel<<<grid, CST_THREADS, 0, stream>>>(args);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        for (size_t idx : chunk_indices) {
+            ps[idx].unsafeGetTensorImpl()->bump_version();
+            vs[idx].unsafeGetTensorImpl()->bump_version();
+            if (step_tensors[idx].has_value() && step_tensors[idx].value().is_cuda()) {
+                step_tensors[idx].value().unsafeGetTensorImpl()->bump_version();
+            }
+        }
+
+        args.num_tables = 0;
+        args.cum_atoms[0] = 0;
+        chunk_indices.clear();
+    };
+
+    const size_t count = ps.size();
+    args.cum_atoms[0] = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const StepRef& sref = refs[i];
+        const int64_t A = ps[i].size(0);
+        if (A == 0) {
+            if (sref.kind != 0) {
+                bump_step_kernel<<<1, 1, 0, stream>>>(sref);
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+                step_tensors[i].value().unsafeGetTensorImpl()->bump_version();
+            }
+            continue;
+        }
+
+        const int t = args.num_tables;
+        args.p[t] = ps[i].data_ptr<float>();
+        args.g[t] = gs[i].data_ptr<float>();
+        args.v[t] = vs[i].data_ptr<float>();
+        args.step_ptr[t] = sref.ptr;
+        args.step_kind[t] = static_cast<uint8_t>(sref.kind);
+        args.lr[t] = static_cast<float>(lrs[i]);
+        args.alpha_f[t] = static_cast<float>(alphas[i]);
+        args.w_alpha_f[t] = static_cast<float>(1.0 - alphas[i]);
+        args.eps[t] = static_cast<float>(epses[i]);
+        args.movement_penalty[t] = static_cast<float>(movement_penalties[i]);
+        args.rho[t] = static_cast<float>(
+            std::sqrt(static_cast<double>(n_outs[i]) / (3.0 * static_cast<double>(A)))
+        );
+        args.n_out[t] = static_cast<int32_t>(n_outs[i]);
+        args.n_in[t] = static_cast<int32_t>(n_ins[i]);
+        for (int j = 0; j < 5; ++j) {
+            args.ratios[t][j] = static_cast<float>(field_ratios_list[i][j]);
+        }
+        args.cum_atoms[t + 1] = args.cum_atoms[t] + A;
+        args.num_tables = t + 1;
+        chunk_indices.push_back(i);
+
+        if (args.num_tables == kMaxHeteroTables) {
+            flush_chunk();
+        }
+    }
+    flush_chunk();
 }
 
 void fused_cst_adam_foreach_step(
@@ -2282,25 +3526,316 @@ void fused_cst_adam_foreach_step(
             n_ins.size() == count && field_ratios_list.size() == count,
         "all fused_cst_adam_foreach_step lists must have identical lengths"
     );
+    if (count == 0) {
+        return;
+    }
+
+    bool can_multitensor = (count >= 2);
+    bool can_uniform = (count >= 2);
+    int64_t total_atoms_all = 0;
+    const c10::Device dev0 = ps[0].device();
     for (size_t i = 0; i < count; ++i) {
-        fused_cst_adam_step(
-            ps[i],
-            gs[i],
-            ms[i],
-            vs[i],
-            step_tensors[i],
-            step_vals[i],
-            lrs[i],
-            beta1s[i],
-            beta2s[i],
-            epses[i],
-            movement_penalties[i],
-            amplitude_weight_decays[i],
-            n_outs[i],
-            n_ins[i],
+        check_atom_table(ps[i], "p");
+        check_matching_table(gs[i], ps[i], "g");
+        check_matching_table(ms[i], ps[i], "m");
+        check_matching_table(vs[i], ps[i], "v");
+        check_adam_scalars(lrs[i], beta1s[i], beta2s[i], epses[i]);
+        TORCH_CHECK(
+            std::isfinite(movement_penalties[i]) && movement_penalties[i] >= 0.0,
+            "movement_penalty must be finite and nonnegative"
+        );
+        TORCH_CHECK(
+            std::isfinite(amplitude_weight_decays[i]) && amplitude_weight_decays[i] >= 0.0,
+            "amplitude_weight_decay must be finite and nonnegative"
+        );
+        check_fourier_widths(n_outs[i], n_ins[i]);
+        (void)parse_field_ratios(field_ratios_list[i]);
+        check_optional_step(step_tensors[i], step_vals[i], ps[i].device(), true);
+        total_atoms_all += ps[i].size(0);
+        if (
+            ps[i].scalar_type() != torch::kFloat ||
+            ps[i].device() != dev0 ||
+            n_outs[i] > INT_MAX ||
+            n_ins[i] > INT_MAX
+        ) {
+            can_multitensor = false;
+            can_uniform = false;
+        }
+        if (can_uniform) {
+            if (
+                n_outs[i] > 65535 ||
+                n_ins[i] > 65535 ||
+                lrs[i] != lrs[0] ||
+                beta1s[i] != beta1s[0] ||
+                beta2s[i] != beta2s[0] ||
+                epses[i] != epses[0] ||
+                movement_penalties[i] != movement_penalties[0] ||
+                amplitude_weight_decays[i] != amplitude_weight_decays[0] ||
+                field_ratios_list[i] != field_ratios_list[0]
+            ) {
+                can_uniform = false;
+            }
+        }
+    }
+    if (total_atoms_all > static_cast<int64_t>(INT_MAX) - CST_THREADS) {
+        can_uniform = false;
+    }
+
+    if (!can_multitensor) {
+        for (size_t i = 0; i < count; ++i) {
+            const FieldRatios ratios = parse_field_ratios(field_ratios_list[i]);
+            StepRef sref = prepare_optional_step_ref(
+                step_tensors[i], step_vals[i], ps[i].device(), true
+            );
+            launch_cst_adam_single_prepared(
+                ps[i],
+                gs[i],
+                ms[i],
+                vs[i],
+                step_tensors[i],
+                sref,
+                lrs[i],
+                beta1s[i],
+                beta2s[i],
+                epses[i],
+                movement_penalties[i],
+                amplitude_weight_decays[i],
+                n_outs[i],
+                n_ins[i],
+                transport_first,
+                transport_second,
+                ratios
+            );
+        }
+        return;
+    }
+
+    std::vector<StepRef> refs;
+    refs.reserve(count);
+    bool has_host_step = false;
+    double shared_step_val = 1.0;
+    for (size_t i = 0; i < count; ++i) {
+        StepRef sref = prepare_optional_step_ref(step_tensors[i], step_vals[i], dev0, true);
+        if (sref.kind == 0) {
+            if (!has_host_step) {
+                shared_step_val = sref.val;
+                has_host_step = true;
+            } else if (sref.val != shared_step_val) {
+                can_uniform = false;
+            }
+        }
+        refs.push_back(sref);
+    }
+
+    if (can_uniform) {
+        launch_cst_adam_uniform_chunks(
+            ps,
+            gs,
+            ms,
+            vs,
+            step_tensors,
+            refs,
+            shared_step_val,
+            lrs[0],
+            beta1s[0],
+            beta2s[0],
+            epses[0],
+            movement_penalties[0],
+            amplitude_weight_decays[0],
+            n_outs,
+            n_ins,
             transport_first,
             transport_second,
-            field_ratios_list[i]
+            field_ratios_list[0],
+            dev0
+        );
+    } else {
+        launch_cst_adam_hetero_chunks(
+            ps,
+            gs,
+            ms,
+            vs,
+            step_tensors,
+            refs,
+            lrs,
+            beta1s,
+            beta2s,
+            epses,
+            movement_penalties,
+            amplitude_weight_decays,
+            n_outs,
+            n_ins,
+            transport_first,
+            transport_second,
+            field_ratios_list,
+            dev0
+        );
+    }
+}
+
+void fused_cst_adam_foreach_uniform_step(
+    const std::vector<Tensor>& ps,
+    const std::vector<Tensor>& gs,
+    const std::vector<Tensor>& ms,
+    const std::vector<Tensor>& vs,
+    const std::vector<std::optional<Tensor>>& step_tensors,
+    double step_val,
+    double lr,
+    double beta1,
+    double beta2,
+    double eps,
+    double movement_penalty,
+    double amplitude_weight_decay,
+    const std::vector<int64_t>& n_outs,
+    const std::vector<int64_t>& n_ins,
+    bool transport_first,
+    bool transport_second,
+    const std::array<double, 5>& field_ratios
+) {
+    const size_t count = ps.size();
+    TORCH_CHECK(
+        gs.size() == count && ms.size() == count && vs.size() == count &&
+            step_tensors.size() == count && n_outs.size() == count && n_ins.size() == count,
+        "all fused_cst_adam_foreach_uniform_step lists must have identical lengths"
+    );
+    if (count == 0) {
+        return;
+    }
+
+    check_adam_scalars(lr, beta1, beta2, eps);
+    TORCH_CHECK(
+        std::isfinite(movement_penalty) && movement_penalty >= 0.0,
+        "movement_penalty must be finite and nonnegative"
+    );
+    TORCH_CHECK(
+        std::isfinite(amplitude_weight_decay) && amplitude_weight_decay >= 0.0,
+        "amplitude_weight_decay must be finite and nonnegative"
+    );
+    const FieldRatios parsed_ratios = parse_field_ratios(field_ratios);
+
+    bool can_multitensor = (count >= 2);
+    bool can_uniform = (count >= 2);
+    int64_t total_atoms_all = 0;
+    const c10::Device dev0 = ps[0].device();
+    for (size_t i = 0; i < count; ++i) {
+        check_atom_table(ps[i], "p");
+        check_matching_table(gs[i], ps[i], "g");
+        check_matching_table(ms[i], ps[i], "m");
+        check_matching_table(vs[i], ps[i], "v");
+        check_fourier_widths(n_outs[i], n_ins[i]);
+        check_optional_step(step_tensors[i], step_val, ps[i].device(), true);
+        total_atoms_all += ps[i].size(0);
+        if (
+            ps[i].scalar_type() != torch::kFloat ||
+            ps[i].device() != dev0 ||
+            n_outs[i] > INT_MAX ||
+            n_ins[i] > INT_MAX
+        ) {
+            can_multitensor = false;
+            can_uniform = false;
+        }
+        if (n_outs[i] > 65535 || n_ins[i] > 65535) {
+            can_uniform = false;
+        }
+    }
+    if (total_atoms_all > static_cast<int64_t>(INT_MAX) - CST_THREADS) {
+        can_uniform = false;
+    }
+
+    if (!can_multitensor) {
+        for (size_t i = 0; i < count; ++i) {
+            StepRef sref = prepare_optional_step_ref(
+                step_tensors[i], step_val, ps[i].device(), true
+            );
+            launch_cst_adam_single_prepared(
+                ps[i],
+                gs[i],
+                ms[i],
+                vs[i],
+                step_tensors[i],
+                sref,
+                lr,
+                beta1,
+                beta2,
+                eps,
+                movement_penalty,
+                amplitude_weight_decay,
+                n_outs[i],
+                n_ins[i],
+                transport_first,
+                transport_second,
+                parsed_ratios
+            );
+        }
+        return;
+    }
+
+    std::vector<StepRef> refs;
+    refs.reserve(count);
+    bool has_host_step = false;
+    double shared_step_val = 1.0;
+    for (size_t i = 0; i < count; ++i) {
+        StepRef sref = prepare_optional_step_ref(step_tensors[i], step_val, dev0, true);
+        if (sref.kind == 0) {
+            if (!has_host_step) {
+                shared_step_val = sref.val;
+                has_host_step = true;
+            } else if (sref.val != shared_step_val) {
+                can_uniform = false;
+            }
+        }
+        refs.push_back(sref);
+    }
+
+    if (can_uniform) {
+        launch_cst_adam_uniform_chunks(
+            ps,
+            gs,
+            ms,
+            vs,
+            step_tensors,
+            refs,
+            shared_step_val,
+            lr,
+            beta1,
+            beta2,
+            eps,
+            movement_penalty,
+            amplitude_weight_decay,
+            n_outs,
+            n_ins,
+            transport_first,
+            transport_second,
+            field_ratios,
+            dev0
+        );
+    } else {
+        std::vector<double> lrs(count, lr);
+        std::vector<double> beta1s(count, beta1);
+        std::vector<double> beta2s(count, beta2);
+        std::vector<double> epses(count, eps);
+        std::vector<double> pens(count, movement_penalty);
+        std::vector<double> wds(count, amplitude_weight_decay);
+        std::vector<std::array<double, 5>> rlist(count, field_ratios);
+        launch_cst_adam_hetero_chunks(
+            ps,
+            gs,
+            ms,
+            vs,
+            step_tensors,
+            refs,
+            lrs,
+            beta1s,
+            beta2s,
+            epses,
+            pens,
+            wds,
+            n_outs,
+            n_ins,
+            transport_first,
+            transport_second,
+            rlist,
+            dev0
         );
     }
 }
@@ -2329,21 +3864,260 @@ void fused_cst_rmsprop_foreach_step(
             field_ratios_list.size() == count,
         "all fused_cst_rmsprop_foreach_step lists must have identical lengths"
     );
+    if (count == 0) {
+        return;
+    }
+
+    bool can_multitensor = (count >= 2);
+    bool can_uniform = (count >= 2);
+    int64_t total_atoms_all = 0;
+    const c10::Device dev0 = ps[0].device();
     for (size_t i = 0; i < count; ++i) {
-        fused_cst_rmsprop_step(
-            ps[i],
-            gs[i],
-            vs[i],
-            step_tensors[i],
-            step_vals[i],
-            lrs[i],
-            alphas[i],
-            epses[i],
-            movement_penalties[i],
-            n_outs[i],
-            n_ins[i],
+        check_atom_table(ps[i], "p");
+        check_matching_table(gs[i], ps[i], "g");
+        check_matching_table(vs[i], ps[i], "v");
+        TORCH_CHECK(std::isfinite(lrs[i]) && lrs[i] >= 0.0, "lr must be finite and nonnegative");
+        TORCH_CHECK(std::isfinite(epses[i]) && epses[i] > 0.0, "eps must be finite and positive");
+        TORCH_CHECK(
+            std::isfinite(alphas[i]) && alphas[i] >= 0.0 && alphas[i] <= 1.0,
+            "alpha must be finite and in [0, 1]"
+        );
+        TORCH_CHECK(
+            std::isfinite(movement_penalties[i]) && movement_penalties[i] >= 0.0,
+            "movement_penalty must be finite and nonnegative"
+        );
+        check_fourier_widths(n_outs[i], n_ins[i]);
+        (void)parse_field_ratios(field_ratios_list[i]);
+        check_optional_step(step_tensors[i], step_vals[i], ps[i].device(), false);
+        total_atoms_all += ps[i].size(0);
+        if (
+            ps[i].scalar_type() != torch::kFloat ||
+            ps[i].device() != dev0 ||
+            n_outs[i] > INT_MAX ||
+            n_ins[i] > INT_MAX
+        ) {
+            can_multitensor = false;
+            can_uniform = false;
+        }
+        if (can_uniform) {
+            if (
+                n_outs[i] > 65535 ||
+                n_ins[i] > 65535 ||
+                lrs[i] != lrs[0] ||
+                alphas[i] != alphas[0] ||
+                epses[i] != epses[0] ||
+                movement_penalties[i] != movement_penalties[0] ||
+                field_ratios_list[i] != field_ratios_list[0]
+            ) {
+                can_uniform = false;
+            }
+        }
+    }
+    if (total_atoms_all > static_cast<int64_t>(INT_MAX) - CST_THREADS) {
+        can_uniform = false;
+    }
+
+    if (!can_multitensor) {
+        for (size_t i = 0; i < count; ++i) {
+            const FieldRatios ratios = parse_field_ratios(field_ratios_list[i]);
+            StepRef sref = prepare_optional_step_ref(
+                step_tensors[i], step_vals[i], ps[i].device(), false
+            );
+            launch_cst_rmsprop_single_prepared(
+                ps[i],
+                gs[i],
+                vs[i],
+                step_tensors[i],
+                sref,
+                lrs[i],
+                alphas[i],
+                epses[i],
+                movement_penalties[i],
+                n_outs[i],
+                n_ins[i],
+                transport_second,
+                ratios
+            );
+        }
+        return;
+    }
+
+    std::vector<StepRef> refs;
+    refs.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        refs.push_back(prepare_optional_step_ref(step_tensors[i], step_vals[i], dev0, false));
+    }
+
+    if (can_uniform) {
+        launch_cst_rmsprop_uniform_chunks(
+            ps,
+            gs,
+            vs,
+            step_tensors,
+            refs,
+            lrs[0],
+            alphas[0],
+            epses[0],
+            movement_penalties[0],
+            n_outs,
+            n_ins,
             transport_second,
-            field_ratios_list[i]
+            field_ratios_list[0],
+            dev0
+        );
+    } else {
+        launch_cst_rmsprop_hetero_chunks(
+            ps,
+            gs,
+            vs,
+            step_tensors,
+            refs,
+            lrs,
+            alphas,
+            epses,
+            movement_penalties,
+            n_outs,
+            n_ins,
+            transport_second,
+            field_ratios_list,
+            dev0
+        );
+    }
+}
+
+void fused_cst_rmsprop_foreach_uniform_step(
+    const std::vector<Tensor>& ps,
+    const std::vector<Tensor>& gs,
+    const std::vector<Tensor>& vs,
+    const std::vector<std::optional<Tensor>>& step_tensors,
+    double step_val,
+    double lr,
+    double alpha,
+    double eps,
+    double movement_penalty,
+    const std::vector<int64_t>& n_outs,
+    const std::vector<int64_t>& n_ins,
+    bool transport_second,
+    const std::array<double, 5>& field_ratios
+) {
+    const size_t count = ps.size();
+    TORCH_CHECK(
+        gs.size() == count && vs.size() == count && step_tensors.size() == count &&
+            n_outs.size() == count && n_ins.size() == count,
+        "all fused_cst_rmsprop_foreach_uniform_step lists must have identical lengths"
+    );
+    if (count == 0) {
+        return;
+    }
+
+    TORCH_CHECK(std::isfinite(lr) && lr >= 0.0, "lr must be finite and nonnegative");
+    TORCH_CHECK(std::isfinite(eps) && eps > 0.0, "eps must be finite and positive");
+    TORCH_CHECK(
+        std::isfinite(alpha) && alpha >= 0.0 && alpha <= 1.0,
+        "alpha must be finite and in [0, 1]"
+    );
+    TORCH_CHECK(
+        std::isfinite(movement_penalty) && movement_penalty >= 0.0,
+        "movement_penalty must be finite and nonnegative"
+    );
+    const FieldRatios parsed_ratios = parse_field_ratios(field_ratios);
+
+    bool can_multitensor = (count >= 2);
+    bool can_uniform = (count >= 2);
+    int64_t total_atoms_all = 0;
+    const c10::Device dev0 = ps[0].device();
+    for (size_t i = 0; i < count; ++i) {
+        check_atom_table(ps[i], "p");
+        check_matching_table(gs[i], ps[i], "g");
+        check_matching_table(vs[i], ps[i], "v");
+        check_fourier_widths(n_outs[i], n_ins[i]);
+        check_optional_step(step_tensors[i], step_val, ps[i].device(), false);
+        total_atoms_all += ps[i].size(0);
+        if (
+            ps[i].scalar_type() != torch::kFloat ||
+            ps[i].device() != dev0 ||
+            n_outs[i] > INT_MAX ||
+            n_ins[i] > INT_MAX
+        ) {
+            can_multitensor = false;
+            can_uniform = false;
+        }
+        if (n_outs[i] > 65535 || n_ins[i] > 65535) {
+            can_uniform = false;
+        }
+    }
+    if (total_atoms_all > static_cast<int64_t>(INT_MAX) - CST_THREADS) {
+        can_uniform = false;
+    }
+
+    if (!can_multitensor) {
+        for (size_t i = 0; i < count; ++i) {
+            StepRef sref = prepare_optional_step_ref(
+                step_tensors[i], step_val, ps[i].device(), false
+            );
+            launch_cst_rmsprop_single_prepared(
+                ps[i],
+                gs[i],
+                vs[i],
+                step_tensors[i],
+                sref,
+                lr,
+                alpha,
+                eps,
+                movement_penalty,
+                n_outs[i],
+                n_ins[i],
+                transport_second,
+                parsed_ratios
+            );
+        }
+        return;
+    }
+
+    std::vector<StepRef> refs;
+    refs.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        refs.push_back(prepare_optional_step_ref(step_tensors[i], step_val, dev0, false));
+    }
+
+    if (can_uniform) {
+        launch_cst_rmsprop_uniform_chunks(
+            ps,
+            gs,
+            vs,
+            step_tensors,
+            refs,
+            lr,
+            alpha,
+            eps,
+            movement_penalty,
+            n_outs,
+            n_ins,
+            transport_second,
+            field_ratios,
+            dev0
+        );
+    } else {
+        std::vector<double> lrs(count, lr);
+        std::vector<double> alphas(count, alpha);
+        std::vector<double> epses(count, eps);
+        std::vector<double> pens(count, movement_penalty);
+        std::vector<std::array<double, 5>> rlist(count, field_ratios);
+        launch_cst_rmsprop_hetero_chunks(
+            ps,
+            gs,
+            vs,
+            step_tensors,
+            refs,
+            lrs,
+            alphas,
+            epses,
+            pens,
+            n_outs,
+            n_ins,
+            transport_second,
+            rlist,
+            dev0
         );
     }
 }
@@ -2390,5 +4164,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "fused_cst_rmsprop_foreach_step",
         &split_fourier_update::fused_cst_rmsprop_foreach_step,
         "Batched C++ dispatch of fused_cst_rmsprop_step over a list of Split Fourier tables"
+    );
+    m.def(
+        "fused_cst_adam_foreach_uniform_step",
+        &split_fourier_update::fused_cst_adam_foreach_uniform_step,
+        "Single-launch 64-table uniform-hyperparam fused CUDA CSTAdam / CSTAdamW step"
+    );
+    m.def(
+        "fused_cst_rmsprop_foreach_uniform_step",
+        &split_fourier_update::fused_cst_rmsprop_foreach_uniform_step,
+        "Single-launch 64-table uniform-hyperparam fused CUDA CSTRMSprop step"
     );
 }

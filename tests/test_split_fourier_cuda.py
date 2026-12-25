@@ -144,6 +144,22 @@ def _oracle_linear(x: torch.Tensor, p: torch.Tensor, no: int, ni: int) -> torch.
     return ((x64 @ inp_f.T) * p64[:, 0]) @ out_f
 
 
+def _oracle_linear_chunked(
+    x: torch.Tensor, p: torch.Tensor, no: int, ni: int, *, chunk: int = 512
+) -> torch.Tensor:
+    x64 = x.to(torch.float64)
+    p64 = p.to(torch.float64)
+    if p64.shape[0] <= chunk:
+        return _oracle_linear(x64, p64, no, ni)
+    acc = x64.new_zeros((x64.shape[0], no))
+    for start in range(0, p64.shape[0], chunk):
+        sub = p64[start : start + chunk]
+        out_f = _oracle_direct(sub[:, 1:3], no)
+        inp_f = _oracle_direct(sub[:, 3:5], ni)
+        acc = acc + ((x64 @ inp_f.T) * sub[:, 0]) @ out_f
+    return acc
+
+
 def _oracle_weight(p: torch.Tensor, no: int, ni: int) -> torch.Tensor:
     p64 = p.to(torch.float64)
     out_f = _oracle_direct(p64[:, 1:3], no)
@@ -1964,6 +1980,471 @@ def test_cuda_moment_optimizers_capturable_graph_4_step_replay_parity(
             ]
 
             for a, b in zip(graph_out, eager_out, strict=True):
+                assert a.isfinite().all()
+                torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-4)
+        stream.synchronize()
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+
+# -----------------------------------------------------------------------------
+# Round 4 CUDA Tests: NUFFT W=4 Fast Path, NUFFT W=8 Bin-Sorted SMEM Stress,
+# Shared Backward amp==0 Edge Cases, and 12-Layer (24-Table) Multi-Tensor Opt
+# -----------------------------------------------------------------------------
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    "plan", [SPLIT_FOURIER_CUDA_NUFFT_TF32, SPLIT_FOURIER_CUDA_NUFFT_BF16]
+)
+@pytest.mark.parametrize(
+    "no,ni", [(64, 64), (256, 256), (64, 128), (128, 64), (96, 128)]
+)
+def test_cuda_nufft_w4_tf32_bf16_parity_and_edge_cases(plan, no, ni):
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        torch.manual_seed(2100 + no * 19 + ni)
+        batch = 48
+        atoms = max(128, 2 * max(no, ni))
+        layer = _make_cuda_layer(no, ni, atoms, plan)
+        with torch.no_grad():
+            p = torch.randn(atoms, 5, device="cuda", dtype=torch.float32)
+            # Zero-amplitude rows and huge |c|=5000 rows inside the same table
+            p[:4, 0] = 0.0
+            p[4:6, 1] = 5000.0
+            p[4:6, 3] = -5000.0
+            p[6:8, 1] = -5000.0
+            p[6:8, 3] = 5000.0
+            layer.atoms.p.copy_(p)
+
+        x = torch.randn(batch, ni, device="cuda", dtype=torch.float32, requires_grad=True)
+        y = layer(x)
+        dy = torch.randn_like(y)
+        dx, dp = torch.autograd.grad(y, (x, layer.atoms.p), dy)
+
+        x64 = x.detach().to(torch.float64).requires_grad_(True)
+        p64 = layer.atoms.p.detach().to(torch.float64).requires_grad_(True)
+        y64 = _oracle_linear_chunked(x64, p64, no, ni)
+        dx64, dp64 = torch.autograd.grad(y64, (x64, p64), dy.to(torch.float64))
+
+        assert y.isfinite().all() and dx.isfinite().all() and dp.isfinite().all()
+        assert _rel_l2(y, y64) < 5e-3
+        assert _rel_l2(dx, dx64) < 5e-3
+        assert _rel_l2(dp, dp64) < 5e-3
+        torch.testing.assert_close(dp[:4, 1:], torch.zeros_like(dp[:4, 1:]), atol=0, rtol=0)
+        assert dp[:4, 0].abs().sum().item() > 0.0
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    "plan", [SPLIT_FOURIER_CUDA_NUFFT_TF32, SPLIT_FOURIER_CUDA_NUFFT_BF16]
+)
+@pytest.mark.parametrize("no,ni", [(64, 128), (128, 128)])
+def test_cuda_nufft_w4_tf32_bf16_cuda_graph_4_step_replay(plan, no, ni):
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            torch.manual_seed(2200 + no * 7 + ni)
+            layer = _make_cuda_layer(no, ni, 4 * max(no, ni), plan)
+            opt = CSTAdamW(
+                layer.parameters(),
+                model=layer,
+                lr=0.005,
+                amplitude_weight_decay=0.01,
+                movement_penalty=1.0,
+                transport_first=True,
+                capturable=True,
+            )
+            x = torch.randn(32, ni, device="cuda", dtype=torch.float32, requires_grad=True)
+            target = torch.randn(32, no, device="cuda", dtype=torch.float32)
+
+            def step_fn():
+                opt.zero_grad(set_to_none=True)
+                x.grad = None
+                loss = F.mse_loss(layer(x), target)
+                loss.backward()
+                opt.step()
+                return loss
+
+            for _ in range(3):
+                step_fn()
+
+            before = _clone_state_list(layer, opt)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                graph_loss = step_fn()
+            for _ in range(4):
+                graph.replay()
+            graph_out = _clone_state_list(layer, opt) + [
+                x.grad.detach().clone(),
+                graph_loss.detach().clone(),
+            ]
+
+            _restore_state_list(layer, opt, before)
+            for _ in range(4):
+                eager_loss = step_fn()
+            eager_out = _clone_state_list(layer, opt) + [
+                x.grad.detach().clone(),
+                eager_loss.detach().clone(),
+            ]
+
+            for a, b in zip(graph_out, eager_out, strict=True):
+                assert a.isfinite().all()
+                torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-4)
+        stream.synchronize()
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+
+@requires_cuda
+@pytest.mark.parametrize("no,ni", [(128, 128), (128, 256), (256, 128)])
+@pytest.mark.parametrize("atoms", [1024, 4096])
+@pytest.mark.parametrize("distribution", ["clustered", "spread_boundary"])
+def test_cuda_nufft_fp32_w8_bin_sorted_smem_stress(no, ni, atoms, distribution):
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        torch.manual_seed(2300 + no * 11 + ni + atoms + (0 if distribution == "clustered" else 1))
+        batch = 32
+        layer = _make_cuda_layer(no, ni, atoms, SPLIT_FOURIER_CUDA_NUFFT_FP32)
+        with torch.no_grad():
+            p = torch.empty(atoms, 5, device="cuda", dtype=torch.float32)
+            p[:, 0] = torch.randn(atoms, device="cuda") * (1.0 / math.sqrt(atoms))
+            p[:, 2] = torch.randn(atoms, device="cuda") * math.pi
+            p[:, 4] = torch.randn(atoms, device="cuda") * math.pi
+            if distribution == "clustered":
+                # All atoms concentrated into the SAME 4 grid cells on both axes
+                cell_o = torch.randint(5, 9, (atoms,), device="cuda", dtype=torch.float32)
+                cell_i = torch.randint(12, 16, (atoms,), device="cuda", dtype=torch.float32)
+                u_o = cell_o + torch.rand(atoms, device="cuda") * 0.99
+                u_i = cell_i + torch.rand(atoms, device="cuda") * 0.99
+            else:
+                # Half uniform across all bins [0, 2*n), half straddling exact bin boundaries
+                half = atoms // 2
+                u_o_uni = torch.rand(half, device="cuda") * (2.0 * no)
+                u_i_uni = torch.rand(half, device="cuda") * (2.0 * ni)
+                idx = torch.arange(atoms - half, device="cuda", dtype=torch.float32)
+                eps_o = torch.where((idx.to(torch.int64) % 2) == 0, 1e-4, -1e-4)
+                eps_i = torch.where((idx.to(torch.int64) % 2) == 0, -1e-4, 1e-4)
+                # Straddle 0, 2*n wraparound, integer cell edges, and 8-cell coarse bin edges
+                u_o_bnd = ((idx * 4.0) % (2.0 * no)) + eps_o
+                u_i_bnd = ((idx * 4.0) % (2.0 * ni)) + eps_i
+                u_o = torch.cat((u_o_uni, u_o_bnd))
+                u_i = torch.cat((u_i_uni, u_i_bnd))
+            p[:, 1] = u_o * speed(no)
+            p[:, 3] = u_i * speed(ni)
+            layer.atoms.p.copy_(p)
+
+        x = torch.randn(batch, ni, device="cuda", dtype=torch.float32, requires_grad=True)
+        y = layer(x)
+        dy = torch.randn_like(y)
+        dx, dp = torch.autograd.grad(y, (x, layer.atoms.p), dy)
+
+        x64 = x.detach().to(torch.float64).requires_grad_(True)
+        p64 = layer.atoms.p.detach().to(torch.float64).requires_grad_(True)
+        y64 = _oracle_linear_chunked(x64, p64, no, ni, chunk=512)
+        dx64, dp64 = torch.autograd.grad(y64, (x64, p64), dy.to(torch.float64))
+
+        assert y.isfinite().all() and dx.isfinite().all() and dp.isfinite().all()
+        assert _rel_l2(y, y64) < 5e-6
+        assert _rel_l2(dx, dx64) < 5e-6
+        assert _rel_l2(dp, dp64) < 5e-6
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    "mode,precision",
+    [
+        ("spectral_weight", "fp32_exact"),
+        ("spectral_weight", "tf32"),
+        ("spectral_weight", "bf16"),
+        ("spatial_direct", "fp32_exact"),
+        ("spatial_direct", "bf16"),
+    ],
+)
+@pytest.mark.parametrize("retain_weight", [False, True])
+@pytest.mark.parametrize("no,ni", [(64, 64), (64, 96)])
+def test_cuda_shared_backward_half_zero_amplitude(mode, precision, retain_weight, no, ni):
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        torch.manual_seed(2400 + no * 13 + ni)
+        atoms, batch = 256, 96
+        plan = ExecutionPlan(
+            "cuda_split_fourier",
+            "v1",
+            SplitFourierCudaRecipe(
+                mode=mode, precision=precision, retain_weight=retain_weight
+            ),
+        )
+        layer = _make_cuda_layer(no, ni, atoms, plan)
+        with torch.no_grad():
+            p = torch.randn(atoms, 5, device="cuda", dtype=torch.float32) * 1.5
+            # Half the atoms have exact amp == 0 (interleaved even rows)
+            p[::2, 0] = 0.0
+            layer.atoms.p.copy_(p)
+
+        x = torch.randn(batch, ni, device="cuda", dtype=torch.float32, requires_grad=True)
+        y = layer(x)
+        dy = torch.randn_like(y)
+        dx, dp = torch.autograd.grad(y, (x, layer.atoms.p), dy)
+
+        x64 = x.detach().to(torch.float64).requires_grad_(True)
+        p64 = layer.atoms.p.detach().to(torch.float64).requires_grad_(True)
+        y64 = _oracle_linear(x64, p64, no, ni)
+        dx64, dp64 = torch.autograd.grad(y64, (x64, p64), dy.to(torch.float64))
+
+        tol_y, tol_dx, tol_dp = _tolerances(mode, precision)
+        assert y.isfinite().all() and dx.isfinite().all() and dp.isfinite().all()
+        assert _rel_l2(y, y64) < tol_y
+        assert _rel_l2(dx, dx64) < tol_dx
+        assert _rel_l2(dp, dp64) < tol_dp
+
+        zero_mask = layer.atoms.p[:, 0] == 0.0
+        assert int(zero_mask.sum().item()) == atoms // 2
+        # Zero-amplitude atoms MUST have nonzero grad_amp matching FP64 oracle
+        assert dp[zero_mask, 0].abs().max().item() > 1e-2
+        assert _rel_l2(dp[zero_mask, 0], dp64[zero_mask, 0]) < tol_dp
+        # And EXACT zero gradients on (co, so, ci, si)
+        torch.testing.assert_close(
+            dp[zero_mask, 1:],
+            torch.zeros_like(dp[zero_mask, 1:]),
+            atol=0,
+            rtol=0,
+        )
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+
+class _TwelveLayerMixedTransformer(nn.Module):
+    """12-layer model with 24 Split Fourier tables (64/128 sq & rect) + 8 nn.Linear."""
+
+    def __init__(self, *, device: str, plan: ExecutionPlan | None):
+        super().__init__()
+        selector = None if plan is None else FixedSelector(plan, registry=REGISTRY)
+        self.blocks = nn.ModuleList()
+        self.cst_tables: list[CSTLinear] = []
+        self.dense_layers: list[nn.Linear] = []
+
+        def make_cst(no: int, ni: int, atoms: int) -> CSTLinear:
+            layer = CSTLinear(
+                chart_presets.regular_grid(no),
+                chart_presets.regular_grid(ni),
+                atoms=atoms,
+                kernel=kernels.split_fourier(),
+                selector=selector,
+                dtype=torch.float32,
+                device=device,
+            )
+            self.cst_tables.append(layer)
+            return layer
+
+        for idx in range(12):
+            if idx % 2 == 0:
+                # 6 blocks x 2 = 12 square 64x64 tables (+ 2 dense skips)
+                block = nn.ModuleDict(
+                    {
+                        "a": make_cst(64, 64, 128),
+                        "b": make_cst(64, 64, 128),
+                    }
+                )
+                if idx % 6 == 0:
+                    skip = nn.Linear(64, 64, bias=False, device=device, dtype=torch.float32)
+                    self.dense_layers.append(skip)
+                    block["skip"] = skip
+                block._kind = "sq64"
+            elif idx in (1, 5, 9):
+                # 3 blocks x 2 = 6 rectangular tables (128x64 and 64x128)
+                block = nn.ModuleDict(
+                    {
+                        "up": make_cst(128, 64, 192),
+                        "dn": make_cst(64, 128, 192),
+                    }
+                )
+                block._kind = "rect"
+            else:
+                # 3 blocks x 2 = 6 square 128x128 tables + 6 dense adapters
+                d_in = nn.Linear(64, 128, bias=False, device=device, dtype=torch.float32)
+                d_out = nn.Linear(128, 64, bias=False, device=device, dtype=torch.float32)
+                self.dense_layers.extend((d_in, d_out))
+                block = nn.ModuleDict(
+                    {
+                        "d_in": d_in,
+                        "c1": make_cst(128, 128, 256),
+                        "c2": make_cst(128, 128, 256),
+                        "d_out": d_out,
+                    }
+                )
+                block._kind = "sq128"
+            self.blocks.append(block)
+        assert len(self.cst_tables) == 24
+        assert len(self.dense_layers) == 8
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = x
+        for block in self.blocks:
+            if block._kind == "sq64":
+                delta = block["a"](h) + block["b"](h)
+                if "skip" in block:
+                    delta = delta + block["skip"](h)
+                h = h + 0.05 * delta
+            elif block._kind == "rect":
+                h = h + 0.05 * block["dn"](F.gelu(block["up"](h)))
+            else:
+                z = block["d_in"](h)
+                z = block["c2"](F.gelu(block["c1"](z)))
+                h = h + 0.05 * block["d_out"](z)
+        return h
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    "cls,extra",
+    [
+        (CSTAdam, {"movement_penalty": 1.0, "transport_first": True, "transport_second": False}),
+        (CSTAdam, {"movement_penalty": 1.5, "transport_first": True, "transport_second": True}),
+        (
+            CSTAdamW,
+            {
+                "movement_penalty": 1.0,
+                "amplitude_weight_decay": 0.01,
+                "transport_first": True,
+                "transport_second": True,
+            },
+        ),
+        (CSTRMSprop, {"movement_penalty": 1.0, "transport_second": True}),
+    ],
+)
+def test_cuda_multilayer_24_tables_multi_tensor_optimizer_graph_and_cpu_parity(
+    cls, extra
+):
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            torch.manual_seed(2500)
+            model_cuda = _TwelveLayerMixedTransformer(
+                device="cuda", plan=SPLIT_FOURIER_CUDA_SPECTRAL_WEIGHT_FP32
+            )
+            model_cpu = _TwelveLayerMixedTransformer(device="cpu", plan=None)
+            model_cpu.load_state_dict(
+                {
+                    k: v.cpu() if isinstance(v, torch.Tensor) else copy.deepcopy(v)
+                    for k, v in model_cuda.state_dict().items()
+                }
+            )
+
+            cst_params_cuda = [m.atoms.p for m in model_cuda.cst_tables]
+            dense_params_cuda = [m.weight for m in model_cuda.dense_layers]
+            cst_params_cpu = [m.atoms.p for m in model_cpu.cst_tables]
+            dense_params_cpu = [m.weight for m in model_cpu.dense_layers]
+
+            opt_cuda = cls(
+                [{"params": cst_params_cuda}, {"params": dense_params_cuda}],
+                model=model_cuda,
+                lr=0.004,
+                capturable=True,
+                **extra,
+            )
+            opt_cpu = cls(
+                [{"params": cst_params_cpu}, {"params": dense_params_cpu}],
+                model=model_cpu,
+                lr=0.004,
+                **extra,
+            )
+
+            # Part 1: Direct 4-step CUDA Graph replay vs CPU reference with identical grads
+            # (isolates multi-tensor optimizer kernel parity across all 24 CST + 8 dense tables)
+            fixed_grads_cpu = [
+                torch.sin(
+                    0.37 * (i + 1)
+                    + torch.arange(p.numel(), dtype=torch.float32).view_as(p) * 0.13
+                )
+                * 0.25
+                for i, p in enumerate(model_cpu.parameters())
+            ]
+            fixed_grads_cuda = [g.to(device="cuda") for g in fixed_grads_cpu]
+            for pc, gc in zip(model_cuda.parameters(), fixed_grads_cuda, strict=True):
+                pc.grad = gc.clone()
+            for pr, gr in zip(model_cpu.parameters(), fixed_grads_cpu, strict=True):
+                pr.grad = gr.clone()
+
+            # 2 warmup steps on both CUDA & CPU before capturing CUDA Graph
+            for _ in range(2):
+                opt_cuda.step()
+                opt_cpu.step()
+
+            before_opt_cuda = _clone_state_list(model_cuda, opt_cuda)
+            opt_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(opt_graph, stream=stream):
+                opt_cuda.step()
+            for _ in range(4):
+                opt_graph.replay()
+            graph_opt_state = _clone_state_list(model_cuda, opt_cuda)
+
+            for _ in range(4):
+                opt_cpu.step()
+            cpu_opt_state = _clone_state_list(model_cpu, opt_cpu)
+
+            _restore_state_list(model_cuda, opt_cuda, before_opt_cuda)
+            for _ in range(4):
+                opt_cuda.step()
+            eager_opt_state = _clone_state_list(model_cuda, opt_cuda)
+
+            for g_t, e_t, c_t in zip(
+                graph_opt_state, eager_opt_state, cpu_opt_state, strict=True
+            ):
+                assert g_t.isfinite().all()
+                torch.testing.assert_close(g_t, e_t, rtol=1e-4, atol=1e-4)
+                torch.testing.assert_close(
+                    g_t.detach().cpu(), c_t.detach(), rtol=1e-4, atol=1e-4
+                )
+
+            # Part 2: End-to-end 12-layer forward + backward + optimizer CUDA Graph 4-step parity
+            x = torch.randn(16, 64, device="cuda", dtype=torch.float32, requires_grad=True)
+            target = torch.randn(16, 64, device="cuda", dtype=torch.float32)
+
+            def full_step():
+                opt_cuda.zero_grad(set_to_none=True)
+                x.grad = None
+                loss = F.mse_loss(model_cuda(x), target)
+                loss.backward()
+                opt_cuda.step()
+                return loss
+
+            for _ in range(2):
+                full_step()
+
+            before_full = _clone_state_list(model_cuda, opt_cuda)
+            full_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(full_graph, stream=stream):
+                g_loss = full_step()
+            for _ in range(4):
+                full_graph.replay()
+            g_full = _clone_state_list(model_cuda, opt_cuda) + [
+                x.grad.detach().clone(),
+                g_loss.detach().clone(),
+            ]
+
+            _restore_state_list(model_cuda, opt_cuda, before_full)
+            for _ in range(4):
+                e_loss = full_step()
+            e_full = _clone_state_list(model_cuda, opt_cuda) + [
+                x.grad.detach().clone(),
+                e_loss.detach().clone(),
+            ]
+
+            for a, b in zip(g_full, e_full, strict=True):
                 assert a.isfinite().all()
                 torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-4)
         stream.synchronize()
