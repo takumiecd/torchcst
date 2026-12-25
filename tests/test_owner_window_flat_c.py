@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import test_owner_window_geometry as geometry
 import torch
+from matrix_cases import covering_parametrize
 from test_owner_window_geometry import (  # noqa: F401
     test_all_vjp_bytes_and_independent_reference,
     test_empty_and_gradient_subsets,
@@ -82,9 +83,14 @@ def test_chunk_fixture_can_be_constructed_on_cpu(rank):
 
 
 @GPU
-@pytest.mark.parametrize("rank", [6, 12, 17])
-@pytest.mark.parametrize("count", [127, 128, 129, 255, 256, 257])
-@pytest.mark.parametrize("batch", [0, 1, 2, 3, 4])
+@covering_parametrize(
+    [
+        ("rank", [6, 12, 17]),
+        ("count", [127, 128, 129, 255, 256, 257]),
+        ("batch", [0, 1, 2, 3, 4]),
+    ],
+    pair_axes=((0, 2),),
+)
 def test_chunk_boundaries_and_all_batch_sizes_are_byte_equal(rank, count, batch):
     cpu, x, dy = concentrated_site(rank, count, batch)
     model = copy.deepcopy(cpu).cuda()

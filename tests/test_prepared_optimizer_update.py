@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from matrix_cases import covering_parametrize
 from test_atom_update_metadata_cache import inputs
 from test_radius_polar_cuda_update import radius_model
 
@@ -544,31 +545,35 @@ def test_empty_standard_hooks_skip_only_the_extra_post_launch_guard(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("mode", ["finite_chord", "time_energy"])
-@pytest.mark.parametrize(
-    "change",
+@covering_parametrize(
     [
-        "none",
-        "decay",
-        "regularization",
-        "pre_hook",
-        "post_hook",
-        "custom_projection",
-        "custom_validator",
-        "input_constructor_post_hook",
-        "custom_transport",
-        "custom_adapter",
-        "replaced_moment",
-        "zero_decay",
-        "unit_decay",
-        "checked",
-        "jit_hook",
-        "jit_hook_transport",
-        "launch_hook",
-        "grad_none",
-        "zero_rate",
-        "noncontiguous_grad",
-    ],
+        ("mode", ["finite_chord", "time_energy"]),
+        (
+            "change",
+            [
+                "none",
+                "decay",
+                "regularization",
+                "pre_hook",
+                "post_hook",
+                "custom_projection",
+                "custom_validator",
+                "input_constructor_post_hook",
+                "custom_transport",
+                "custom_adapter",
+                "replaced_moment",
+                "zero_decay",
+                "unit_decay",
+                "checked",
+                "jit_hook",
+                "jit_hook_transport",
+                "launch_hook",
+                "grad_none",
+                "zero_rate",
+                "noncontiguous_grad",
+            ],
+        ),
+    ]
 )
 def test_cuda_prepared_optimizer_matches_generic_and_live_changes(
     monkeypatch, change, mode

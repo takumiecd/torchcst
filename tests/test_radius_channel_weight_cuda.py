@@ -3,6 +3,7 @@
 import pytest
 import torch
 import torch.nn.functional as F
+from matrix_cases import covering_parametrize
 from test_radius_cell_mass import oracle_mass
 
 from torchcst import ChebyshevSpec, kernels
@@ -94,20 +95,25 @@ def assemble(p, input_sites, method):
     return channel_weights(p, input_sites, first_fourier_level=method)
 
 
-@pytest.mark.parametrize("k", [1, 3])
-@pytest.mark.parametrize("input_sites", [96, 128])
-@pytest.mark.parametrize(
-    "method",
+@covering_parametrize(
     [
-        3,
-        4,
-        5,
-        6,
-        "fourier",
-        "fourier-sorted",
-        "fourier-active",
-        "fourier-active-sorted",
+        ("k", [1, 3]),
+        ("input_sites", [96, 128]),
+        (
+            "method",
+            [
+                3,
+                4,
+                5,
+                6,
+                "fourier",
+                "fourier-sorted",
+                "fourier-active",
+                "fourier-active-sorted",
+            ],
+        ),
     ],
+    pair_axes=((0, 1),),
 )
 def test_channel_weight_and_adjoint(ieee_cuda, k, input_sites, method):
     binding = kernels.cell_mass(ChebyshevSpec(modes=8))
@@ -228,13 +234,13 @@ def test_channel_fourier_active_banks_follow_the_saved_geometry(ieee_cuda, sort_
     "k,ci,co,size,stride",
     [
         (1, 16, 32, 32, 1),
-        (1, 32, 64, 32, 2),
+        pytest.param(1, 32, 64, 32, 2, marks=pytest.mark.slow),
         (1, 64, 128, 16, 2),
         (3, 16, 32, 32, 1),
-        (3, 32, 32, 32, 1),
+        pytest.param(3, 32, 32, 32, 1, marks=pytest.mark.slow),
         (3, 32, 64, 32, 2),
-        (3, 64, 64, 16, 1),
-        (3, 64, 128, 16, 2),
+        pytest.param(3, 64, 64, 16, 1, marks=pytest.mark.slow),
+        pytest.param(3, 64, 128, 16, 2, marks=pytest.mark.slow),
         (3, 128, 128, 8, 1),
     ],
 )

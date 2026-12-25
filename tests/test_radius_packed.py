@@ -5,6 +5,7 @@ from dataclasses import replace
 
 import pytest
 import torch
+from matrix_cases import covering_parametrize
 from test_ffn_rectangular_2048 import context
 
 from torchcst import (
@@ -96,9 +97,14 @@ GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="actual CUDA requ
 
 
 @GPU
-@pytest.mark.parametrize("cls,plan", CASES)
-@pytest.mark.parametrize("ni,no", [(256, 1024), (1024, 256)])
-@pytest.mark.parametrize("rows", [7, 8, 9, 255, 256])
+@covering_parametrize(
+    [
+        ("cls,plan", CASES),
+        ("ni,no", [(256, 1024), (1024, 256)]),
+        ("rows", [7, 8, 9, 255, 256]),
+    ],
+    pair_axes=((0, 1),),
+)
 def test_cuda_all_gradients_storage_tails_retained_and_version(cls, plan, ni, no, rows):
     torch.manual_seed(171)
     base = fixture(ni, no)

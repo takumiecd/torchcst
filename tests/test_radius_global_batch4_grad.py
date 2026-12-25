@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from matrix_cases import covering_parametrize
 from test_radius_cell_mass_batched_cached import bounded_atoms
 from test_radius_cell_mass_cuda import GPU, axis_plan
 from test_radius_cell_mass_hybrid import check_vjp
@@ -308,12 +309,15 @@ def test_large_value_integration_keeps_small_default_and_large_explicit_flags():
 
 
 @GPU
-@pytest.mark.parametrize(
-    "selected", [GLOBAL_BATCHED_RESPONSE4_GRAD4, GLOBAL_ACTIVE_GRAD4]
+@covering_parametrize(
+    [
+        ("selected", [GLOBAL_BATCHED_RESPONSE4_GRAD4, GLOBAL_ACTIVE_GRAD4]),
+        ("offload", [False, True]),
+        ("dtype", [torch.float32, torch.float64]),
+        ("batch,start", [(4, 2), (5, 2), (32, 2), (5, 5)]),
+    ],
+    pairwise=True,
 )
-@pytest.mark.parametrize("offload", [False, True])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("batch,start", [(4, 2), (5, 2), (32, 2), (5, 5)])
 def test_large_polar_value_only_and_task_gradient_vjp_probe_retained(
     selected, offload, dtype, batch, start
 ):

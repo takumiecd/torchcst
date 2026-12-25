@@ -5,6 +5,7 @@ from dataclasses import replace
 import pytest
 import torch
 from dispatch_cases import fixed_plan
+from matrix_cases import covering_parametrize
 from test_radius_cell_mass_batched_cached import bounded_atoms
 from test_radius_cell_mass_cuda import GPU, axis_plan, reference
 
@@ -116,11 +117,22 @@ def test_probe_rejects_material_drift(dtype):
 
 
 @GPU
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("batch", [1, 4, 5, 32])
-@pytest.mark.parametrize(
-    "sites,modes,merge,start",
-    [(128, 8, 2, 2), (128, 8, 2, 5), (128, 8, 2, 8), (16, 16, 2, 0), (27, 3, 3, 1)],
+@covering_parametrize(
+    [
+        ("dtype", [torch.float32, torch.float64]),
+        ("batch", [1, 4, 5, 32]),
+        (
+            "sites,modes,merge,start",
+            [
+                (128, 8, 2, 2),
+                (128, 8, 2, 5),
+                (128, 8, 2, 8),
+                (16, 16, 2, 0),
+                (27, 3, 3, 1),
+            ],
+        ),
+    ],
+    pair_axes=((0, 1),),
 )
 def test_complete_gradient_probe_matches_scalar_and_preserves_all_caches(
     dtype, batch, sites, modes, merge, start
@@ -183,13 +195,14 @@ def test_parameter_probe_handles_empty_work(empty_atoms, empty_batch):
 
 
 @GPU
-@pytest.mark.parametrize(
-    "native,checked", [(False, False), (True, False), (True, True)]
-)
-@pytest.mark.parametrize("offload", [False, True])
-@pytest.mark.parametrize("start", [2, 5])
-@pytest.mark.parametrize(
-    "needs_x,needs_p", [(True, True), (False, True), (True, False)]
+@covering_parametrize(
+    [
+        ("native,checked", [(False, False), (True, False), (True, True)]),
+        ("offload", [False, True]),
+        ("start", [2, 5]),
+        ("needs_x,needs_p", [(True, True), (False, True), (True, False)]),
+    ],
+    pairwise=True,
 )
 def test_batch4_gradient_full_vjps_retained_and_offloaded_saved_tensors(
     native, checked, offload, start, needs_x, needs_p
@@ -236,9 +249,14 @@ def test_batch4_gradient_full_vjps_retained_and_offloaded_saved_tensors(
 
 
 @GPU
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("start", POLAR_STARTS)
-@pytest.mark.parametrize("batch", [1, 4, 5, 31, 32, 33])
+@covering_parametrize(
+    [
+        ("dtype", [torch.float32, torch.float64]),
+        ("start", POLAR_STARTS),
+        ("batch", [1, 4, 5, 31, 32, 33]),
+    ],
+    pair_axes=((0, 1),),
+)
 def test_batch4_polar_full_vjp_and_probe_match_public_cpu(dtype, start, batch):
     layer = make_radius_cst(128, 7, dtype=dtype)
     with torch.no_grad():

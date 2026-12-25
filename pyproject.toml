@@ -25,6 +25,10 @@ packages = ["src/torchcst"]
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]
 testpaths = ["tests"]
+markers = [
+    "slow: exhaustive Cartesian matrix or long-running stress tests (opt-in via --run-slow or -m slow)",
+    "gpu: tests requiring an NVIDIA CUDA GPU",
+]
 
 [tool.ruff]
 target-version = "py310"

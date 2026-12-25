@@ -5,6 +5,7 @@ from dataclasses import replace
 import pytest
 import torch
 from dispatch_cases import fixed_plan
+from matrix_cases import covering_parametrize
 from test_radius_cell_mass_cuda import GPU, atoms, axis_plan, grid, reference
 from test_radius_cell_mass_hybrid import (
     check_vjp,
@@ -49,13 +50,19 @@ def _same_storage(actual, expected):
 
 
 @GPU
-@pytest.mark.parametrize("variant", [BLOCK_LOCAL, BLOCK_LOCAL_PARALLEL])
-@pytest.mark.parametrize(
-    "needs_x,needs_p", [(True, True), (True, False), (False, True), (False, False)]
-)
-@pytest.mark.parametrize(
-    "direct_input,direct_output",
-    [(False, False), (True, False), (False, True), (True, True)],
+@covering_parametrize(
+    [
+        ("variant", [BLOCK_LOCAL, BLOCK_LOCAL_PARALLEL]),
+        (
+            "needs_x,needs_p",
+            [(True, True), (True, False), (False, True), (False, False)],
+        ),
+        (
+            "direct_input,direct_output",
+            [(False, False), (True, False), (False, True), (True, True)],
+        ),
+    ],
+    pair_axes=((0, 1), (0, 2)),
 )
 def test_fused_launches_and_saved_projections(
     monkeypatch, needs_x, needs_p, direct_input, direct_output, variant
@@ -239,10 +246,15 @@ def _skewed_physical_atoms(plan, count, dtype):
 
 
 @GPU
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("modes", [1, 3, 8, 16])
-@pytest.mark.parametrize("start", [0, 2, "all"])
-@pytest.mark.parametrize("output_tile", [32, 64])
+@covering_parametrize(
+    [
+        ("dtype", [torch.float32, torch.float64]),
+        ("modes", [1, 3, 8, 16]),
+        ("start", [0, 2, "all"]),
+        ("output_tile", [32, 64]),
+    ],
+    pairwise=True,
+)
 def test_fused_skewed_owner_chunks_public_reference(dtype, modes, start, output_tile):
     """97 atoms in a range crosses 32/64 chunks with a one-atom final tail."""
     from torchcst import ChebyshevSpec, CSTLinear, chart_presets, kernels

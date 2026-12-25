@@ -163,17 +163,23 @@ python -m tools.kernel_dev test --suite cpu
 `--case`は繰り返し指定でき、省略時はcatalogのみ検査する。
 ここでのPASSは宣言の整合性だけで、勾配や性能を検証したことにはならない。
 
-`test --suite cpu`はCUDAのない環境で全pytestを実行する。GPUホストでCPU検証する場合は
+`test --suite cpu`はCUDAのない環境で既定のpytestを実行する。GPUホストでCPU検証する場合は
 `CUDA_VISIBLE_DEVICES='' python -m tools.kernel_dev test --suite cpu`とする。
 GPU・実DBのテストは条件に応じてskipされるので、pytestのskip件数も記録する。
+網羅的な直積マトリクスおよびストレスケースは`@pytest.mark.slow`を付与し、既定実行では
+全軸・ペアワイズ被覆サブセットを残して除外している。全直積を実行する場合は`--run-slow`
+（または`tools.kernel_dev test --suite <suite> --slow`、`pytest -m slow`）を指定する。
+CPU専用・GPU専用の絞り込みには`pytest -m "not gpu"`や`pytest -m gpu`を使える。
 
 GPU開発環境では`python -m pip install -e '.[dev,cuda]'`を実行し、対象に応じて
-`python -m tools.kernel_dev test --suite atom-update`または
-`python -m tools.kernel_dev test --suite normalized-strip`を使う。
+`python -m tools.kernel_dev test --suite atom-update`、
+`python -m tools.kernel_dev test --suite normalized-strip`、
+`python -m tools.kernel_dev test --suite split-fourier`または
+`python -m tools.kernel_dev test --suite conv2d`を使う。
 Atom更新は`python -m tools.kernel_dev test --suite atom-update`で確認する。
 これらはCUDA / Tritonがない環境では失敗し、GPU検証をskipだけで通さない。
-テスト群は入口の回帰検証であり、変更対象に応じて境界・勾配・配置などの追加テストを選ぶ。
-性能測定は引き続き既存Linear runnerを使う。
+テスト群は入口の回帰検証であり、変更対象に応じて境界・勾配・配置などの追加テスト
+（必要に応じて`--slow`）を選ぶ。性能測定は引き続き既存Linear runnerを使う。
 
 ## ソースと比較条件
 

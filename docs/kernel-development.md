@@ -188,20 +188,27 @@ database. Repeat `--case` to check multiple Cases; omit it to check only the
 catalog. PASS here establishes declaration consistency, not gradient correctness
 or performance.
 
-`test --suite cpu` runs all pytest tests in an environment without CUDA. On a GPU
-host, use `CUDA_VISIBLE_DEVICES='' python -m tools.kernel_dev test --suite cpu`.
+`test --suite cpu` runs all default pytest tests in an environment without CUDA.
+On a GPU host, use `CUDA_VISIBLE_DEVICES='' python -m tools.kernel_dev test --suite cpu`.
 GPU and live-database tests are skipped when their requirements are absent, so
-record pytest skip counts as well.
+record pytest skip counts as well. Exhaustive Cartesian matrix and stress cases
+are marked `@pytest.mark.slow` and deselected by default while keeping full
+axis/pairwise covering subsets active; pass `--run-slow` (or `tools.kernel_dev
+test --suite <suite> --slow`, or `pytest -m slow`) to run the exhaustive
+matrices. Use `pytest -m "not gpu"` or `pytest -m gpu` to filter CPU-only and
+GPU-only tests directly.
 
 In a GPU development environment, run
 `python -m pip install -e '.[dev,cuda]'`, then use
-`python -m tools.kernel_dev test --suite atom-update` or
-`python -m tools.kernel_dev test --suite normalized-strip` as appropriate.
+`python -m tools.kernel_dev test --suite atom-update`,
+`python -m tools.kernel_dev test --suite normalized-strip`,
+`python -m tools.kernel_dev test --suite split-fourier` or
+`python -m tools.kernel_dev test --suite conv2d` as appropriate.
 Validate Atom updates with `python -m tools.kernel_dev test --suite atom-update`.
 These suites fail without CUDA/Triton rather than treating GPU validation as
 complete through skips. They provide entry-point regression coverage; choose
-additional boundary, gradient and layout tests for the change. Continue using
-the existing Linear runner for performance measurements.
+additional boundary, gradient and layout tests (or add `--slow`) for the change.
+Continue using the existing Linear runner for performance measurements.
 
 ## Source and comparison conditions
 

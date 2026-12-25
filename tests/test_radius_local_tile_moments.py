@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 import torch
 from dispatch_cases import fixed_plan
+from matrix_cases import covering_parametrize
 from test_radius_cell_mass_cuda import GPU
 
 from benchmarks.training.cell_mass_mnist import make_radius_cst
@@ -187,14 +188,17 @@ def test_local_tile_generic_tensor_entrance_uses_existing_python_batched_fallbac
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize(
-    "batch,offload",
-    [(0, False), (1, False), (4, False), (5, True), (31, False), (32, False)],
+@covering_parametrize(
+    [
+        (
+            "batch,offload",
+            [(0, False), (1, False), (4, False), (5, True), (31, False), (32, False)],
+        ),
+        ("needs_x,needs_p", [(True, True), (False, True), (True, False)]),
+        ("dtype", [torch.float32, torch.float64]),
+    ],
+    pair_axes=((1, 2),),
 )
-@pytest.mark.parametrize(
-    "needs_x,needs_p", [(True, True), (False, True), (True, False)]
-)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @GPU
 def test_local_tile_all_vjps_wrap_zero_amplitude_retained_and_offloaded(
     batch, offload, needs_x, needs_p, dtype

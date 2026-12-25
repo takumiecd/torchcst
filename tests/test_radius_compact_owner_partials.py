@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 import test_radius_owner_response_derivatives as derivative
 import torch
+from matrix_cases import covering_parametrize
 from test_radius_cell_mass_cuda import GPU
 from test_radius_owner_response_coeffs import model
 
@@ -242,12 +243,15 @@ def mode9(monkeypatch):
 
 
 @GPU
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("batch", [0, 1, 3, 4])
-@pytest.mark.parametrize(
-    "needs_x,needs_p", [(True, True), (False, True), (True, False)]
+@covering_parametrize(
+    [
+        ("dtype", [torch.float32, torch.float64]),
+        ("batch", [0, 1, 3, 4]),
+        ("needs_x,needs_p", [(True, True), (False, True), (True, False)]),
+        ("skew", [False, True]),
+    ],
+    pairwise=True,
 )
-@pytest.mark.parametrize("skew", [False, True])
 def test_compact_all_independent_vjps_retained_offload(
     mode9, dtype, batch, needs_x, needs_p, skew
 ):
@@ -297,12 +301,15 @@ def test_compact_existing_lifetime_contracts(mode9, monkeypatch, contract):
 
 
 @GPU
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("batch", [0, 1, 3, 4])
-@pytest.mark.parametrize(
-    "needs_x,needs_p", [(True, True), (False, True), (True, False)]
+@covering_parametrize(
+    [
+        ("dtype", [torch.float32, torch.float64]),
+        ("batch", [0, 1, 3, 4]),
+        ("needs_x,needs_p", [(True, True), (False, True), (True, False)]),
+        ("skew", [False, True]),
+    ],
+    pairwise=True,
 )
-@pytest.mark.parametrize("skew", [False, True])
 def test_mode7_vs9_mandatory_exact_y_dx_dp_parameter_adam_bytes(
     dtype, batch, needs_x, needs_p, skew
 ):

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from dispatch_cases import fixed_plan
+from matrix_cases import covering_parametrize
 from test_radius_cell_mass_cuda import GPU
 
 from benchmarks.cuda.linear.manifest import decode_snapshot, load_run
@@ -383,12 +384,15 @@ int main() {
 
 
 @GPU
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("batch", [0, 1, 4])
-@pytest.mark.parametrize(
-    "needs_x,needs_p", [(True, True), (False, True), (True, False)]
+@covering_parametrize(
+    [
+        ("dtype", [torch.float32, torch.float64]),
+        ("batch", [0, 1, 4]),
+        ("needs_x,needs_p", [(True, True), (False, True), (True, False)]),
+        ("skew", [False, True]),
+    ],
+    pairwise=True,
 )
-@pytest.mark.parametrize("skew", [False, True])
 def test_owner_all_vjps_direct_wide_images_skew_retained_offload(
     dtype, batch, needs_x, needs_p, skew
 ):

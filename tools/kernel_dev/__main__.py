@@ -35,6 +35,15 @@ GPU_SUITES = {
         "tests/test_cuda_dispatch.py",
         "tests/test_dispatch_selectors.py",
     ),
+    "split-fourier": (
+        "tests/test_split_fourier.py",
+        "tests/test_split_fourier_cuda.py",
+    ),
+    "conv2d": (
+        "tests/test_cst_conv_fourier.py",
+        "tests/test_radius_channel_weight_cuda.py",
+        "tests/test_split_fourier_conv2d_cuda.py",
+    ),
 }
 
 
@@ -73,7 +82,7 @@ def check(plans: Path, cases: list[Path]):
     }
 
 
-def test_suite(suite: str):
+def test_suite(suite: str, *, slow: bool = False):
     if suite == "cpu":
         import torch
 
@@ -90,9 +99,11 @@ def test_suite(suite: str):
             raise ValueError(f"{suite} suite requires NVIDIA CUDA and Triton")
         paths = GPU_SUITES[suite]
     # Preserve pytest's exit status, including test failures and collection errors.
-    return subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", *paths], cwd=ROOT, check=False
-    ).returncode
+    command = [sys.executable, "-m", "pytest", "-q"]
+    if slow:
+        command.append("--run-slow")
+    command.extend(paths)
+    return subprocess.run(command, cwd=ROOT, check=False).returncode
 
 
 def prepare(plans: Path, case: Path, candidates: list[str], output: Path):
@@ -165,6 +176,12 @@ def main(argv=None):
     comparison.add_argument("--output", type=Path, required=True)
     tests = commands.add_parser("test", help="run a documented test suite")
     tests.add_argument("--suite", choices=("cpu", *GPU_SUITES), required=True)
+    tests.add_argument(
+        "--slow",
+        action="store_true",
+        default=False,
+        help="include @pytest.mark.slow exhaustive matrix tests (--run-slow)",
+    )
     args = parser.parse_args(argv)
     try:
         if args.command == "check":
@@ -179,7 +196,7 @@ def main(argv=None):
                 )
             )
             return 0
-        return test_suite(args.suite)
+        return test_suite(args.suite, slow=args.slow)
     except (OSError, ValueError, TypeError) as error:
         print(f"kernel-dev: {error}", file=sys.stderr)
         return 1
