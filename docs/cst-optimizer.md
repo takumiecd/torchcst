@@ -72,7 +72,9 @@ load, rather than every step.
 `zero_grad`, schedulers, closures and state-dict hooks use ordinary PyTorch
 mechanisms. GradScaler skips the entire step through its standard unscale/skip
 path; Polar is not left running when only fused Adam's internal overflow check
-skips its update. Managed atoms do not support capturable/differentiable modes.
+skips its update. Managed atoms do not support differentiable steps.
+See [Split Fourier on CUDA](training-examples.md#split-fourier-on-cuda) for
+the supported `capturable=True` configuration.
 Checkpoint post-hooks can observe the cst manifest and reconnected atom-owned
 state. Standard `load_state_dict` accepts native checkpoints. To migrate from
 the current exact AdamW wrapper, load the model checkpoint into a new model,
@@ -349,7 +351,7 @@ For configurations selecting the FlatTorus Plan in the next section, add
 steady-state optimizer steps were measured with 0 synchronization API calls and
 0 DtoH transfers. This does not guarantee zero synchronization during initial
 preparation, revalidation after changes, other Plans/optimizers, closures,
-AMP/GradScaler or the entire training process. CUDA Graphs remain unsupported.
+AMP/GradScaler or the entire training process. This FlatTorus configuration requires eager execution.
 
 ## Current scope
 
@@ -391,9 +393,8 @@ support.
 
 Snapshot and update workspace scale with the atom parameter count. Dense
 weights, weight gradients and Hessians are not constructed. Finiteness checks
-synchronize the device. CUDA Graph capture including CST policies, Tensor
-learning rates and differentiable optimizer steps are unsupported.
-`capturable=True` is rejected. Ordinary eager CUDA and foreach / fused base
+synchronize the device. Managed atoms require scalar learning rates and do not support differentiable
+optimizer steps. Only the supported Split Fourier path accepts `capturable=True`. Ordinary eager CUDA and foreach / fused base
 optimizers are separate execution settings.
 
 `check_finite=True` rejects nonfinite raw gradients before the base update. It

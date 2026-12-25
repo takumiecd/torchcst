@@ -10,8 +10,7 @@ own Inputs and Context types and share the Registry and Dispatcher.
 
 ## Selecting a Plan or executing one directly
 
-Use `model` and `x` from the [README training
-example](../README.md#training-with-a-standard-optimizer). This example selects a
+Use `model` and `x` from the [training example](training-examples.md#training-with-a-standard-optimizer). This example selects a
 Torch materialized Plan without changing the mathematical declaration:
 
 ```python

@@ -48,7 +48,7 @@ Chart, then multiplies the Factors. L2 normalization covers all sites within
 each Chart; it is not a product of Profiles over coordinate axes.
 `kernels.radial` adds squared dimensionless distances for the same Chart pair
 and evaluates the Profile once. Its L2 normalization covers every Weight site.
-See the [Kernel API](../README.md#compose-a-kernel).
+See the [Kernel API](api.md#compose-a-kernel).
 
 ## Spacing and geometry
 
