@@ -42,7 +42,6 @@ class CSTAdamW(AdamW):
         movement_penalty: float = 1.0,
         transport_first: bool = True,
         transport_second: bool = False,
-        direction: str = "momentum",
         field_lrs=None,
         state_adapter: OptimizerStateAdapter | None = None,
         state_specs=None,
@@ -70,9 +69,7 @@ class CSTAdamW(AdamW):
         self.check_finite = check_finite
         self._default_amplitude_decay = amplitude_weight_decay
         self._sites = tuple(m for m in model.modules() if isinstance(m, CSTModule))
-        FourierOptions(
-            movement_penalty, transport_first, transport_second, direction
-        ).bind(self)
+        FourierOptions(movement_penalty, transport_first, transport_second).bind(self)
         self._default_field_lrs = _field_lrs.rates(field_lrs)
         self._field_default_lr = adamw_options.get("lr", 1e-3)
         if self._default_field_lrs and not self._sites:

@@ -19,7 +19,7 @@ def previous_rms(point, state, group, options):
 
 def propose(point, old, state, group, options, widths, rms):
     """Replace the task displacement, leaving moment accumulation to PyTorch."""
-    if not options.movement_penalty and options.direction == "momentum":
+    if not options.movement_penalty:
         return
     d = diagonal(old, *widths)
     lr = group["lr"]
@@ -35,12 +35,6 @@ def propose(point, old, state, group, options, widths, rms):
 
     h = rms + group["eps"] + lr * options.movement_penalty * d
     update = m / h
-    if options.direction == "gradient":
-        current = point.grad / h
-        budget = (d * update.square()).sum()
-        energy = (d * current.square()).sum()
-        scale = (budget / torch.where(energy > 0, energy, 1.0)).sqrt()
-        update = current * torch.where(energy > 0, scale, 0.0)
     point.copy_(old - lr * update)
 
 

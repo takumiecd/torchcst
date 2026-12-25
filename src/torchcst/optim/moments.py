@@ -28,14 +28,11 @@ class CSTAdam(_MomentOptimizer):
         movement_penalty=1.0,
         transport_first=True,
         transport_second=False,
-        direction="momentum",
         check_finite=False,
         field_lrs=None,
         **adam_options,
     ):
-        options = FourierOptions(
-            movement_penalty, transport_first, transport_second, direction
-        )
+        options = FourierOptions(movement_penalty, transport_first, transport_second)
         base = torch.optim.Adam(params, lr=lr, betas=betas, eps=eps, **adam_options)
         super().__init__(
             base, model=model, check_finite=check_finite, field_lrs=field_lrs

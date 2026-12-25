@@ -82,18 +82,14 @@ def make_optimizer(model, kind):
         return CSTAdam(model.parameters(), transport_first=True, **opts)
     if kind == "adamw":
         return CSTAdamW(model.parameters(), amplitude_weight_decay=0.01, **opts)
-    if kind == "hybrid":
-        return CSTAdamW(model.parameters(), amplitude_weight_decay=0.01,
-                        direction="gradient", **opts)
     if kind == "rmsprop":
         return CSTRMSprop(model.parameters(), alpha=0.99, **opts)
     raise ValueError(kind)
 ~~~
 
-Adam と AdamW の既定値は `direction="momentum"`、`transport_first=True`、
-`transport_second=False`。ハイブリッドでは現在の勾配で向きを決め、
-テーブルごとに正則化付き Adam の歩幅に合わせる。RMSprop は現在の勾配を直接使う。
-どの方式でも二次モーメントの蓄積は続く。
+Adam と AdamW はモメンタムを使い、既定で `transport_first=True`。
+RMSprop は現在の勾配を使う。いずれも二次モーメントを蓄積し、
+既定では輸送しない（`transport_second=False`）。
 [更新式、既定値、チェックポイントの条件](docs/cst-optimizer.ja.md#split-fourier)を参照。
 
 ## 標準 optimizer で学習する

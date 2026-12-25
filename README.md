@@ -86,18 +86,14 @@ def make_optimizer(model, kind):
         return CSTAdam(model.parameters(), transport_first=True, **opts)
     if kind == "adamw":
         return CSTAdamW(model.parameters(), amplitude_weight_decay=0.01, **opts)
-    if kind == "hybrid":
-        return CSTAdamW(model.parameters(), amplitude_weight_decay=0.01,
-                        direction="gradient", **opts)
     if kind == "rmsprop":
         return CSTRMSprop(model.parameters(), alpha=0.99, **opts)
     raise ValueError(kind)
 ~~~
 
-Adam and AdamW default to `direction="momentum"`, `transport_first=True`
-and `transport_second=False`. The hybrid uses the current gradient for direction
-and matches the regularized Adam step length per table. RMSprop uses the current
-gradient directly. All three keep accumulating second moments. See the
+Adam and AdamW use momentum with `transport_first=True` by default.
+RMSprop uses the current gradient. All three accumulate second moments
+with `transport_second=False` by default. See the
 [update equations, defaults and checkpoint requirements](docs/cst-optimizer.md#split-fourier).
 
 ## Training with a standard optimizer

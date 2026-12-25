@@ -375,17 +375,17 @@ def _atom_jacobians(point):
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize(
-    "cls,direction,first,second",
+    "cls,first,second",
     [
-        (CSTAdam, "momentum", True, False),
-        (CSTAdam, "gradient", False, True),
-        (CSTAdamW, "gradient", True, True),
-        (CSTAdamW, "momentum", False, False),
-        (CSTRMSprop, None, False, True),
-        (CSTRMSprop, None, False, False),
+        (CSTAdam, True, False),
+        (CSTAdam, False, True),
+        (CSTAdamW, True, True),
+        (CSTAdamW, False, False),
+        (CSTRMSprop, False, True),
+        (CSTRMSprop, False, False),
     ],
 )
-def test_moment_steps_match_explicit_jacobians(device, cls, direction, first, second):
+def test_moment_steps_match_explicit_jacobians(device, cls, first, second):
     op = layer(8, 12, a=3, device=device)
     p = op.atoms.p
     lr, penalty, eps = 0.003, 2.5, 1e-5
@@ -395,8 +395,9 @@ def test_moment_steps_match_explicit_jacobians(device, cls, direction, first, se
         "movement_penalty": penalty,
         "check_finite": True,
     }
-    if direction:
-        kwargs.update(betas=(0.7, 0.9), direction=direction, transport_first=first)
+    is_adam = cls is not CSTRMSprop
+    if is_adam:
+        kwargs.update(betas=(0.7, 0.9), transport_first=first)
     else:
         kwargs.update(alpha=0.9)
     if decay:
@@ -414,7 +415,7 @@ def test_moment_steps_match_explicit_jacobians(device, cls, direction, first, se
         d = jac.square().sum(1)
         previous = v
         v = 0.9 * v + 0.1 * g.square()
-        if direction:
+        if is_adam:
             m = 0.7 * m + 0.3 * g
             numerator = m / (1 - 0.7**t)
             rms = ((previous if t > 1 else v) / (1 - 0.9 ** max(t - 1, 1))).sqrt()
@@ -423,14 +424,6 @@ def test_moment_steps_match_explicit_jacobians(device, cls, direction, first, se
             rms = v.sqrt()
         h = rms + eps + lr * penalty * d
         delta = -lr * numerator / h
-        if direction == "gradient":
-            current = -lr * g / h
-            energy = (d * current.square()).sum()
-            delta = (
-                current * ((d * delta.square()).sum() / energy).sqrt()
-                if energy
-                else current
-            )
         expected = old + delta
         expected[:, 0] -= lr * decay * old[:, 0]
         new_jac = _atom_jacobians(expected)
@@ -444,10 +437,10 @@ def test_moment_steps_match_explicit_jacobians(device, cls, direction, first, se
         torch.testing.assert_close(p.grad, g)
         state = opt.state[p]
         assert state["step"] == t
-        if direction:
+        if is_adam:
             torch.testing.assert_close(state["exp_avg"], m, atol=1e-11, rtol=1e-10)
         torch.testing.assert_close(
-            state["exp_avg_sq" if direction else "square_avg"],
+            state["exp_avg_sq" if is_adam else "square_avg"],
             v,
             atol=1e-11,
             rtol=1e-10,
@@ -523,7 +516,6 @@ def test_resume_transport_and_zero_amplitude(cls):
     [
         {"movement_penalty": -1},
         {"movement_penalty": float("nan")},
-        {"direction": "power"},
         {"transport_first": 1},
         {"transport_second": None},
     ],

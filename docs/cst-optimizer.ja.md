@@ -8,7 +8,7 @@
 `step()` はラッパーだけで呼ぶ。`CSTAdamW` は後述のネイティブ実装を使う。
 3 種類とも `params, model=model` を受け取り、既定値は `lr=1e-3`、`eps=1e-8`、
 `movement_penalty=1.0`、`transport_second=False`、`check_finite=False`。
-Adam と AdamW は `betas=(0.9, 0.999)`、`direction="momentum"`、
+Adam と AdamW は `betas=(0.9, 0.999)`、
 `transport_first=True` が既定。RMSprop は `alpha=0.99` で、モメンタムと中心化は使わない。
 補正は `kernels.split_fourier()` のテーブルだけに適用する。汎用の `CSTOptimizer` と
 ペア用の `SplitFourierAdam` は従来通りの動作を保つ。
@@ -27,11 +27,9 @@ RMSprop  のタスク更新 = -η g / H
 λ が正のとき、Adam は前ステップまでのバイアス補正済み RMS を使い、初回だけ現在の
 RMS を使う。λ がゼロのときは現在の RMS を使う。RMSprop は常に現在の未補正の
 二乗移動平均の平方根を使う。通常の PyTorch の更新を再現するには λ をゼロにし、
-両方の輸送を切り、Adam の方向を既定のままにする。AdamW の振幅減衰は既定でゼロ。
+モーメントの輸送を切る。AdamW の振幅減衰は既定でゼロ。
 
-`direction="gradient"` では、Adam のタスク更新と同じ長さ √(Σ Dᵢ δᵢ²) になるよう、
-各テーブルで −η g/H をスケールする。どちらかの長さがゼロならタスク更新はゼロ。
-フィールド別の学習率はこの計算の後で適用する。AdamW は続いて振幅列だけから
+フィールド別の学習率でタスク更新の大きさを調整する。AdamW は続いて振幅列だけから
 η × `amplitude_weight_decay` × 更新前の振幅を引く。勾配とモーメントにこの減衰は含めない。
 
 更新後、各 Atom のヤコビアンから T = J_newᵀ (J_old⁺)ᵀ を計算する。
@@ -43,7 +41,7 @@ RMS を使う。λ がゼロのときは現在の RMS を使う。RMSprop は常
 
 eps は有限の正値とし、対象の Atom グループでは生の重み減衰をゼロにして、
 AMSGrad なしで最小化する。通常の重み減衰には別グループを使う。復元時には
-正則化の強さ、方向、輸送の設定を揃える。勾配がないテーブルは更新しない。
+正則化の強さと輸送の設定を揃える。勾配がないテーブルは更新しない。
 学習率がゼロでもモーメントとステップ数は更新する。
 
 ## CSTAdamW: 単一のPyTorch lifecycle

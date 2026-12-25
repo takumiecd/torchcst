@@ -11,14 +11,11 @@ class FourierOptions:
     movement_penalty: float
     transport_first: bool
     transport_second: bool
-    direction: str = "momentum"
 
     def __post_init__(self):
         value = self.movement_penalty
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
             raise ValueError("movement_penalty must be finite and nonnegative")
-        if self.direction not in ("momentum", "gradient"):
-            raise ValueError("direction must be momentum or gradient")
         if (
             type(self.transport_first) is not bool
             or type(self.transport_second) is not bool
