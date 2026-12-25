@@ -36,7 +36,7 @@ def _extension(row_batch=4, *, rational_wide=False):
     digest = hashlib.sha256(b"".join(p.read_bytes() for p in sources)).hexdigest()[:12]
     suffix = "" if row_batch == 4 else "_row8"
     flags = [] if row_batch == 4 else ["-DRADIUS_ROW_BATCH=8"]
-    host_flags = ["-O2"]
+    host_flags = ["-O3"]
     if rational_wide:
         if row_batch != 8:
             raise ValueError("wide rational radius requires the row8 build")
@@ -44,11 +44,14 @@ def _extension(row_batch=4, *, rational_wide=False):
         define = "-DRADIUS_RATIONAL_WIDE=1"
         flags.append(define)
         host_flags.append(define)
+    from ..split_fourier.executor import _nvidia_wheel_include_paths
+
     return load(
         name=f"torchcst_radius_cell_mass_{digest}{suffix}",
         sources=[str(source), str(host)],
+        extra_include_paths=_nvidia_wheel_include_paths(),
         extra_cflags=host_flags,
-        extra_cuda_cflags=["-O2", "--ftz=false", *flags],
+        extra_cuda_cflags=["-O3", "--ftz=false", *flags],
         verbose=False,
     )
 

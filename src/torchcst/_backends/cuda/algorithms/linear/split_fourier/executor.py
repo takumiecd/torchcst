@@ -130,6 +130,45 @@ def _nvidia_wheel_include_paths() -> list[str]:
     return paths
 
 
+def _nvidia_wheel_cufft_ldflags() -> list[str]:
+    """Resolve libcufft link flags across pip nvidia-cufft wheels, conda, and system CUDA."""
+    search_dirs: list[Path] = []
+    site_packages = Path(torch.__file__).resolve().parent.parent
+    wheel_lib = site_packages / "nvidia" / "cufft" / "lib"
+    if wheel_lib.is_dir():
+        search_dirs.append(wheel_lib)
+    for env_var in ("CUDA_HOME", "CUDA_PATH"):
+        root = os.environ.get(env_var)
+        if root:
+            for sub in ("lib64", "lib", "targets/x86_64-linux/lib"):
+                cand = Path(root) / sub
+                if cand.is_dir():
+                    search_dirs.append(cand)
+    try:
+        from torch.utils.cpp_extension import CUDA_HOME
+    except ImportError:
+        CUDA_HOME = None
+    if CUDA_HOME:
+        for sub in ("lib64", "lib", "targets/x86_64-linux/lib"):
+            cand = Path(CUDA_HOME) / sub
+            if cand.is_dir():
+                search_dirs.append(cand)
+
+    for lib_dir in search_dirs:
+        if (lib_dir / "libcufft.so").is_file():
+            return [f"-L{lib_dir}", f"-Wl,-rpath,{lib_dir}", "-lcufft"]
+        versioned = sorted(
+            lib_dir.glob("libcufft.so.*"), key=lambda p: (len(p.name), p.name)
+        )
+        if versioned:
+            return [
+                f"-L{lib_dir}",
+                f"-Wl,-rpath,{lib_dir}",
+                f"-l:{versioned[0].name}",
+            ]
+    return ["-lcufft"]
+
+
 @lru_cache(maxsize=8)
 def _load_extension_for_arch(arch_tag: str):
     """Lazily compile and load split_fourier_ext.cu for the requested SM arch tag."""
@@ -148,7 +187,7 @@ def _load_extension_for_arch(arch_tag: str):
         "cufft.h" in path.read_text(encoding="utf-8", errors="ignore")
         for path in all_sources
     ):
-        extra_ldflags.append("-lcufft")
+        extra_ldflags.extend(_nvidia_wheel_cufft_ldflags())
     return load(
         name=f"torchcst_split_fourier_{digest}_sm{arch_tag}",
         sources=[str(source)],

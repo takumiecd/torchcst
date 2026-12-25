@@ -215,6 +215,8 @@ class CSTConv2d(CSTModule):
         if p.device != output_chart.reference.device or p.dtype != target_dtype:
             raise ValueError("kernel.initialize must match the module device and dtype")
         self._bind_atoms(Atoms(p))
+        # Bind fixed metadata before Graph capture; parameters remain live.
+        self.execution_declaration()
 
     def _checkpoint_layout(self) -> dict[str, object]:
         layout = {
@@ -351,8 +353,12 @@ class CSTConv2d(CSTModule):
     def channel_tap_rows(self) -> Tensor:
         p = self.atom_state.parameters_for_execution()
         taps = math.prod(self.kernel_size)
-        if taps > 1:
-            # Tap ownership belongs to stable IDs, including across relayout.
+        if taps > 1 and (
+            self.atom_state.layout_version != 0
+            or self.atom_state._id_to_row._version != 0
+        ):
+            # Tap ownership belongs to stable IDs, including across relayout
+            # and checkpoint restores.
             p = p.index_select(0, self.atom_state.id_to_row)
         return p.reshape(taps, -1, p.size(1))
 
