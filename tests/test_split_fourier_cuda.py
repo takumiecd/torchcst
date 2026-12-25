@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -15,7 +16,10 @@ from torch import nn
 from torch.nn import functional as F
 
 from torchcst import (
+    CSTAdam,
+    CSTAdamW,
     CSTLinear,
+    CSTRMSprop,
     Dispatcher,
     FixedSelector,
     GaussianSpec,
@@ -195,6 +199,203 @@ def _trust_adam_oracle_step(
         e_sym = old64[:, 0].square().sum() / math.sqrt(no * ni)
         scale = s_w / e_sym.clamp_min(1.0).sqrt() if mode == "tr_gain" else s_w / e_sym.clamp_min(1.0)
     return old64 + scale * p_adam, m_new, v_new
+
+
+def _atom_jacobians_rect(point: torch.Tensor, no: int, ni: int) -> torch.Tensor:
+    """Independent FP64 per-atom Jacobian via explicit cosine-sum formula."""
+    p64 = point.to(torch.float64)
+
+    def weight_row(row):
+        return (
+            row[0]
+            * _oracle_direct(row[None, 1:3], no)[0, :, None]
+            * _oracle_direct(row[None, 3:5], ni)[0, None, :]
+        ).flatten()
+
+    return torch.vmap(torch.func.jacfwd(weight_row))(p64)
+
+
+def _explicit_spectral_overlap_fp64(
+    new: torch.Tensor, old: torch.Tensor, width: int
+) -> torch.Tensor:
+    """Independent FP64 O(width) explicit spectral-sum oracle for _overlap."""
+    k = torch.arange(width // 2, dtype=torch.float64, device=old.device)
+    omega = (2 * k + 1) * (math.pi / width)
+    spd = math.pi * math.sqrt((1.0 - width**-2) / 3.0)
+    freq = omega / spd
+    band = torch.where(k < width // 4, 1.0, -1.0)
+    new64 = new.to(torch.float64)
+    old64 = old.to(torch.float64)
+    phase = (new64[:, :1] - old64[:, :1]) * freq
+    c, s = phase.cos(), phase.sin()
+
+    def basis(z):
+        ang = z[:, 1:2]
+        ca, sa = ang.cos(), ang.sin()
+        val = ca + band * sa
+        return val, freq * val, band * ca - sa
+
+    left, right = basis(new64), basis(old64)
+    phases = ((c, s, c), (-s, c, -s), (c, s, c))
+    gram = torch.stack(
+        [
+            (x * y * phases[i][j]).mean(-1)
+            for i, x in enumerate(left)
+            for j, y in enumerate(right)
+        ],
+        dim=1,
+    ).view(-1, 3, 3)
+    gram[:, :, 1].div_(right[1].square().mean(-1, keepdim=True))
+    return gram
+
+
+def _explicit_spectral_transfer_fp64(
+    new: torch.Tensor, old: torch.Tensor, no: int, ni: int
+) -> torch.Tensor:
+    """Independent FP64 spectral-sum transfer matrix T = J_new^T pinv(J_old)^T."""
+    left = _explicit_spectral_overlap_fp64(new[:, 1:3], old[:, 1:3], no)
+    right = _explicit_spectral_overlap_fp64(new[:, 3:5], old[:, 3:5], ni)
+    upper = torch.cat(
+        (left * right[:, :1, :1], left[:, :, :1] * right[:, :1, 1:]), dim=2
+    )
+    lower = torch.cat(
+        (left[:, :1, :] * right[:, 1:, :1], left[:, :1, :1] * right[:, 1:, 1:]), dim=2
+    )
+    t = torch.cat((upper, lower), dim=1)
+    rho = math.sqrt(no / (3.0 * len(old)))
+    a, b = old[:, 0].to(torch.float64), new[:, 0].to(torch.float64)
+    active = a.abs() > 1e-4 * rho
+    safe = torch.where(active, a, 1.0)
+    ratio = torch.where(active, b / safe, 0.0).clamp(-2.0, 2.0)
+    inv = torch.where(a.abs() > 1e-2 * rho, safe.reciprocal(), 0.0)
+    t[:, 0, 1:].mul_(inv[:, None])
+    t[:, 1:, 0].mul_(b[:, None])
+    t[:, 1:, 1:].mul_(ratio[:, None, None])
+    return t
+
+
+def _explicit_diagonal_fp64(p: torch.Tensor, no: int, ni: int) -> torch.Tensor:
+    """Independent FP64 diagonal pullback metric D(p) for rectangular (no, ni)."""
+    p64 = p.to(torch.float64)
+    coef_o = -0.75 * no * no / (no * no - 1)
+    coef_i = -0.75 * ni * ni / (ni * ni - 1)
+    a2 = p64[:, 0].square()
+    return torch.stack(
+        (
+            torch.ones_like(a2),
+            a2 * (1.0 + coef_o * (2.0 * p64[:, 2]).sin()),
+            a2,
+            a2 * (1.0 + coef_i * (2.0 * p64[:, 4]).sin()),
+            a2,
+        ),
+        dim=1,
+    )
+
+
+def _moment_oracle_step_fp64(
+    old64: torch.Tensor,
+    g64: torch.Tensor,
+    m64: torch.Tensor,
+    v64: torch.Tensor,
+    t: int,
+    no: int,
+    ni: int,
+    *,
+    is_adam: bool,
+    lr: float,
+    betas: tuple[float, float] = (0.7, 0.9),
+    alpha: float = 0.9,
+    eps: float = 1e-5,
+    penalty: float = 1.0,
+    decay: float = 0.0,
+    transport_first: bool = False,
+    transport_second: bool = False,
+    field_ratios: tuple[float, ...] | None = None,
+    use_explicit_jacobian: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-step FP64 oracle for CSTAdam, CSTAdamW, and CSTRMSprop."""
+    prev_v = v64
+    if is_adam:
+        b1, b2 = betas
+        m_new = b1 * m64 + (1.0 - b1) * g64
+        v_new = b2 * v64 + (1.0 - b2) * g64.square()
+        numerator = m_new / (1.0 - b1**t)
+        if penalty > 0.0:
+            rms = ((prev_v if t > 1 else v_new) / (1.0 - b2 ** max(t - 1, 1))).sqrt()
+        else:
+            rms = (v_new / (1.0 - b2**t)).sqrt()
+    else:
+        m_new = m64
+        v_new = alpha * v64 + (1.0 - alpha) * g64.square()
+        numerator = g64
+        rms = v_new.sqrt()
+
+    if lr == 0.0:
+        return old64.clone(), m_new, v_new
+
+    if use_explicit_jacobian:
+        jac_old = _atom_jacobians_rect(old64, no, ni)
+        d = jac_old.square().sum(1)
+    else:
+        jac_old = None
+        d = _explicit_diagonal_fp64(old64, no, ni)
+
+    h = rms + eps + lr * penalty * d
+    delta = -lr * numerator / h
+    if field_ratios is not None:
+        delta = delta * old64.new_tensor(field_ratios)[None, :]
+    expected = old64 + delta
+    if decay:
+        expected = expected.clone()
+        expected[:, 0] -= lr * decay * old64[:, 0]
+
+    if transport_first or transport_second:
+        if use_explicit_jacobian and (old64[:, 0].abs() > 1e-2).all():
+            jac_new = _atom_jacobians_rect(expected, no, ni)
+            transfer = jac_new.mT @ torch.linalg.pinv(jac_old).mT
+        else:
+            transfer = _explicit_spectral_transfer_fp64(expected, old64, no, ni)
+        if transport_first and is_adam:
+            m_new = (transfer @ m_new.unsqueeze(-1)).squeeze(-1)
+        if transport_second:
+            v_new = (
+                transfer @ torch.diag_embed(v_new) @ transfer.mT
+            ).diagonal(dim1=1, dim2=2)
+
+    return expected, m_new, v_new
+
+
+def _clone_state_list(model: nn.Module, opt: torch.optim.Optimizer) -> list[torch.Tensor]:
+    out = []
+    for p in model.parameters():
+        out.append(p.detach().clone())
+        st = opt.state.get(p, {})
+        for key in sorted(st):
+            val = st[key]
+            out.append(
+                val.detach().clone()
+                if isinstance(val, torch.Tensor)
+                else torch.tensor(val, device=p.device, dtype=torch.float64)
+            )
+    return out
+
+
+def _restore_state_list(
+    model: nn.Module, opt: torch.optim.Optimizer, saved: list[torch.Tensor]
+) -> None:
+    idx = 0
+    with torch.no_grad():
+        for p in model.parameters():
+            p.copy_(saved[idx])
+            idx += 1
+            st = opt.state.get(p, {})
+            for key in sorted(st):
+                val = st[key]
+                if isinstance(val, torch.Tensor):
+                    val.copy_(saved[idx])
+                else:
+                    st[key] = type(val)(saved[idx].item())
+                idx += 1
 
 
 # -----------------------------------------------------------------------------
@@ -631,6 +832,128 @@ def test_cpu_split_fourier_trust_adam_matches_fp64_jacobian_oracle(mode, no, ni)
         torch.testing.assert_close(layer.atoms.p.detach(), p_ref, rtol=1e-10, atol=1e-10)
         torch.testing.assert_close(opt.state[layer.atoms.p]["exp_avg"], m_ref, rtol=1e-12, atol=1e-12)
         torch.testing.assert_close(opt.state[layer.atoms.p]["exp_avg_sq"], v_ref, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("width", [8, 12, 64, 512, 4096])
+def test_cpu_closed_form_transport_overlap_matches_explicit_spectral_sum(width):
+    from torchcst._backends.torch.updates import fourier_moments
+
+    dcs = torch.tensor(
+        [0.0, 1e-12, -1e-12, 1e-5, -1e-5, 1.0, -1.0, 5000.0, -5000.0],
+        dtype=torch.float64,
+    )
+    torch.manual_seed(909 + width)
+    old_c = torch.randn(len(dcs), dtype=torch.float64) * 3.0
+    old_s = torch.linspace(-2.5, 2.7, len(dcs), dtype=torch.float64)
+    new_s = old_s + torch.linspace(-0.8, 1.1, len(dcs), dtype=torch.float64)
+    old = torch.stack((old_c, old_s), dim=1)
+    new = torch.stack((old_c + dcs, new_s), dim=1)
+
+    actual = fourier_moments._overlap(new, old, width)
+    expected = _explicit_spectral_overlap_fp64(new, old, width)
+    assert actual.isfinite().all()
+    torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.parametrize("width", [8, 12, 64, 512, 4096])
+@pytest.mark.parametrize("cls", [CSTAdam, CSTAdamW, CSTRMSprop])
+def test_cpu_moment_optimizers_closed_form_transport_extreme_dc(width, cls):
+    torch.manual_seed(950 + width)
+    op = CSTLinear(
+        chart_presets.regular_grid(width),
+        chart_presets.regular_grid(width),
+        atoms=4,
+        kernel=kernels.split_fourier(),
+        dtype=torch.float64,
+        device="cpu",
+    )
+    p = op.atoms.p
+    with torch.no_grad():
+        p[:, 0] = torch.tensor([0.5, -0.7, 0.9, -0.4], dtype=torch.float64)
+        p[:, 2] = torch.tensor([0.2, -0.8, 1.3, -1.7], dtype=torch.float64)
+        p[:, 4] = torch.tensor([-0.3, 0.9, -1.1, 0.6], dtype=torch.float64)
+
+    is_adam = cls is not CSTRMSprop
+    kwargs = {"movement_penalty": 0.0, "transport_second": True, "eps": 1e-8}
+    if is_adam:
+        kwargs.update(betas=(0.7, 0.9), transport_first=True)
+    else:
+        kwargs.update(alpha=0.9)
+    if cls is CSTAdamW:
+        kwargs["amplitude_weight_decay"] = 0.0
+
+    # Test tiny (1e-12), small (1e-5), unit (1.0), and huge (5000.0) center jumps
+    lrs = (1e-12, 1e-5, 1.0, 5000.0)
+    opt = cls(op.parameters(), model=op, lr=lrs[0], **kwargs)
+    old = p.detach().clone()
+    m = torch.zeros_like(old)
+    v = torch.zeros_like(old)
+    for t, lr in enumerate(lrs, start=1):
+        for group in opt.param_groups:
+            group["lr"] = lr
+        g = torch.tensor(
+            [
+                [0.0, 1.0, 0.25, -1.0, -0.15],
+                [0.0, -1.0, -0.3, 1.0, 0.4],
+                [0.0, 0.5, 0.1, -0.5, 0.2],
+                [0.0, 0.0, 0.0, 0.0, 0.0],
+            ],
+            dtype=torch.float64,
+        )
+        p.grad = g.clone()
+        expected, m_next, v_next = _moment_oracle_step_fp64(
+            old,
+            g,
+            m,
+            v,
+            t,
+            width,
+            width,
+            is_adam=is_adam,
+            lr=lr,
+            betas=(0.7, 0.9),
+            alpha=0.9,
+            eps=1e-8,
+            penalty=0.0,
+            decay=0.0,
+            transport_first=is_adam,
+            transport_second=True,
+            use_explicit_jacobian=False,
+        )
+        opt.step()
+        torch.testing.assert_close(p.detach(), expected, atol=1e-10, rtol=1e-12)
+        # Verify transport itself matches the explicit FP64 spectral sum using the
+        # exact realized post-step parameter `p.detach()`. For lr <= 1.0 we enforce
+        # strict < 1e-12; at lr=5000.0 (|dc| ~ 5000), phase = dc * freq ~ 1.5e4 has
+        # O(dc * eps_fp64) ~ 1e-11 conditioning in naive explicit cos(dc * freq).
+        tol_abs, tol_rel = (1e-12, 1e-12) if lr <= 1.0 else (1e-10, 1e-11)
+        m_pre = 0.7 * m + 0.3 * g if is_adam else m
+        v_pre = 0.9 * v + 0.1 * g.square()
+        transfer_exact = _explicit_spectral_transfer_fp64(p.detach(), old, width, width)
+        m_exact = (transfer_exact @ m_pre.unsqueeze(-1)).squeeze(-1) if is_adam else m_pre
+        v_exact = (
+            transfer_exact @ torch.diag_embed(v_pre) @ transfer_exact.mT
+        ).diagonal(dim1=1, dim2=2)
+        if is_adam:
+            torch.testing.assert_close(
+                opt.state[p]["exp_avg"], m_exact, atol=tol_abs, rtol=tol_rel
+            )
+            torch.testing.assert_close(
+                opt.state[p]["exp_avg"], m_next, atol=1e-9, rtol=1e-9
+            )
+        torch.testing.assert_close(
+            opt.state[p]["exp_avg_sq" if is_adam else "square_avg"],
+            v_exact,
+            atol=tol_abs,
+            rtol=tol_rel,
+        )
+        torch.testing.assert_close(
+            opt.state[p]["exp_avg_sq" if is_adam else "square_avg"],
+            v_next,
+            atol=1e-9,
+            rtol=1e-9,
+        )
+        old, m, v = p.detach().clone(), m_exact, v_exact
 
 
 # -----------------------------------------------------------------------------
@@ -1255,6 +1578,392 @@ def test_cuda_split_fourier_trust_adam_vs_fp64_ref_and_graph_replay(mode):
                 for v in (p, *opt_g.state[p].values())
             ] + [el.clone()]
             for a, b in zip(graph_vals, eager_vals, strict=True):
+                assert a.isfinite().all()
+                torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-4)
+        stream.synchronize()
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+
+# -----------------------------------------------------------------------------
+# Round 3 CUDA Tests: Rectangular All-Modes/Precisions, PR #186 Fused Moment
+# Optimizers (CSTAdam / CSTAdamW / CSTRMSprop), and capturable=True CUDA Graphs
+# -----------------------------------------------------------------------------
+
+
+@requires_cuda
+@pytest.mark.parametrize("no,ni", [(12, 16), (16, 8), (64, 128), (128, 64)])
+@pytest.mark.parametrize("plan", ALL_PLANS)
+def test_cuda_rectangular_all_modes_and_precisions_vs_fp64_oracle(no, ni, plan):
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        torch.manual_seed(1100 + no * 31 + ni)
+        batch = 40
+        atoms = min(no * ni, max(32, 3 * max(no, ni)))
+        layer = _make_cuda_layer(no, ni, atoms, plan)
+        x = torch.randn(batch, ni, device="cuda", dtype=torch.float32, requires_grad=True)
+        y = layer(x)
+        dy = torch.randn_like(y)
+        dx, dp = torch.autograd.grad(y, (x, layer.atoms.p), dy)
+
+        x64 = x.detach().to(torch.float64).requires_grad_(True)
+        p64 = layer.atoms.p.detach().to(torch.float64).requires_grad_(True)
+        y64 = _oracle_linear(x64, p64, no, ni)
+        dx64, dp64 = torch.autograd.grad(y64, (x64, p64), dy.to(torch.float64))
+
+        tol_y, tol_dx, tol_dp = _tolerances(plan.recipe.mode, plan.recipe.precision)
+        assert y.isfinite().all() and dx.isfinite().all() and dp.isfinite().all()
+        assert _rel_l2(y, y64) < tol_y
+        assert _rel_l2(dx, dx64) < tol_dx
+        assert _rel_l2(dp, dp64) < tol_dp
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+
+@requires_cuda
+@pytest.mark.parametrize("no,ni", [(8, 8), (12, 16), (16, 8), (64, 128)])
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+@pytest.mark.parametrize(
+    "cls,penalty,first,second,decay",
+    [
+        (CSTAdam, 0.0, False, False, 0.0),
+        (CSTAdam, 1.0, True, False, 0.0),
+        (CSTAdam, 2.5, False, True, 0.0),
+        (CSTAdam, 1.0, True, True, 0.0),
+        (CSTAdamW, 0.0, False, True, 0.01),
+        (CSTAdamW, 1.0, True, False, 0.0),
+        (CSTAdamW, 2.5, True, True, 0.01),
+        (CSTRMSprop, 0.0, False, False, 0.0),
+        (CSTRMSprop, 1.0, False, True, 0.0),
+        (CSTRMSprop, 2.5, False, True, 0.0),
+    ],
+)
+def test_cuda_moment_optimizers_parity_vs_fp64_jacobian_oracle(
+    no, ni, dtype, cls, penalty, first, second, decay
+):
+    torch.manual_seed(1200 + no * 13 + ni)
+    atoms = 4
+    op = CSTLinear(
+        chart_presets.regular_grid(no),
+        chart_presets.regular_grid(ni),
+        atoms=atoms,
+        kernel=kernels.split_fourier(),
+        dtype=dtype,
+        device="cuda",
+    )
+    p = op.atoms.p
+    with torch.no_grad():
+        p[:, 0] = torch.tensor([0.45, -0.65, 0.85, -0.55], device="cuda", dtype=dtype)
+        p[:, 2] = torch.tensor([0.3, -0.7, 1.1, -1.4], device="cuda", dtype=dtype)
+        p[:, 4] = torch.tensor([-0.4, 0.8, -1.2, 0.5], device="cuda", dtype=dtype)
+
+    is_adam = cls is not CSTRMSprop
+    lr, eps = 0.003, 1e-5
+    kwargs = {
+        "movement_penalty": penalty,
+        "transport_second": second,
+        "check_finite": True,
+    }
+    if is_adam:
+        kwargs.update(betas=(0.7, 0.9), transport_first=first)
+    else:
+        kwargs.update(alpha=0.9)
+    if cls is CSTAdamW:
+        kwargs["amplitude_weight_decay"] = decay
+
+    opt = cls(op.parameters(), model=op, lr=lr, eps=eps, **kwargs)
+    old64 = p.detach().to(torch.float64).clone()
+    m64 = torch.zeros_like(old64)
+    v64 = torch.zeros_like(old64)
+    atol, rtol = (1e-11, 1e-10) if dtype == torch.float64 else (1e-5, 1e-4)
+
+    for t in range(1, 6):
+        g_raw = (
+            torch.arange(1, p.numel() + 1, dtype=torch.float64, device="cuda")
+            .reshape_as(p)
+            .mul(0.7 * t)
+            .cos()
+        )
+        if t == 3:
+            g_raw.zero_()  # zero-gradient step
+        step_lr = 0.0 if t == 5 else lr  # lr=0 step
+        for group in opt.param_groups:
+            group["lr"] = step_lr
+        g = g_raw.to(dtype)
+        g_snapshot = g.clone()
+        p.grad = g
+
+        expected, m64, v64 = _moment_oracle_step_fp64(
+            old64,
+            g.to(torch.float64),
+            m64,
+            v64,
+            t,
+            no,
+            ni,
+            is_adam=is_adam,
+            lr=step_lr,
+            betas=(0.7, 0.9),
+            alpha=0.9,
+            eps=eps,
+            penalty=penalty,
+            decay=decay if cls is CSTAdamW else 0.0,
+            transport_first=first,
+            transport_second=second,
+            use_explicit_jacobian=(no * ni <= 256),
+        )
+        opt.step()
+
+        # p.grad must NEVER be mutated
+        torch.testing.assert_close(p.grad, g_snapshot, atol=0, rtol=0)
+        torch.testing.assert_close(p.detach().to(torch.float64), expected, atol=atol, rtol=rtol)
+
+        st = opt.state[p]
+        expected_keys = (
+            {"step", "exp_avg", "exp_avg_sq"} if is_adam else {"step", "square_avg"}
+        )
+        assert set(st) == expected_keys
+        step_val = int(st["step"].item()) if isinstance(st["step"], torch.Tensor) else int(st["step"])
+        assert step_val == t
+        if is_adam:
+            torch.testing.assert_close(
+                st["exp_avg"].to(torch.float64), m64, atol=atol, rtol=rtol
+            )
+        torch.testing.assert_close(
+            st["exp_avg_sq" if is_adam else "square_avg"].to(torch.float64),
+            v64,
+            atol=atol,
+            rtol=rtol,
+        )
+        old64 = expected
+
+
+@requires_cuda
+@pytest.mark.parametrize("cls", [CSTAdam, CSTAdamW, CSTRMSprop])
+def test_cuda_moment_optimizers_edge_cases_field_lrs_mixed_and_checkpoint(cls):
+    torch.manual_seed(1300)
+    no, ni = 12, 16
+    is_adam = cls is not CSTRMSprop
+    cst = CSTLinear(
+        chart_presets.regular_grid(no),
+        chart_presets.regular_grid(ni),
+        atoms=6,
+        kernel=kernels.split_fourier(),
+        dtype=torch.float64,
+        device="cuda",
+    )
+    dense = nn.Linear(ni, no, device="cuda", dtype=torch.float64)
+    model = nn.ModuleList([cst, dense])
+    p = cst.atoms.p
+    with torch.no_grad():
+        # Include zero-amplitude atoms alongside normal atoms
+        p[0, 0] = 0.0
+        p[1, 0] = 0.0
+        p[2:, 0] = torch.tensor([0.5, -0.8, 1.1, -0.6], device="cuda", dtype=torch.float64)
+
+    field_lrs = {"amplitude": 0.006, "output_center": 0.001, "input_shape": 0.002}
+    lr = 0.003
+    kwargs = {
+        "lr": lr,
+        "eps": 1e-6,
+        "movement_penalty": 1.5,
+        "transport_second": True,
+        "check_finite": True,
+        "field_lrs": field_lrs,
+    }
+    if is_adam:
+        kwargs.update(betas=(0.8, 0.95), transport_first=True)
+    else:
+        kwargs.update(alpha=0.95)
+    if cls is CSTAdamW:
+        kwargs["amplitude_weight_decay"] = 0.01
+
+    opt = cls(
+        [{"params": [p]}, {"params": list(dense.parameters())}],
+        model=model,
+        **kwargs,
+    )
+
+    # Mirror on CPU reference to verify exact parity on zero-amp + field_lrs + huge dc + mixed dense
+    cst_cpu = CSTLinear(
+        chart_presets.regular_grid(no),
+        chart_presets.regular_grid(ni),
+        atoms=6,
+        kernel=kernels.split_fourier(),
+        dtype=torch.float64,
+        device="cpu",
+    )
+    dense_cpu = nn.Linear(ni, no, device="cpu", dtype=torch.float64)
+    model_cpu = nn.ModuleList([cst_cpu, dense_cpu])
+    model_cpu.load_state_dict(
+        {
+            k: v.cpu() if isinstance(v, torch.Tensor) else copy.deepcopy(v)
+            for k, v in model.state_dict().items()
+        }
+    )
+    opt_cpu = cls(
+        [{"params": [cst_cpu.atoms.p]}, {"params": list(dense_cpu.parameters())}],
+        model=model_cpu,
+        **kwargs,
+    )
+
+    for t in range(1, 5):
+        # Step 4 triggers a huge center jump |dc| >= 5000 (clearing decay so lr*decay <= 1)
+        if t == 4:
+            for o in (opt, opt_cpu):
+                o._fourier_options = replace(o._fourier_options, movement_penalty=0.0)
+                o.param_groups[0]["lr"] = 15000.0
+                if "amplitude_weight_decay" in o.param_groups[0]:
+                    o.param_groups[0]["amplitude_weight_decay"] = 0.0
+        for pc, pr in zip(model.parameters(), model_cpu.parameters(), strict=True):
+            g = torch.sin(
+                1.2 * t + torch.arange(pc.numel(), dtype=torch.float64).view_as(pr)
+            )
+            if t == 4 and pc is p:
+                g.zero_()
+                g[:, 1] = -1.0
+                g[:, 3] = 1.0
+            pr.grad = g.clone()
+            pc.grad = g.to(device="cuda")
+        opt.step()
+        opt_cpu.step()
+        for pc, pr in zip(model.parameters(), model_cpu.parameters(), strict=True):
+            assert pc.isfinite().all()
+            torch.testing.assert_close(pc.detach().cpu(), pr.detach(), atol=1e-10, rtol=1e-9)
+
+    # Restore contract before checkpoint round-trip test
+    opt._fourier_options = replace(opt._fourier_options, movement_penalty=1.5)
+    opt.param_groups[0]["lr"] = lr
+    if "amplitude_weight_decay" in opt.param_groups[0]:
+        opt.param_groups[0]["amplitude_weight_decay"] = 0.01
+
+    # state_dict / load_state_dict round-trip step-for-step parity
+    cst2 = CSTLinear(
+        chart_presets.regular_grid(no),
+        chart_presets.regular_grid(ni),
+        atoms=6,
+        kernel=kernels.split_fourier(),
+        dtype=torch.float64,
+        device="cuda",
+    )
+    dense2 = nn.Linear(ni, no, device="cuda", dtype=torch.float64)
+    model2 = nn.ModuleList([cst2, dense2])
+    model2.load_state_dict(copy.deepcopy(model.state_dict()))
+    opt2 = cls(
+        [{"params": [cst2.atoms.p]}, {"params": list(dense2.parameters())}],
+        model=model2,
+        **kwargs,
+    )
+    opt2.load_state_dict(copy.deepcopy(opt.state_dict()))
+    for p1, p2 in zip(model.parameters(), model2.parameters(), strict=True):
+        g = torch.randn_like(p1)
+        p1.grad = g.clone()
+        p2.grad = g.clone()
+    opt.step()
+    opt2.step()
+    for p1, p2 in zip(model.parameters(), model2.parameters(), strict=True):
+        torch.testing.assert_close(p1, p2, atol=0, rtol=0)
+        for k in opt.state[p1]:
+            torch.testing.assert_close(opt.state[p1][k], opt2.state[p2][k], atol=0, rtol=0)
+
+    # check_finite=True raises FloatingPointError on NaN and Inf gradients
+    for bad_val in (float("nan"), float("inf")):
+        p.grad = torch.zeros_like(p)
+        p.grad[0, 0] = bad_val
+        with pytest.raises(FloatingPointError):
+            opt.step()
+
+
+@requires_cuda
+@pytest.mark.parametrize("mixed_dense", [False, True])
+@pytest.mark.parametrize(
+    "cls,extra",
+    [
+        (CSTAdam, {"movement_penalty": 1.0, "transport_first": True, "transport_second": False}),
+        (CSTAdam, {"movement_penalty": 1.5, "transport_first": True, "transport_second": True}),
+        (
+            CSTAdamW,
+            {
+                "movement_penalty": 1.0,
+                "amplitude_weight_decay": 0.01,
+                "transport_first": True,
+                "transport_second": True,
+            },
+        ),
+        (CSTRMSprop, {"movement_penalty": 1.0, "transport_second": True}),
+    ],
+)
+def test_cuda_moment_optimizers_capturable_graph_4_step_replay_parity(
+    mixed_dense, cls, extra
+):
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        no, ni = 64, 64
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            torch.manual_seed(1400 + int(mixed_dense))
+            cst = _make_cuda_layer(
+                no, ni, 4 * no, SPLIT_FOURIER_CUDA_SPECTRAL_WEIGHT_FP32
+            )
+            if mixed_dense:
+                dense = nn.Linear(no, no, bias=False, device="cuda", dtype=torch.float32)
+                model = nn.ModuleList([cst, dense])
+                param_groups = [
+                    {"params": [cst.atoms.p]},
+                    {"params": [dense.weight]},
+                ]
+            else:
+                model = nn.ModuleList([cst])
+                param_groups = [{"params": [cst.atoms.p]}]
+
+            opt = cls(
+                param_groups,
+                model=model,
+                lr=0.005,
+                capturable=True,
+                **extra,
+            )
+            x = torch.randn(32, ni, device="cuda", dtype=torch.float32, requires_grad=True)
+            target = torch.randn(32, no, device="cuda", dtype=torch.float32)
+
+            def step_fn():
+                opt.zero_grad(set_to_none=True)
+                x.grad = None
+                out = model[0](x)
+                if mixed_dense:
+                    out = model[1](out)
+                loss = F.mse_loss(out, target)
+                loss.backward()
+                opt.step()
+                return loss
+
+            for _ in range(3):
+                step_fn()
+
+            before = _clone_state_list(model, opt)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                graph_loss = step_fn()
+
+            for _ in range(4):
+                graph.replay()
+            graph_out = _clone_state_list(model, opt) + [
+                x.grad.detach().clone(),
+                graph_loss.detach().clone(),
+            ]
+
+            _restore_state_list(model, opt, before)
+            for _ in range(4):
+                eager_loss = step_fn()
+            eager_out = _clone_state_list(model, opt) + [
+                x.grad.detach().clone(),
+                eager_loss.detach().clone(),
+            ]
+
+            for a, b in zip(graph_out, eager_out, strict=True):
                 assert a.isfinite().all()
                 torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-4)
         stream.synchronize()

@@ -11,6 +11,12 @@ Suite 2 (scaling):
     Wide/LLM linear step scaling: n in {512, 1024, 2048, 4096}, B in {64, 128, 1024},
     A = 8n (configurable via --atom-mult 8 or 16).
     Compares Dense, Torch Split Fourier, CUDA Spectral-Weight, Matrix-Free, and NUFFT.
+
+Suite 3 (moment_opt):
+    PR #186 smoke workload (128x128, A=256, B=32) plus Transformer/MLP square,
+    rectangular, and wide NUFFT scales comparing Dense AdamW, Torch Split Fourier +
+    CSTAdam (eager baseline), and CUDA Split Fourier + fused CSTAdam/CSTAdamW/CSTRMSprop
+    in eager and capturable=True CUDA Graph modes.
 """
 
 from __future__ import annotations
@@ -26,8 +32,16 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from torchcst import CSTLinear, FixedSelector, SplitFourierAdam, chart_presets, kernels
-from torchcst.optim import SplitFourierTrustAdam
+from torchcst import (
+    CSTAdam,
+    CSTAdamW,
+    CSTLinear,
+    CSTRMSprop,
+    FixedSelector,
+    SplitFourierAdam,
+    chart_presets,
+    kernels,
+)
 from torchcst._backends.catalog import REGISTRY
 from torchcst._backends.cuda.algorithms.linear.split_fourier import (
     SPLIT_FOURIER_CUDA_MATRIX_FREE_BF16,
@@ -41,6 +55,7 @@ from torchcst._backends.cuda.algorithms.linear.split_fourier import (
     SPLIT_FOURIER_CUDA_SPECTRAL_WEIGHT_TF32,
 )
 from torchcst._backends.torch.algorithms.linear.plans import TORCH_FACTORED_LINEAR
+from torchcst.optim import SplitFourierTrustAdam
 
 
 @dataclass
@@ -50,6 +65,7 @@ class BenchRow:
     batch: int
     atoms: int
     arm: str
+    in_width: int | None = None
     status: str = "ok"
     ms: float | None = None
     speedup_vs_torch: float | None = None
@@ -60,8 +76,14 @@ class BenchRow:
     max_rel_l2_dx: float | None = None
     max_rel_l2_dp: float | None = None
     graph_parity_ok: bool | None = None
+    finite_ok: bool | None = None
     loss: float | None = None
     note: str = ""
+
+    @property
+    def shape_label(self) -> str:
+        ni = self.width if self.in_width is None else self.in_width
+        return f"{self.width}x{ni}" if ni != self.width else str(self.width)
 
 
 def _rel_l2(actual: torch.Tensor, ref: torch.Tensor) -> float:
@@ -81,19 +103,21 @@ def _oracle_direct_fp64(z: torch.Tensor, n: int) -> torch.Tensor:
     return (coef.unsqueeze(1) * phase.cos()).mean(-1)
 
 
-def _reference_linear_fp64(x: torch.Tensor, p: torch.Tensor, n: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute FP64 reference (Y, dX, dP) without materializing [A, n, n]."""
+def _reference_linear_fp64(
+    x: torch.Tensor, p: torch.Tensor, no: int, ni: int | None = None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute FP64 reference (Y, dX, dP) without materializing [A, no, ni]."""
+    ni = no if ni is None else ni
     x64 = x.detach().to(torch.float64).requires_grad_(True)
     p64 = p.detach().to(torch.float64).requires_grad_(True)
-    if n <= 512:
-        out_f = _oracle_direct_fp64(p64[:, 1:3], n)
-        inp_f = _oracle_direct_fp64(p64[:, 3:5], n)
+    if max(no, ni) <= 512:
+        out_f = _oracle_direct_fp64(p64[:, 1:3], no)
+        inp_f = _oracle_direct_fp64(p64[:, 3:5], ni)
         y64 = ((x64 @ inp_f.T) * p64[:, 0]) @ out_f
     else:
-        g = chart_presets.regular_grid(n)
         ref_layer = CSTLinear(
-            g,
-            g,
+            chart_presets.regular_grid(no),
+            chart_presets.regular_grid(ni),
             atoms=p64,
             kernel=kernels.split_fourier(),
             selector=FixedSelector(TORCH_FACTORED_LINEAR, registry=REGISTRY),
@@ -101,30 +125,33 @@ def _reference_linear_fp64(x: torch.Tensor, p: torch.Tensor, n: int) -> tuple[to
             device=x.device,
         )
         y64 = ref_layer(x64)
-    torch.manual_seed(911 + n)
+    torch.manual_seed(911 + no * 7 + ni)
     dy = torch.randn_like(y64, dtype=torch.float32)
     dx64, dp64 = torch.autograd.grad(y64, (x64, p64), dy.to(torch.float64))
     return y64.detach(), dx64.detach(), dp64.detach(), dy
 
 
-def _check_linear_correctness(n: int, batch: int, atoms: int, plan) -> tuple[float, float, float]:
+def _check_linear_correctness(
+    no: int, batch: int, atoms: int, plan, ni: int | None = None
+) -> tuple[float, float, float]:
     """Check one Split Fourier CUDA/Torch linear plan against FP64 reference."""
+    ni = no if ni is None else ni
     gc.collect()
     torch.cuda.empty_cache()
-    torch.manual_seed(137 + n)
-    g = chart_presets.regular_grid(n)
+    torch.manual_seed(137 + no * 3 + ni)
     layer = CSTLinear(
-        g,
-        g,
+        chart_presets.regular_grid(no),
+        chart_presets.regular_grid(ni),
         atoms=atoms,
         kernel=kernels.split_fourier(),
         selector=FixedSelector(plan, registry=REGISTRY),
         dtype=torch.float32,
         device="cuda",
     )
-    torch.manual_seed(427 + n)
-    x = torch.randn(batch, n, device="cuda", dtype=torch.float32, requires_grad=True)
-    y64, dx64, dp64, dy = _reference_linear_fp64(x, layer.atoms.p, n)
+    torch.manual_seed(427 + no * 3 + ni)
+    chk_batch = min(batch, 16 if max(no, ni) >= 4096 else 64)
+    x = torch.randn(chk_batch, ni, device="cuda", dtype=torch.float32, requires_grad=True)
+    y64, dx64, dp64, dy = _reference_linear_fp64(x, layer.atoms.p, no, ni)
     y = layer(x)
     dx, dp = torch.autograd.grad(y, (x, layer.atoms.p), dy)
     return _rel_l2(y, y64), _rel_l2(dx, dx64), _rel_l2(dp, dp64)
@@ -136,6 +163,18 @@ def _read_state(model, opt):
         for p in model.parameters()
         for v in (p, *opt.state[p].values())
     ]
+
+
+def _all_finite(model: nn.Module, opt: torch.optim.Optimizer, loss: torch.Tensor) -> bool:
+    if not bool(loss.isfinite().all()):
+        return False
+    for p in model.parameters():
+        if not bool(p.isfinite().all()):
+            return False
+        for v in opt.state.get(p, {}).values():
+            if isinstance(v, torch.Tensor) and not bool(v.isfinite().all()):
+                return False
+    return True
 
 
 # -----------------------------------------------------------------------------
@@ -216,7 +255,9 @@ def _run_qk_arm(
     stream: torch.cuda.Stream,
 ) -> BenchRow:
     atoms = 7 * n
-    row = BenchRow(suite="qk", width=n, batch=24 * 64, atoms=atoms, arm=arm_name)
+    row = BenchRow(
+        suite="qk", width=n, in_width=n, batch=24 * 64, atoms=atoms, arm=arm_name
+    )
     try:
         if check_correctness and plan is not None and opt_kind == "adam":
             ey, edx, edp = _check_linear_correctness(n, min(256, 24 * 64), atoms, plan)
@@ -227,10 +268,6 @@ def _run_qk_arm(
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats()
             model, opt = _build_qk_arm(n, plan, opt_kind)
-            if model is None:
-                row.status = "skipped"
-                row.note = "SplitFourierTrustAdam not available"
-                return row
 
             torch.manual_seed(427 + n)
             x = torch.randn(24, 64, n, device="cuda", requires_grad=True)
@@ -275,7 +312,6 @@ def _run_qk_arm(
                         break
                 row.graph_parity_ok = ok
                 del graph_chk
-                # Rebuild cleanly for timing & peak memory measurement
                 del model, opt, x, y, before, actual, expected
                 gc.collect()
                 torch.cuda.empty_cache()
@@ -313,9 +349,10 @@ def _run_qk_arm(
             end.record(stream)
             end.synchronize()
 
-            if not loss.isfinite():
+            row.finite_ok = _all_finite(model, opt, loss)
+            if not row.finite_ok:
                 row.status = "error"
-                row.note = "non-finite loss"
+                row.note = "non-finite loss or state"
                 return row
 
             row.ms = begin.elapsed_time(end) / steps
@@ -363,7 +400,9 @@ def _run_scaling_arm(
     check_correctness: bool,
     stream: torch.cuda.Stream,
 ) -> BenchRow:
-    row = BenchRow(suite="scaling", width=n, batch=batch, atoms=atoms, arm=arm_name)
+    row = BenchRow(
+        suite="scaling", width=n, in_width=n, batch=batch, atoms=atoms, arm=arm_name
+    )
     try:
         if check_correctness and plan is not None:
             ey, edx, edp = _check_linear_correctness(n, min(batch, 64), atoms, plan)
@@ -420,9 +459,10 @@ def _run_scaling_arm(
             end.record(stream)
             end.synchronize()
 
-            if not loss.isfinite():
+            row.finite_ok = _all_finite(layer, opt, loss)
+            if not row.finite_ok:
                 row.status = "error"
-                row.note = "non-finite loss"
+                row.note = "non-finite loss or state"
                 return row
 
             row.ms = begin.elapsed_time(end) / steps
@@ -442,18 +482,252 @@ def _run_scaling_arm(
     return row
 
 
+# -----------------------------------------------------------------------------
+# Suite 3: PR #186 Moment-Transport Optimizers (CSTAdam / CSTAdamW / CSTRMSprop)
+# -----------------------------------------------------------------------------
+
+# (label, out_features, in_features, atoms, batch)
+MOMENT_OPT_SHAPES: tuple[tuple[str, int, int, int, int], ...] = (
+    ("smoke_128", 128, 128, 256, 32),
+    ("square_128", 128, 128, 896, 1536),
+    ("square_256", 256, 256, 1792, 1536),
+    ("square_512", 512, 512, 3584, 1536),
+    ("mlp_512x2048", 512, 2048, 4096, 128),
+    ("mlp_2048x512", 2048, 512, 4096, 128),
+    ("wide_4096", 4096, 4096, 32768, 64),
+    ("wide_8192", 8192, 8192, 65536, 64),
+)
+
+# (arm_name, backend_kind, opt_kind, use_graph)
+MOMENT_OPT_ARMS: tuple[tuple[str, str, str, bool], ...] = (
+    ("dense_adamw", "dense", "adamw", True),
+    ("torch_split_cst_adam_eager", "torch", "cst_adam", False),
+    ("cuda_sw_fp32_cst_adam_eager", "cuda_fp32", "cst_adam", False),
+    ("cuda_sw_fp32_cst_adam_graph", "cuda_fp32", "cst_adam", True),
+    ("cuda_sw_bf16_cst_adamw_graph", "cuda_bf16", "cst_adamw", True),
+    ("cuda_sw_fp32_cst_adam_both_graph", "cuda_fp32", "cst_adam_both", True),
+    ("cuda_sw_fp32_cst_rmsprop_graph", "cuda_fp32", "cst_rmsprop", True),
+)
+
+
+def _select_moment_linear_plan(backend_kind: str, no: int, ni: int):
+    if backend_kind == "dense":
+        return None
+    if backend_kind == "torch":
+        return TORCH_FACTORED_LINEAR
+    if max(no, ni) >= 4096:
+        # Wide 4096/8192 scales use NUFFT FP32 for bounded O(n log n) step memory/time.
+        return SPLIT_FOURIER_CUDA_NUFFT_FP32
+    if backend_kind == "cuda_bf16":
+        return SPLIT_FOURIER_CUDA_SPECTRAL_WEIGHT_BF16
+    return SPLIT_FOURIER_CUDA_SPECTRAL_WEIGHT_FP32
+
+
+def _build_moment_opt_arm(
+    no: int, ni: int, atoms: int, backend_kind: str, opt_kind: str, use_graph: bool
+):
+    torch.manual_seed(137 + no * 5 + ni)
+    plan = _select_moment_linear_plan(backend_kind, no, ni)
+    if plan is None:
+        layer = nn.Linear(ni, no, bias=False, device="cuda")
+    else:
+        layer = CSTLinear(
+            chart_presets.regular_grid(no),
+            chart_presets.regular_grid(ni),
+            atoms=atoms,
+            kernel=kernels.split_fourier(),
+            selector=FixedSelector(plan, registry=REGISTRY),
+            dtype=torch.float32,
+            device="cuda",
+        )
+
+    if opt_kind == "adamw":
+        opt = torch.optim.AdamW(
+            layer.parameters(),
+            lr=1e-3,
+            weight_decay=0.01,
+            capturable=use_graph,
+            fused=True,
+        )
+    elif opt_kind == "cst_adam":
+        opt = CSTAdam(
+            layer.parameters(),
+            model=layer,
+            lr=1e-3,
+            movement_penalty=1.0,
+            transport_first=True,
+            transport_second=False,
+            capturable=use_graph,
+        )
+    elif opt_kind == "cst_adamw":
+        opt = CSTAdamW(
+            layer.parameters(),
+            model=layer,
+            lr=1e-3,
+            amplitude_weight_decay=0.01,
+            movement_penalty=1.0,
+            transport_first=True,
+            transport_second=False,
+            capturable=use_graph,
+        )
+    elif opt_kind == "cst_adam_both":
+        opt = CSTAdam(
+            layer.parameters(),
+            model=layer,
+            lr=1e-3,
+            movement_penalty=1.0,
+            transport_first=True,
+            transport_second=True,
+            capturable=use_graph,
+        )
+    elif opt_kind == "cst_rmsprop":
+        opt = CSTRMSprop(
+            layer.parameters(),
+            model=layer,
+            lr=1e-3,
+            movement_penalty=1.0,
+            transport_second=True,
+            capturable=use_graph,
+        )
+    else:
+        raise ValueError(f"unknown moment_opt optimizer kind: {opt_kind}")
+    return layer, opt, plan
+
+
+def _run_moment_opt_arm(
+    no: int,
+    ni: int,
+    atoms: int,
+    batch: int,
+    arm_name: str,
+    backend_kind: str,
+    opt_kind: str,
+    use_graph: bool,
+    *,
+    warmup: int,
+    steps: int,
+    check_correctness: bool,
+    stream: torch.cuda.Stream,
+) -> BenchRow:
+    is_wide = max(no, ni) >= 4096
+    display_arm = (
+        arm_name.replace("cuda_sw_bf16_", "cuda_nufft_fp32_").replace(
+            "cuda_sw_fp32_", "cuda_nufft_fp32_"
+        )
+        if is_wide and arm_name.startswith("cuda_sw_")
+        else arm_name
+    )
+    row = BenchRow(
+        suite="moment_opt",
+        width=no,
+        in_width=ni,
+        batch=batch,
+        atoms=atoms,
+        arm=display_arm,
+    )
+    try:
+        plan_for_chk = _select_moment_linear_plan(backend_kind, no, ni)
+        if check_correctness and plan_for_chk is not None and opt_kind == "cst_adam" and not use_graph:
+            ey, edx, edp = _check_linear_correctness(
+                no, min(batch, 64), atoms, plan_for_chk, ni=ni
+            )
+            row.max_rel_l2_y, row.max_rel_l2_dx, row.max_rel_l2_dp = ey, edx, edp
+
+        with torch.cuda.stream(stream):
+            gc.collect()
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats()
+
+            layer, opt, _ = _build_moment_opt_arm(
+                no, ni, atoms, backend_kind, opt_kind, use_graph
+            )
+            torch.manual_seed(427 + no * 7 + ni + batch)
+            x = torch.randn(batch, ni, device="cuda", requires_grad=True)
+            target = torch.randn(batch, no, device="cuda")
+
+            def update():
+                opt.zero_grad(set_to_none=True)
+                x.grad = None
+                out = layer(x)
+                loss = F.mse_loss(out, target)
+                loss.backward()
+                opt.step()
+                return loss
+
+            eager_warmup = 3 if is_wide else 5
+            for _ in range(eager_warmup):
+                loss = update()
+
+            eff_warmup = min(warmup, 3) if (is_wide and not use_graph) else warmup
+            eff_steps = min(steps, 20) if (is_wide and not use_graph) else steps
+
+            if use_graph:
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    loss = update()
+                for _ in range(eff_warmup):
+                    graph.replay()
+                begin = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                begin.record(stream)
+                for _ in range(eff_steps):
+                    graph.replay()
+                end.record(stream)
+                end.synchronize()
+            else:
+                for _ in range(eff_warmup):
+                    loss = update()
+                begin = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                begin.record(stream)
+                for _ in range(eff_steps):
+                    loss = update()
+                end.record(stream)
+                end.synchronize()
+
+            row.finite_ok = _all_finite(layer, opt, loss)
+            if not row.finite_ok:
+                row.status = "error"
+                row.note = "non-finite loss or state"
+                return row
+
+            row.ms = begin.elapsed_time(end) / eff_steps
+            row.peak_allocated_mib = torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
+            row.peak_reserved_mib = torch.cuda.max_memory_reserved() / (1024.0 * 1024.0)
+            row.loss = float(loss.item())
+    except torch.OutOfMemoryError:
+        row.status = "oom"
+        row.note = "CUDA out of memory"
+        gc.collect()
+        torch.cuda.empty_cache()
+    except Exception as exc:
+        row.status = "error"
+        row.note = f"{type(exc).__name__}: {exc}"
+        gc.collect()
+        torch.cuda.empty_cache()
+    return row
+
+
 def _attach_speedups(rows: list[BenchRow]) -> None:
-    grouped: dict[tuple[str, int, int, int], list[BenchRow]] = {}
+    grouped: dict[tuple[str, int, int | None, int, int], list[BenchRow]] = {}
     for row in rows:
-        key = (row.suite, row.width, row.batch, row.atoms)
+        key = (row.suite, row.width, row.in_width, row.batch, row.atoms)
         grouped.setdefault(key, []).append(row)
     for group in grouped.values():
+        torch_baseline = (
+            "torch_split_cst_adam_eager"
+            if group[0].suite == "moment_opt"
+            else "torch_split_adam"
+        )
+        dense_baseline = (
+            "dense_adamw" if group[0].suite == "moment_opt" else "dense_adam"
+        )
         torch_ms = next(
-            (r.ms for r in group if r.arm == "torch_split_adam" and r.ms is not None),
+            (r.ms for r in group if r.arm == torch_baseline and r.ms is not None),
             None,
         )
         dense_ms = next(
-            (r.ms for r in group if r.arm == "dense_adam" and r.ms is not None),
+            (r.ms for r in group if r.arm == dense_baseline and r.ms is not None),
             None,
         )
         for row in group:
@@ -479,6 +753,10 @@ def _render_markdown(env: dict, rows: list[BenchRow]) -> str:
     for suite_name, title in (
         ("qk", "Suite 1: Q/K 4-Head Attention (24x64=1536 tokens, A=7n, CUDA Graph)"),
         ("scaling", "Suite 2: Wide / LLM Linear Scaling (CUDA Graph)"),
+        (
+            "moment_opt",
+            "Suite 3: Moment-Transport Optimizers (PR #186 Smoke, Square, Rectangular MLP, Wide NUFFT)",
+        ),
     ):
         suite_rows = [r for r in rows if r.suite == suite_name]
         if not suite_rows:
@@ -487,8 +765,8 @@ def _render_markdown(env: dict, rows: list[BenchRow]) -> str:
             [
                 f"## {title}",
                 "",
-                "| Width | Batch | Atoms | Arm | Status | Step (ms) | vs Torch | vs Dense | Peak Alloc (MiB) | Peak Res (MiB) | Rel L2 (Y / dX / dP) |",
-                "| ---: | ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
+                "| Shape | Batch | Atoms | Arm | Status | Step (ms) | vs Torch | vs Dense | Peak Alloc (MiB) | Peak Res (MiB) | Finite | Rel L2 (Y / dX / dP) |",
+                "| --- | ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |",
             ]
         )
         for r in suite_rows:
@@ -497,12 +775,13 @@ def _render_markdown(env: dict, rows: list[BenchRow]) -> str:
                 if r.max_rel_l2_y is not None
                 else "-"
             )
+            fin = "-" if r.finite_ok is None else ("ok" if r.finite_ok else "FAIL")
             lines.append(
-                f"| {r.width} | {r.batch} | {r.atoms} | `{r.arm}` | {r.status} "
+                f"| {r.shape_label} | {r.batch} | {r.atoms} | `{r.arm}` | {r.status} "
                 f"| {_fmt(r.ms, '{:.3f}')} | {_fmt(r.speedup_vs_torch, '{:.2f}x')} "
                 f"| {_fmt(r.speedup_vs_dense, '{:.2f}x')} "
                 f"| {_fmt(r.peak_allocated_mib, '{:.1f}')} "
-                f"| {_fmt(r.peak_reserved_mib, '{:.1f}')} | {err} |"
+                f"| {_fmt(r.peak_reserved_mib, '{:.1f}')} | {fin} | {err} |"
             )
         lines.append("")
     return "\n".join(lines)
@@ -517,7 +796,10 @@ def build_parser() -> argparse.ArgumentParser:
         description="Benchmark Split Fourier CUDA kernels and fused optimizers."
     )
     parser.add_argument(
-        "--suite", choices=("all", "qk", "scaling"), default="all", help="Benchmark suite to run."
+        "--suite",
+        choices=("all", "qk", "scaling", "moment_opt"),
+        default="all",
+        help="Benchmark suite to run.",
     )
     parser.add_argument(
         "--widths", default="64,128,256,512", help="Comma-separated widths for Suite 1 (qk)."
@@ -533,13 +815,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated batch sizes for Suite 2 (scaling).",
     )
     parser.add_argument(
+        "--moment-shapes",
+        default="",
+        help=(
+            "Optional comma-separated Suite 3 shape labels to run "
+            f"(default all: {','.join(s[0] for s in MOMENT_OPT_SHAPES)})."
+        ),
+    )
+    parser.add_argument(
         "--atom-mult",
         type=int,
         default=8,
         help="Atom count multiplier A = atom_mult * n for Suite 2 (e.g. 8 or 16).",
     )
-    parser.add_argument("--steps", type=int, default=100, help="Timed CUDA Graph replay steps.")
-    parser.add_argument("--warmup", type=int, default=12, help="Warmup CUDA Graph replay steps.")
+    parser.add_argument("--steps", type=int, default=100, help="Timed replay/eager steps.")
+    parser.add_argument("--warmup", type=int, default=12, help="Warmup replay/eager steps.")
     parser.add_argument(
         "--arms",
         default="",
@@ -585,6 +875,7 @@ def main(argv: list[str] | None = None) -> int:
         env["ext_load_error"] = str(exc)
 
     arm_filter = {tok.strip() for tok in args.arms.split(",") if tok.strip()}
+    shape_filter = {tok.strip() for tok in args.moment_shapes.split(",") if tok.strip()}
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
 
@@ -627,6 +918,29 @@ def main(argv: list[str] | None = None) -> int:
                         stream=stream,
                     )
                     rows.append(row)
+
+    if args.suite in ("all", "moment_opt"):
+        for label, no, ni, atoms, batch in MOMENT_OPT_SHAPES:
+            if shape_filter and label not in shape_filter:
+                continue
+            for arm_name, backend_kind, opt_kind, use_graph in MOMENT_OPT_ARMS:
+                if arm_filter and arm_name not in arm_filter:
+                    continue
+                row = _run_moment_opt_arm(
+                    no,
+                    ni,
+                    atoms,
+                    batch,
+                    arm_name,
+                    backend_kind,
+                    opt_kind,
+                    use_graph,
+                    warmup=args.warmup,
+                    steps=args.steps,
+                    check_correctness=not args.skip_correctness,
+                    stream=stream,
+                )
+                rows.append(row)
 
     stream.synchronize()
     _attach_speedups(rows)
