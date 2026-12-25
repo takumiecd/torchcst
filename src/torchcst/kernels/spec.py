@@ -11,6 +11,7 @@ from .parameterizations import (
     PhysicalAmpRadiusSpec,
     PolarAmpRadiusSpec,
     RationalRadiusSpec,
+    SplitFourierSpec,
 )
 from .profiles import ProfileSpec
 
@@ -148,6 +149,23 @@ class KernelSpec:
             raise TypeError("profiles must be an immutable tuple of bindings")
         from .profiles.fourier import ChebyshevSpec
 
+        if (
+            type(self.parameterization) is SplitFourierSpec
+            or self.revision == 10
+            or any(p.profile.id == "split_fourier" for p in self.profiles)
+        ):
+            factor = ProfileBinding(profile=ProfileSpec(id="split_fourier"))
+            if (
+                type(self.parameterization) is not SplitFourierSpec
+                or self.revision != 10
+                or self.composition != "separable"
+                or self.profiles != (factor, factor)
+                or self.initialization != StatePolicySpec(id="split_fourier_centers")
+                or self.update != StatePolicySpec(id="euclidean")
+            ):
+                raise ValueError(
+                    "split_fourier requires its two signed factors and coordinate policies"
+                )
         radius_bindings = tuple(
             type(p) is RadiusIntegratedProfileBinding for p in self.profiles
         )

@@ -18,9 +18,12 @@ def family(state):
         PolarAmpRadiusSpec,
         PolarAmpWidthSpec,
         RationalRadiusSpec,
+        SplitFourierSpec,
     )
 
     spec = state.spec
+    if type(spec.parameterization) is SplitFourierSpec:
+        return "split_fourier"
     radius_contract = spec.revision == 7 and type(spec.parameterization) in (
         PhysicalAmpRadiusSpec,
         PolarAmpRadiusSpec,
@@ -165,6 +168,11 @@ def validate_layout(state, charts):
     ):
         raise ValueError("kernel composition differs from chart layout")
     name = family(state)
+    if name == "split_fourier":
+        from .split_fourier import validate_charts
+
+        validate_charts(charts)
+        return
     if name in (
         "radius_cell_mass",
         "polar_radius_cell_mass",
@@ -230,6 +238,7 @@ def parameter_dim(state, *charts):
         return 1 + parameter_dim(state.inner, *charts)
     prefix = {
         "amp_width": 1,
+        "split_fourier": 3,
         "direct_amp_width": 2,
         "polar_amp_width": 2,
         "log_width": 2,
@@ -246,6 +255,7 @@ def parameter_dof(state, *charts):
         return 1 + parameter_dof(state.inner, *charts)
     prefix = {
         "amp_width": 1,
+        "split_fourier": 3,
         "direct_amp_width": 2,
         "polar_amp_width": 2,
         "log_width": 2,

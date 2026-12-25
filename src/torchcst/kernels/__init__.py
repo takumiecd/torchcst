@@ -13,6 +13,7 @@ from .factories import (
     product,
     radial,
     rational_radius,
+    split_fourier,
 )
 from .normalization import NormalizationSpec
 from .options import KernelOptions
@@ -29,6 +30,7 @@ from .parameterizations import (
     PolarAmpWidthSpec,
     RadiusBounds,
     RationalRadiusSpec,
+    SplitFourierSpec,
 )
 from .profiles import (
     BiweightSpec,
@@ -73,6 +75,7 @@ __all__ = [
     "RadiusBounds",
     "RadiusIntegratedProfileBinding",
     "RationalRadiusSpec",
+    "SplitFourierSpec",
     "StatePolicySpec",
     "TriangleSpec",
     "TriweightSpec",
@@ -88,4 +91,5 @@ __all__ = [
     "product",
     "radial",
     "rational_radius",
+    "split_fourier",
 ]

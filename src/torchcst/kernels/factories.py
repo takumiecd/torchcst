@@ -28,6 +28,7 @@ from .parameterizations import (
     PolarAmpWidthSpec,
     RadiusBounds,
     RationalRadiusSpec,
+    SplitFourierSpec,
 )
 from .profiles import (
     GaussianSpec,
@@ -44,6 +45,19 @@ from .spec import (
 )
 
 _DEFAULT_FLOOR = object()
+
+
+def split_fourier() -> KernelSpec:
+    """Signed half-bin Fourier factors with trainable centers and spectral angles."""
+    factor = ProfileBinding(profile=ProfileSpec(id="split_fourier"))
+    return KernelSpec(
+        composition="separable",
+        profiles=(factor, factor),
+        parameterization=SplitFourierSpec(),
+        initialization=StatePolicySpec(id="split_fourier_centers"),
+        update=StatePolicySpec(id="euclidean"),
+        revision=10,
+    )
 
 
 def _sampled(

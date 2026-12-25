@@ -6,6 +6,7 @@ import torch
 
 from torchcst._backends.algorithm import Algorithm
 from torchcst._backends.schema import DefaultRecipe, SupportResult
+from torchcst.kernels.parameterizations import SplitFourierSpec
 from torchcst.operators.context import LinearContext
 from torchcst.operators.execution import (
     LinearInputs,
@@ -67,6 +68,8 @@ class FactoredAlgorithm(Algorithm[DefaultRecipe]):
         if not self.supports(context, recipe).supported:
             return False
         op = context.operator
+        if type(op.kernel.parameterization) is SplitFourierSpec:
+            return True
         return (
             context.atom_count * (op.in_features + op.out_features)
             <= op.in_features * op.out_features

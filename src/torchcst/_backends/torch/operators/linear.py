@@ -4,6 +4,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from torchcst._backends.torch.kernels import execution as _kernel
+from torchcst.kernels.parameterizations import SplitFourierSpec
 from torchcst.profiling import cst_span
 
 
@@ -17,6 +18,7 @@ def materialize_atoms(operator, p):
 
 def weight(operator, p):
     if _kernel.family(operator.kernel) in (
+        "split_fourier",
         "hierarchical_cell_mass",
         "polar_cell_mass",
         "radius_cell_mass",
@@ -57,6 +59,10 @@ def apply(operator, inputs, p, *, algorithm):
         with cst_span("cst.linear.dense_matmul"):
             return F.linear(inputs, represented)
     if algorithm == "factored":
+        if type(operator.kernel.spec.parameterization) is SplitFourierSpec:
+            from torchcst._backends.torch.kernels.split_fourier import apply_factored
+
+            return apply_factored(*operator.charts, p, inputs)
         with cst_span("cst.linear.factors"):
             phi_input, phi_output = factors(operator, p)
         with cst_span("cst.linear.input_matmul"):

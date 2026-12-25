@@ -9,6 +9,7 @@ from .base import (
     ParameterizationSpec,
     PhysicalAmpRadiusSpec,
     RadiusBounds,
+    SplitFourierSpec,
 )
 from .log_width import LogWidthSpec
 from .rational_radius import RationalRadiusSpec
@@ -26,4 +27,5 @@ __all__ = [
     "PolarAmpWidthSpec",
     "RadiusBounds",
     "RationalRadiusSpec",
+    "SplitFourierSpec",
 ]
