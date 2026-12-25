@@ -3,7 +3,7 @@
 from .adamw import CSTAdamW
 from .moments import CSTAdam, CSTRMSprop
 from .optimizer import CSTOptimizer
-from .split_fourier import SplitFourierAdam
+from .split_fourier import SplitFourierAdam, SplitFourierTrustAdam
 from .state import OptimizerStateAdapter
 
 __all__ = [
@@ -13,4 +13,5 @@ __all__ = [
     "CSTRMSprop",
     "OptimizerStateAdapter",
     "SplitFourierAdam",
+    "SplitFourierTrustAdam",
 ]

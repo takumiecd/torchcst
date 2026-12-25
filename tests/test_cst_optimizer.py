@@ -375,6 +375,7 @@ def test_old_optimizer_api_is_removed():
         "CSTRMSprop",
         "OptimizerStateAdapter",
         "SplitFourierAdam",
+        "SplitFourierTrustAdam",
     ]
     for name in (
         "CSTParameterAdam",
