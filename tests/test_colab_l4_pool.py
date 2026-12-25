@@ -646,3 +646,40 @@ def test_rotation_refuses_reallocation_when_server_still_lists_endpoint(
     assert pool.get(second)["status"] == "queued"
     assert pool.slotstate(1)["status"] == "quarantined"
     assert len(pool.active) == 1
+
+
+@pytest.mark.parametrize("server_has_untracked", [False, True])
+def test_failed_allocation_without_endpoint_recovery_checks_server_sessions(
+    source, tmp_path, server_has_untracked
+):
+    class FailedAllocPool(FakePool):
+        def call(self, slot, *args, **kwargs):
+            if args[0] == "new":
+                if server_has_untracked:
+                    self.active.add("untracked-endpoint")
+                raise TimeoutError("allocation timed out before persisting session")
+            if args[0] == "stop":
+                raise RuntimeError("Session not found in local sessions.json")
+            return super().call(slot, *args, **kwargs)
+
+    pool = FailedAllocPool(tmp_path / "state")
+    job = submit(pool, source)
+    if server_has_untracked:
+        with pytest.raises(RuntimeError, match="Allocation endpoint unknown"):
+            pool.serve(1, 0)
+        assert pool.slotstate(1)["status"] == "quarantined"
+        assert pool.slotstate(1)["endpoint"] is None
+        with pytest.raises(RuntimeError, match="Allocation endpoint unknown"):
+            pool.recover()
+        assert pool.slotstate(1)["status"] == "quarantined"
+    else:
+        with pytest.raises(RuntimeError, match="allocation timed out"):
+            pool.serve(1, 0)
+        assert pool.slotstate(1)["status"] == "stopped"
+        assert pool.get(job)["status"] == "interrupted"
+        # Also verify an already-quarantined slot with endpoint=None recovers cleanly
+        # once server sessions are confirmed empty.
+        pool.save_slot(1, status="quarantined", session="cst-pool-missing-1", endpoint=None)
+        pool.recover()
+        assert pool.slotstate(1)["status"] == "stopped"
+        assert pool.get(job)["status"] == "failed"

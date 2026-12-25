@@ -15,7 +15,11 @@ from torchcst.nn import CSTModule
 
 from . import _field_lrs
 from ._checkpoint import kernel_manifest
-from ._coordinate_step import finish_atom_steps, prepare_atom_steps
+from ._coordinate_step import (
+    finish_atom_steps,
+    prepare_atom_steps,
+    run_fused_fourier_steps,
+)
 from ._fourier_options import FourierOptions
 from .binding import bind_atom_states, field_specs, validate_binding
 from .state import OptimizerStateAdapter
@@ -245,27 +249,52 @@ class CSTAdamW(AdamW):
                 loss = closure()
         with finite.checking(self.check_finite):
             groups = self._groups_for_step()
-            prepared = prepare_atom_steps(self, groups, param_groups=self.param_groups)
-            self._adamw_proposal()
-            finish_atom_steps(self, prepared)
+            fused_fourier = []
+            prepared = prepare_atom_steps(
+                self,
+                groups,
+                param_groups=self.param_groups,
+                fused_fourier=fused_fourier,
+            )
+            skip_ids = (
+                {id(item.point) for item in fused_fourier} if fused_fourier else None
+            )
+            self._adamw_proposal(skip_param_ids=skip_ids)
+            if prepared:
+                finish_atom_steps(self, prepared)
+            if fused_fourier:
+                run_fused_fourier_steps(self, fused_fourier, is_rmsprop=False)
         return loss
 
-    def _adamw_proposal(self):
+    def _adamw_proposal(self, *, skip_param_ids=None):
         """Keep PyTorch's lazy state creation and AdamW numerical implementation.
 
         _init_group is the small version-dependent seam inherited from AdamW.
         No wrapped parent step is called: that would run optimizer hooks twice.
         """
         for group in self.param_groups:
+            if skip_param_ids:
+                remaining = [
+                    p for p in group["params"] if id(p) not in skip_param_ids
+                ]
+                if not remaining:
+                    continue
+                target_group = (
+                    group
+                    if len(remaining) == len(group["params"])
+                    else {**group, "params": remaining}
+                )
+            else:
+                target_group = group
             params, grads, means, squares, maxima, clocks = [], [], [], [], [], []
             if _INIT_GROUP_HAS_AMSGRAD:
                 # Torch 2.6 passes amsgrad explicitly; newer AdamW reads it
                 # from the group. Keep the functional proposal unchanged.
                 has_complex = self._init_group(
-                    group,
+                    target_group,
                     params,
                     grads,
-                    group["amsgrad"],
+                    target_group["amsgrad"],
                     means,
                     squares,
                     maxima,
@@ -273,9 +302,9 @@ class CSTAdamW(AdamW):
                 )
             else:
                 has_complex = self._init_group(
-                    group, params, grads, means, squares, maxima, clocks
+                    target_group, params, grads, means, squares, maxima, clocks
                 )
-            beta1, beta2 = group["betas"]
+            beta1, beta2 = target_group["betas"]
             adamw(
                 params,
                 grads,
@@ -283,17 +312,17 @@ class CSTAdamW(AdamW):
                 squares,
                 maxima,
                 clocks,
-                foreach=group["foreach"],
-                capturable=group["capturable"],
-                differentiable=group["differentiable"],
-                fused=group["fused"],
-                amsgrad=group["amsgrad"],
+                foreach=target_group["foreach"],
+                capturable=target_group["capturable"],
+                differentiable=target_group["differentiable"],
+                fused=target_group["fused"],
+                amsgrad=target_group["amsgrad"],
                 beta1=beta1,
                 beta2=beta2,
-                lr=group["lr"],
-                weight_decay=group["weight_decay"],
-                eps=group["eps"],
-                maximize=group["maximize"],
+                lr=target_group["lr"],
+                weight_decay=target_group["weight_decay"],
+                eps=target_group["eps"],
+                maximize=target_group["maximize"],
                 has_complex=has_complex,
             )
 

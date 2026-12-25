@@ -427,7 +427,8 @@ class Pool:
         endpoint = state.get("endpoint") or self.endpoint(slot, name)
         log = self.slotdir(slot) / "lifecycle.log"
         try:
-            self.call(slot, "stop", "-s", name, log=log)
+            if endpoint:
+                self.call(slot, "stop", "-s", name, log=log)
             listing = self.call(slot, "sessions", log=log)
             if not endpoint:
                 # A failed allocation may have produced an untracked assignment.
