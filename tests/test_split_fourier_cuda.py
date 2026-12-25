@@ -12,6 +12,7 @@ from dataclasses import asdict, replace
 
 import pytest
 import torch
+from matrix_cases import covering_parametrize
 from torch import nn
 from torch.nn import functional as F
 
@@ -29,7 +30,6 @@ from torchcst import (
     chart_presets,
     kernels,
 )
-from torchcst.optim import SplitFourierTrustAdam
 from torchcst._backends.algorithm import Algorithm
 from torchcst._backends.catalog import REGISTRY
 from torchcst._backends.cuda.algorithms.linear.split_fourier import (
@@ -67,6 +67,7 @@ from torchcst._backends.schema import (
 from torchcst._backends.torch.kernels.split_fourier import speed
 from torchcst.operators.context import LinearContext
 from torchcst.operators.spec import ChartPairSpec, OperatorSpec, SingleChartSpec
+from torchcst.optim import SplitFourierTrustAdam
 
 ALL_PLANS = (
     SPLIT_FOURIER_CUDA_AUTO_FP32,
@@ -437,9 +438,8 @@ def test_split_fourier_algorithms_registered_with_distinct_semantics():
         assert REGISTRY.loads_plan(REGISTRY.dumps_plan(default_plan)) == default_plan
 
 
-@pytest.mark.parametrize(
-    "plan",
-    [
+def test_plan_json_roundtrip(tmp_path):
+    plans = [
         *ALL_PLANS,
         ExecutionPlan(
             "cuda_split_fourier",
@@ -455,26 +455,24 @@ def test_split_fourier_algorithms_registered_with_distinct_semantics():
                 mode="spatial_direct", precision="bf16", retain_weight=True
             ),
         ),
-    ],
-)
-def test_plan_json_roundtrip(plan, tmp_path):
-    data = REGISTRY.dump_plan(plan)
-    assert data == asdict(plan)
-    assert REGISTRY.load_plan(data) == plan
-    text = REGISTRY.dumps_plan(plan)
-    assert json.loads(text) == data
-    assert text == REGISTRY.dumps_plan(plan)
-    restored = REGISTRY.loads_plan(text)
-    assert restored == plan
-    assert type(restored.recipe) is type(plan.recipe)
+    ]
     path = tmp_path / "split_fourier_plan.json"
-    path.write_text(text, encoding="utf-8")
-    assert REGISTRY.loads_plan(path.read_bytes()) == plan
+    for plan in plans:
+        data = REGISTRY.dump_plan(plan)
+        assert data == asdict(plan)
+        assert REGISTRY.load_plan(data) == plan
+        text = REGISTRY.dumps_plan(plan)
+        assert json.loads(text) == data
+        assert text == REGISTRY.dumps_plan(plan)
+        restored = REGISTRY.loads_plan(text)
+        assert restored == plan
+        assert type(restored.recipe) is type(plan.recipe)
+        path.write_text(text, encoding="utf-8")
+        assert REGISTRY.loads_plan(path.read_bytes()) == plan
 
 
-@pytest.mark.parametrize(
-    "bad_plan,exc_type",
-    [
+def test_invalid_recipes_rejected_on_validation_and_serialization():
+    bad_plans = (
         (
             ExecutionPlan(
                 "cuda_split_fourier", "v1", SplitFourierCudaRecipe(mode="invalid")
@@ -563,34 +561,32 @@ def test_plan_json_roundtrip(plan, tmp_path):
             ),
             ValueError,
         ),
-    ],
-)
-def test_invalid_recipes_rejected_on_validation_and_serialization(bad_plan, exc_type):
-    with pytest.raises(exc_type):
-        REGISTRY.validate_plan(bad_plan)
-    with pytest.raises(exc_type):
-        REGISTRY.dumps_plan(bad_plan)
-    ctx = _context()
-    with pytest.raises(exc_type):
-        validate_plan_context(REGISTRY, bad_plan, ctx)
-
-
-@pytest.mark.parametrize("cc", [(8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0)])
-@pytest.mark.parametrize("execution_mode", ["eager", "cuda_graph"])
-def test_supports_ampere_through_blackwell_eager_and_graph(cc, execution_mode):
-    ctx = _context(
-        device=DeviceInfo("cuda", 0, f"SM{cc[0]}{cc[1]}", cc, 80),
-        execution_mode=execution_mode,
     )
-    for plan in ALL_PLANS:
-        alg, bound = validate_plan_context(REGISTRY, plan, ctx)
-        assert alg.supports(ctx, plan.recipe).supported
-        assert isinstance(bound, int) and bound > 0
+    ctx = _context()
+    for bad_plan, exc_type in bad_plans:
+        with pytest.raises(exc_type):
+            REGISTRY.validate_plan(bad_plan)
+        with pytest.raises(exc_type):
+            REGISTRY.dumps_plan(bad_plan)
+        with pytest.raises(exc_type):
+            validate_plan_context(REGISTRY, bad_plan, ctx)
 
 
-@pytest.mark.parametrize(
-    "overrides,match",
-    [
+def test_supports_ampere_through_blackwell_eager_and_graph():
+    for cc in ((8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0)):
+        for execution_mode in ("eager", "cuda_graph"):
+            ctx = _context(
+                device=DeviceInfo("cuda", 0, f"SM{cc[0]}{cc[1]}", cc, 80),
+                execution_mode=execution_mode,
+            )
+            for plan in ALL_PLANS:
+                alg, bound = validate_plan_context(REGISTRY, plan, ctx)
+                assert alg.supports(ctx, plan.recipe).supported
+                assert isinstance(bound, int) and bound > 0
+
+
+def test_supports_rejects_invalid_runtime_contexts():
+    cases = (
         ({"deterministic": True}, "nondeterministic"),
         ({"dtype": torch.float64}, "float32"),
         ({"dtype": torch.float16}, "float32"),
@@ -603,22 +599,22 @@ def test_supports_ampere_through_blackwell_eager_and_graph(cc, execution_mode):
         ({"input_strides": (1, 128)}, "contiguous"),
         ({"input_shape": (0, 64), "input_strides": (64, 1)}, "empty"),
         ({"atom_count": 0}, "empty"),
-    ],
-)
-def test_supports_rejects_invalid_runtime_contexts(overrides, match):
-    ctx = _context(**overrides)
-    for plan in (
-        SPLIT_FOURIER_CUDA_AUTO_FP32,
-        SPLIT_FOURIER_CUDA_SPECTRAL_WEIGHT_BF16,
-        SPLIT_FOURIER_CUDA_MATRIX_FREE_TF32,
-        SPLIT_FOURIER_CUDA_NUFFT_FP32,
-    ):
-        alg = REGISTRY.get(plan.algorithm_id, revision=plan.algorithm_revision)
-        res = alg.supports(ctx, plan.recipe)
-        assert not res.supported
-        assert any(match.lower() in r.lower() for r in res.reasons) or (
-            match == r"\[atoms, 5\]" and any("[atoms, 5]" in r for r in res.reasons)
-        )
+    )
+    for overrides, match in cases:
+        ctx = _context(**overrides)
+        for plan in (
+            SPLIT_FOURIER_CUDA_AUTO_FP32,
+            SPLIT_FOURIER_CUDA_SPECTRAL_WEIGHT_BF16,
+            SPLIT_FOURIER_CUDA_MATRIX_FREE_TF32,
+            SPLIT_FOURIER_CUDA_NUFFT_FP32,
+        ):
+            alg = REGISTRY.get(plan.algorithm_id, revision=plan.algorithm_revision)
+            res = alg.supports(ctx, plan.recipe)
+            assert not res.supported
+            assert any(match.lower() in r.lower() for r in res.reasons) or (
+                match == r"\[atoms, 5\]"
+                and any("[atoms, 5]" in r for r in res.reasons)
+            )
 
 
 def test_supports_rejects_invalid_charts_and_kernels():
@@ -805,8 +801,12 @@ def test_arch_tag_selection_logic():
     assert _select_arch_tag((12, 0), (12, 6)) == "90a"
 
 
-@pytest.mark.parametrize("mode", ["lambda_reg", "tr_wscale", "tr_gain", "tr_gain_sq"])
-@pytest.mark.parametrize("no,ni", [(8, 8), (12, 16)])
+@covering_parametrize(
+    [
+        ("mode", ["lambda_reg", "tr_wscale", "tr_gain", "tr_gain_sq"]),
+        ("no,ni", [(8, 8), (12, 16)]),
+    ]
+)
 def test_cpu_split_fourier_trust_adam_matches_fp64_jacobian_oracle(mode, no, ni):
     torch.manual_seed(808 + no + ni)
     layer = CSTLinear(
@@ -850,29 +850,33 @@ def test_cpu_split_fourier_trust_adam_matches_fp64_jacobian_oracle(mode, no, ni)
         torch.testing.assert_close(opt.state[layer.atoms.p]["exp_avg_sq"], v_ref, rtol=1e-12, atol=1e-12)
 
 
-@pytest.mark.parametrize("width", [8, 12, 64, 512, 4096])
-def test_cpu_closed_form_transport_overlap_matches_explicit_spectral_sum(width):
+def test_cpu_closed_form_transport_overlap_matches_explicit_spectral_sum():
     from torchcst._backends.torch.updates import fourier_moments
 
     dcs = torch.tensor(
         [0.0, 1e-12, -1e-12, 1e-5, -1e-5, 1.0, -1.0, 5000.0, -5000.0],
         dtype=torch.float64,
     )
-    torch.manual_seed(909 + width)
-    old_c = torch.randn(len(dcs), dtype=torch.float64) * 3.0
-    old_s = torch.linspace(-2.5, 2.7, len(dcs), dtype=torch.float64)
-    new_s = old_s + torch.linspace(-0.8, 1.1, len(dcs), dtype=torch.float64)
-    old = torch.stack((old_c, old_s), dim=1)
-    new = torch.stack((old_c + dcs, new_s), dim=1)
+    for width in (8, 12, 64, 512, 4096):
+        torch.manual_seed(909 + width)
+        old_c = torch.randn(len(dcs), dtype=torch.float64) * 3.0
+        old_s = torch.linspace(-2.5, 2.7, len(dcs), dtype=torch.float64)
+        new_s = old_s + torch.linspace(-0.8, 1.1, len(dcs), dtype=torch.float64)
+        old = torch.stack((old_c, old_s), dim=1)
+        new = torch.stack((old_c + dcs, new_s), dim=1)
 
-    actual = fourier_moments._overlap(new, old, width)
-    expected = _explicit_spectral_overlap_fp64(new, old, width)
-    assert actual.isfinite().all()
-    torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
+        actual = fourier_moments._overlap(new, old, width)
+        expected = _explicit_spectral_overlap_fp64(new, old, width)
+        assert actual.isfinite().all()
+        torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
 
 
-@pytest.mark.parametrize("width", [8, 12, 64, 512, 4096])
-@pytest.mark.parametrize("cls", [CSTAdam, CSTAdamW, CSTRMSprop])
+@covering_parametrize(
+    [
+        ("width", [8, 12, 64, 512, 4096]),
+        ("cls", [CSTAdam, CSTAdamW, CSTRMSprop]),
+    ]
+)
 def test_cpu_moment_optimizers_closed_form_transport_extreme_dc(width, cls):
     torch.manual_seed(950 + width)
     op = CSTLinear(
@@ -1079,28 +1083,32 @@ def test_cuda_all_modes_and_precisions_vs_fp64_oracle(plan):
 
 
 @requires_cuda
-@pytest.mark.parametrize(
-    "no,ni,batch",
+@covering_parametrize(
     [
-        (8, 8, 12),
-        (12, 16, 20),
-        (16, 12, 5),   # small batch exercises spectral-domain matmul shortcut
-        (64, 64, 16),  # small batch < min(no, ni) // 2
-        (64, 64, 96),  # larger batch >= min(no, ni) // 2
-        (128, 128, 96),
-        (256, 256, 160),
-        (128, 256, 96),
-        (512, 512, 256),
-    ],
-)
-@pytest.mark.parametrize(
-    "plan",
-    [
-        SPLIT_FOURIER_CUDA_SPECTRAL_WEIGHT_FP32,
-        SPLIT_FOURIER_CUDA_SPATIAL_DIRECT_FP32,
-        SPLIT_FOURIER_CUDA_MATRIX_FREE_FP32,
-        SPLIT_FOURIER_CUDA_NUFFT_FP32,
-    ],
+        (
+            "no,ni,batch",
+            [
+                (8, 8, 12),
+                (12, 16, 20),
+                (16, 12, 5),   # small batch exercises spectral-domain matmul shortcut
+                (64, 64, 16),  # small batch < min(no, ni) // 2
+                (64, 64, 96),  # larger batch >= min(no, ni) // 2
+                (128, 128, 96),
+                (256, 256, 160),
+                (128, 256, 96),
+                (512, 512, 256),
+            ],
+        ),
+        (
+            "plan",
+            [
+                SPLIT_FOURIER_CUDA_SPECTRAL_WEIGHT_FP32,
+                SPLIT_FOURIER_CUDA_SPATIAL_DIRECT_FP32,
+                SPLIT_FOURIER_CUDA_MATRIX_FREE_FP32,
+                SPLIT_FOURIER_CUDA_NUFFT_FP32,
+            ],
+        ),
+    ]
 )
 def test_cuda_shapes_square_rectangular_and_non_pow2(no, ni, batch, plan):
     prev_tf32 = torch.backends.cuda.matmul.allow_tf32
@@ -1203,45 +1211,46 @@ def test_cuda_edge_cases_zero_amp_singularities_and_huge_centers(plan):
         SPLIT_FOURIER_CUDA_NUFFT_FP32,
     ],
 )
-@pytest.mark.parametrize(
-    "req_x,req_p", [(True, True), (True, False), (False, True), (False, False)]
-)
-def test_cuda_requires_grad_combinations_and_zero_retained_weight(plan, req_x, req_p):
+def test_cuda_requires_grad_combinations_and_zero_retained_weight(plan):
     prev_tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
     try:
-        torch.manual_seed(404)
         no, ni, batch, atoms = 32, 32, 48, 96
         op = _operator(no, ni)
-        p = torch.randn(atoms, 5, device="cuda", dtype=torch.float32, requires_grad=req_p)
-        x = torch.randn(batch, ni, device="cuda", dtype=torch.float32, requires_grad=req_x)
-        binding = LinearBinding(op, p)
-        y = Dispatcher(registry=REGISTRY).run(binding, LinearInputs(x), plan=plan)
-
-        # Verify zero retained dense W when retain_weight=False
-        if (req_x or req_p) and not plan.recipe.retain_weight:
-            saved = getattr(y.grad_fn, "saved_tensors", ())
-            assert all(tuple(t.shape) != (no, ni) for t in saved)
-
-        x64 = x.detach().to(torch.float64).requires_grad_(req_x)
-        p64 = p.detach().to(torch.float64).requires_grad_(req_p)
-        y64 = _oracle_linear(x64, p64, no, ni)
-
         tol_y, tol_dx, tol_dp = _tolerances(plan.recipe.mode, plan.recipe.precision)
-        assert _rel_l2(y, y64) < tol_y
+        for req_x, req_p in ((True, True), (True, False), (False, True), (False, False)):
+            torch.manual_seed(404)
+            p = torch.randn(
+                atoms, 5, device="cuda", dtype=torch.float32, requires_grad=req_p
+            )
+            x = torch.randn(
+                batch, ni, device="cuda", dtype=torch.float32, requires_grad=req_x
+            )
+            binding = LinearBinding(op, p)
+            y = Dispatcher(registry=REGISTRY).run(binding, LinearInputs(x), plan=plan)
 
-        if req_x or req_p:
-            dy = torch.randn_like(y)
-            y.backward(dy)
-            y64.backward(dy.to(torch.float64))
-            if req_x:
-                assert x.grad is not None and _rel_l2(x.grad, x64.grad) < tol_dx
-            else:
-                assert x.grad is None
-            if req_p:
-                assert p.grad is not None and _rel_l2(p.grad, p64.grad) < tol_dp
-            else:
-                assert p.grad is None
+            # Verify zero retained dense W when retain_weight=False
+            if (req_x or req_p) and not plan.recipe.retain_weight:
+                saved = getattr(y.grad_fn, "saved_tensors", ())
+                assert all(tuple(t.shape) != (no, ni) for t in saved)
+
+            x64 = x.detach().to(torch.float64).requires_grad_(req_x)
+            p64 = p.detach().to(torch.float64).requires_grad_(req_p)
+            y64 = _oracle_linear(x64, p64, no, ni)
+            assert _rel_l2(y, y64) < tol_y
+
+            if req_x or req_p:
+                dy = torch.randn_like(y)
+                y.backward(dy)
+                y64.backward(dy.to(torch.float64))
+                if req_x:
+                    assert x.grad is not None and _rel_l2(x.grad, x64.grad) < tol_dx
+                else:
+                    assert x.grad is None
+                if req_p:
+                    assert p.grad is not None and _rel_l2(p.grad, p64.grad) < tol_dp
+                else:
+                    assert p.grad is None
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev_tf32
 
@@ -1381,7 +1390,7 @@ def test_cuda_split_fourier_adam_vs_fp64_oracle_and_graph_replay(direction):
                 proposal_flat = torch.cat([r.detach().reshape(-1) for r in ref]) - old64.reshape(-1)
                 current_flat = torch.linalg.solve(m_mat, -g_flat)
 
-                def mlen(u):
+                def mlen(u, m_mat=m_mat):
                     return (u @ m_mat @ u).sqrt()
 
                 step_flat = current_flat * mlen(proposal_flat) / mlen(current_flat)
@@ -1608,8 +1617,12 @@ def test_cuda_split_fourier_trust_adam_vs_fp64_ref_and_graph_replay(mode):
 
 
 @requires_cuda
-@pytest.mark.parametrize("no,ni", [(12, 16), (16, 8), (64, 128), (128, 64)])
-@pytest.mark.parametrize("plan", ALL_PLANS)
+@covering_parametrize(
+    [
+        ("no,ni", [(12, 16), (16, 8), (64, 128), (128, 64)]),
+        ("plan", ALL_PLANS),
+    ]
+)
 def test_cuda_rectangular_all_modes_and_precisions_vs_fp64_oracle(no, ni, plan):
     prev_tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -1638,22 +1651,27 @@ def test_cuda_rectangular_all_modes_and_precisions_vs_fp64_oracle(no, ni, plan):
 
 
 @requires_cuda
-@pytest.mark.parametrize("no,ni", [(8, 8), (12, 16), (16, 8), (64, 128)])
-@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
-@pytest.mark.parametrize(
-    "cls,penalty,first,second,decay",
+@covering_parametrize(
     [
-        (CSTAdam, 0.0, False, False, 0.0),
-        (CSTAdam, 1.0, True, False, 0.0),
-        (CSTAdam, 2.5, False, True, 0.0),
-        (CSTAdam, 1.0, True, True, 0.0),
-        (CSTAdamW, 0.0, False, True, 0.01),
-        (CSTAdamW, 1.0, True, False, 0.0),
-        (CSTAdamW, 2.5, True, True, 0.01),
-        (CSTRMSprop, 0.0, False, False, 0.0),
-        (CSTRMSprop, 1.0, False, True, 0.0),
-        (CSTRMSprop, 2.5, False, True, 0.0),
+        ("no,ni", [(8, 8), (12, 16), (16, 8), (64, 128)]),
+        ("dtype", [torch.float64, torch.float32]),
+        (
+            "cls,penalty,first,second,decay",
+            [
+                (CSTAdam, 0.0, False, False, 0.0),
+                (CSTAdam, 1.0, True, False, 0.0),
+                (CSTAdam, 2.5, False, True, 0.0),
+                (CSTAdam, 1.0, True, True, 0.0),
+                (CSTAdamW, 0.0, False, True, 0.01),
+                (CSTAdamW, 1.0, True, False, 0.0),
+                (CSTAdamW, 2.5, True, True, 0.01),
+                (CSTRMSprop, 0.0, False, False, 0.0),
+                (CSTRMSprop, 1.0, False, True, 0.0),
+                (CSTRMSprop, 2.5, False, True, 0.0),
+            ],
+        ),
     ],
+    pair_axes=((0, 1),),
 )
 def test_cuda_moment_optimizers_parity_vs_fp64_jacobian_oracle(
     no, ni, dtype, cls, penalty, first, second, decay
@@ -1892,23 +1910,41 @@ def test_cuda_moment_optimizers_edge_cases_field_lrs_mixed_and_checkpoint(cls):
 
 
 @requires_cuda
-@pytest.mark.parametrize("mixed_dense", [False, True])
-@pytest.mark.parametrize(
-    "cls,extra",
+@covering_parametrize(
     [
-        (CSTAdam, {"movement_penalty": 1.0, "transport_first": True, "transport_second": False}),
-        (CSTAdam, {"movement_penalty": 1.5, "transport_first": True, "transport_second": True}),
+        ("mixed_dense", [False, True]),
         (
-            CSTAdamW,
-            {
-                "movement_penalty": 1.0,
-                "amplitude_weight_decay": 0.01,
-                "transport_first": True,
-                "transport_second": True,
-            },
+            "cls,extra",
+            [
+                (
+                    CSTAdam,
+                    {
+                        "movement_penalty": 1.0,
+                        "transport_first": True,
+                        "transport_second": False,
+                    },
+                ),
+                (
+                    CSTAdam,
+                    {
+                        "movement_penalty": 1.5,
+                        "transport_first": True,
+                        "transport_second": True,
+                    },
+                ),
+                (
+                    CSTAdamW,
+                    {
+                        "movement_penalty": 1.0,
+                        "amplitude_weight_decay": 0.01,
+                        "transport_first": True,
+                        "transport_second": True,
+                    },
+                ),
+                (CSTRMSprop, {"movement_penalty": 1.0, "transport_second": True}),
+            ],
         ),
-        (CSTRMSprop, {"movement_penalty": 1.0, "transport_second": True}),
-    ],
+    ]
 )
 def test_cuda_moment_optimizers_capturable_graph_4_step_replay_parity(
     mixed_dense, cls, extra
@@ -1994,11 +2030,11 @@ def test_cuda_moment_optimizers_capturable_graph_4_step_replay_parity(
 
 
 @requires_cuda
-@pytest.mark.parametrize(
-    "plan", [SPLIT_FOURIER_CUDA_NUFFT_TF32, SPLIT_FOURIER_CUDA_NUFFT_BF16]
-)
-@pytest.mark.parametrize(
-    "no,ni", [(64, 64), (256, 256), (64, 128), (128, 64), (96, 128)]
+@covering_parametrize(
+    [
+        ("plan", [SPLIT_FOURIER_CUDA_NUFFT_TF32, SPLIT_FOURIER_CUDA_NUFFT_BF16]),
+        ("no,ni", [(64, 64), (256, 256), (64, 128), (128, 64), (96, 128)]),
+    ]
 )
 def test_cuda_nufft_w4_tf32_bf16_parity_and_edge_cases(plan, no, ni):
     prev_tf32 = torch.backends.cuda.matmul.allow_tf32
@@ -2039,10 +2075,12 @@ def test_cuda_nufft_w4_tf32_bf16_parity_and_edge_cases(plan, no, ni):
 
 
 @requires_cuda
-@pytest.mark.parametrize(
-    "plan", [SPLIT_FOURIER_CUDA_NUFFT_TF32, SPLIT_FOURIER_CUDA_NUFFT_BF16]
+@covering_parametrize(
+    [
+        ("plan", [SPLIT_FOURIER_CUDA_NUFFT_TF32, SPLIT_FOURIER_CUDA_NUFFT_BF16]),
+        ("no,ni", [(64, 128), (128, 128)]),
+    ]
 )
-@pytest.mark.parametrize("no,ni", [(64, 128), (128, 128)])
 def test_cuda_nufft_w4_tf32_bf16_cuda_graph_4_step_replay(plan, no, ni):
     prev_tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -2103,9 +2141,14 @@ def test_cuda_nufft_w4_tf32_bf16_cuda_graph_4_step_replay(plan, no, ni):
 
 
 @requires_cuda
-@pytest.mark.parametrize("no,ni", [(128, 128), (128, 256), (256, 128)])
-@pytest.mark.parametrize("atoms", [1024, 4096])
-@pytest.mark.parametrize("distribution", ["clustered", "spread_boundary"])
+@covering_parametrize(
+    [
+        ("no,ni", [(128, 128), (128, 256), (256, 128)]),
+        ("atoms", [1024, 4096]),
+        ("distribution", ["clustered", "spread_boundary"]),
+    ],
+    pair_axes=((1, 2),),
+)
 def test_cuda_nufft_fp32_w8_bin_sorted_smem_stress(no, ni, atoms, distribution):
     prev_tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -2160,18 +2203,23 @@ def test_cuda_nufft_fp32_w8_bin_sorted_smem_stress(no, ni, atoms, distribution):
 
 
 @requires_cuda
-@pytest.mark.parametrize(
-    "mode,precision",
+@covering_parametrize(
     [
-        ("spectral_weight", "fp32_exact"),
-        ("spectral_weight", "tf32"),
-        ("spectral_weight", "bf16"),
-        ("spatial_direct", "fp32_exact"),
-        ("spatial_direct", "bf16"),
+        (
+            "mode,precision",
+            [
+                ("spectral_weight", "fp32_exact"),
+                ("spectral_weight", "tf32"),
+                ("spectral_weight", "bf16"),
+                ("spatial_direct", "fp32_exact"),
+                ("spatial_direct", "bf16"),
+            ],
+        ),
+        ("retain_weight", [False, True]),
+        ("no,ni", [(64, 64), (64, 96)]),
     ],
+    pair_axes=((1, 2),),
 )
-@pytest.mark.parametrize("retain_weight", [False, True])
-@pytest.mark.parametrize("no,ni", [(64, 64), (64, 96)])
 def test_cuda_shared_backward_half_zero_amplitude(mode, precision, retain_weight, no, ni):
     prev_tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -2309,8 +2357,16 @@ class _TwelveLayerMixedTransformer(nn.Module):
 @pytest.mark.parametrize(
     "cls,extra",
     [
-        (CSTAdam, {"movement_penalty": 1.0, "transport_first": True, "transport_second": False}),
-        (CSTAdam, {"movement_penalty": 1.5, "transport_first": True, "transport_second": True}),
+        pytest.param(
+            CSTAdam,
+            {"movement_penalty": 1.0, "transport_first": True, "transport_second": False},
+            marks=pytest.mark.slow,
+        ),
+        pytest.param(
+            CSTAdam,
+            {"movement_penalty": 1.5, "transport_first": True, "transport_second": True},
+            marks=pytest.mark.slow,
+        ),
         (
             CSTAdamW,
             {

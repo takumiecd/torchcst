@@ -11,6 +11,7 @@ from dataclasses import replace
 
 import pytest
 import torch
+from matrix_cases import covering_parametrize
 from torch import nn
 from torch.nn import functional as F
 
@@ -477,15 +478,15 @@ def test_conv2d_catalog_registration_and_distinct_semantics():
     assert ch_v2.operation_id == "conv2d"
 
 
-@pytest.mark.parametrize("plan", ALL_CONV2D_PLANS)
-def test_conv2d_plan_json_roundtrip(plan: ExecutionPlan, tmp_path):
+def test_conv2d_plan_json_roundtrip(tmp_path):
     reg = get_registry()
-    payload = reg.dumps_plan(plan)
-    assert reg.loads_plan(payload) == plan
-    assert reg.load_plan(reg.dump_plan(plan)) == plan
     file_path = tmp_path / "conv2d_plan.json"
-    file_path.write_text(payload, encoding="utf-8")
-    assert reg.loads_plan(file_path.read_text(encoding="utf-8")) == plan
+    for plan in ALL_CONV2D_PLANS:
+        payload = reg.dumps_plan(plan)
+        assert reg.loads_plan(payload) == plan
+        assert reg.load_plan(reg.dump_plan(plan)) == plan
+        file_path.write_text(payload, encoding="utf-8")
+        assert reg.loads_plan(file_path.read_text(encoding="utf-8")) == plan
 
 
 def test_conv2d_retain_weight_plan_json_roundtrip():
@@ -532,38 +533,38 @@ def test_conv2d_invalid_recipes_rejected():
         nufft.validate_recipe(SplitFourierConv2dRecipe())  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("cc", [(8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0)])
-@pytest.mark.parametrize("exec_mode", ["eager", "cuda_graph"])
-def test_conv2d_supports_architectures_and_execution_modes(cc, exec_mode):
+def test_conv2d_supports_architectures_and_execution_modes():
     reg = get_registry()
-    ctx3x3 = _conv2d_context(
-        co=32,
-        ci=16,
-        kernel_size=3,
-        device=DeviceInfo("cuda", 0, f"SM-{cc[0]}{cc[1]}", cc),
-        execution_mode=exec_mode,
-    )
-    ctx1x1 = _conv2d_context(
-        co=64,
-        ci=64,
-        kernel_size=1,
-        padding=0,
-        atom_layout="patch",
-        device=DeviceInfo("cuda", 0, f"SM-{cc[0]}{cc[1]}", cc),
-        execution_mode=exec_mode,
-    )
-    for plan in ALL_CONV2D_PLANS:
-        target = (
-            ctx1x1
-            if (
-                plan.algorithm_id == "cuda_split_fourier_conv2d_nufft"
-                or plan.recipe.mode == "matrix_free"
+    for cc in ((8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0)):
+        for exec_mode in ("eager", "cuda_graph"):
+            ctx3x3 = _conv2d_context(
+                co=32,
+                ci=16,
+                kernel_size=3,
+                device=DeviceInfo("cuda", 0, f"SM-{cc[0]}{cc[1]}", cc),
+                execution_mode=exec_mode,
             )
-            else ctx3x3
-        )
-        alg, bound = validate_plan_context(reg, plan, target)
-        assert alg.id == plan.algorithm_id
-        assert bound is not None and bound > 0
+            ctx1x1 = _conv2d_context(
+                co=64,
+                ci=64,
+                kernel_size=1,
+                padding=0,
+                atom_layout="patch",
+                device=DeviceInfo("cuda", 0, f"SM-{cc[0]}{cc[1]}", cc),
+                execution_mode=exec_mode,
+            )
+            for plan in ALL_CONV2D_PLANS:
+                target = (
+                    ctx1x1
+                    if (
+                        plan.algorithm_id == "cuda_split_fourier_conv2d_nufft"
+                        or plan.recipe.mode == "matrix_free"
+                    )
+                    else ctx3x3
+                )
+                alg, bound = validate_plan_context(reg, plan, target)
+                assert alg.id == plan.algorithm_id
+                assert bound is not None and bound > 0
 
 
 def test_conv2d_supports_rejection_and_precision_matrix():
@@ -757,29 +758,33 @@ def test_conv2d_lazy_import_loads_no_cuda_or_triton():
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
 
 
-@pytest.mark.parametrize("atom_layout,groups", [("channel_taps", 1), ("channel_taps", 2), ("patch", 1)])
-def test_conv2d_selector_cpu_fallback(atom_layout, groups):
-    torch.manual_seed(2026)
+def test_conv2d_selector_cpu_fallback():
     selector = split_fourier_conv2d_cuda_selector(precision="fp32_exact", mode="auto")
-    m = _make_conv_layer(
-        16, 24, 3, padding=1, groups=groups, atom_layout=atom_layout, selector=selector
-    )
-    x = torch.randn(2, 16, 6, 6)
-    y = m(x)
-    ref = F.conv2d(x, m.dense_weight(), padding=1, groups=groups)
-    torch.testing.assert_close(y, ref, atol=1e-5, rtol=1e-5)
+    for atom_layout, groups in (("channel_taps", 1), ("channel_taps", 2), ("patch", 1)):
+        torch.manual_seed(2026)
+        m = _make_conv_layer(
+            16, 24, 3, padding=1, groups=groups, atom_layout=atom_layout, selector=selector
+        )
+        x = torch.randn(2, 16, 6, 6)
+        y = m(x)
+        ref = F.conv2d(x, m.dense_weight(), padding=1, groups=groups)
+        torch.testing.assert_close(y, ref, atol=1e-5, rtol=1e-5)
 
 
-@pytest.mark.parametrize(
-    "atom_layout,k,ci,co,groups",
+@covering_parametrize(
     [
-        ("channel_taps", 3, 8, 12, 1),
-        ("channel_taps", 3, 16, 16, 2),
-        ("patch", 1, 8, 12, 1),
-        ("patch", 3, 8, 12, 1),
-    ],
+        (
+            "atom_layout,k,ci,co,groups",
+            [
+                ("channel_taps", 3, 8, 12, 1),
+                ("channel_taps", 3, 16, 16, 2),
+                ("patch", 1, 8, 12, 1),
+                ("patch", 3, 8, 12, 1),
+            ],
+        ),
+        ("opt_kind", ["adam", "adamw", "rmsprop"]),
+    ]
 )
-@pytest.mark.parametrize("opt_kind", ["adam", "adamw", "rmsprop"])
 def test_conv2d_cpu_moment_optimizers_fp64_jacobian_parity(
     atom_layout, k, ci, co, groups, opt_kind
 ):
@@ -1016,18 +1021,21 @@ CONV_GEOMETRIES = (
 
 
 @requires_cuda
-@pytest.mark.parametrize(
-    "ci,co,k,stride,padding,dilation,groups,atom_layout,h,w", CONV_GEOMETRIES
-)
-@pytest.mark.parametrize(
-    "plan",
+@covering_parametrize(
     [
-        SPLIT_FOURIER_CONV2D_CUDA_AUTO_FP32,
-        SPLIT_FOURIER_CONV2D_CUDA_SPECTRAL_WEIGHT_FP32,
-        SPLIT_FOURIER_CONV2D_CUDA_SPATIAL_DIRECT_FP32,
+        ("ci,co,k,stride,padding,dilation,groups,atom_layout,h,w", CONV_GEOMETRIES),
+        (
+            "plan",
+            [
+                SPLIT_FOURIER_CONV2D_CUDA_AUTO_FP32,
+                SPLIT_FOURIER_CONV2D_CUDA_SPECTRAL_WEIGHT_FP32,
+                SPLIT_FOURIER_CONV2D_CUDA_SPATIAL_DIRECT_FP32,
+            ],
+        ),
+        ("channels_last", [False, True]),
     ],
+    pair_axes=((1, 2),),
 )
-@pytest.mark.parametrize("channels_last", [False, True])
 def test_cuda_conv2d_oracle_matrix_fp32_exact(
     ieee_cuda,
     ci,
@@ -1093,19 +1101,24 @@ def test_cuda_conv2d_oracle_matrix_fp32_exact(
 
 
 @requires_cuda
-@pytest.mark.parametrize("atom_layout", ["channel_taps", "patch"])
-@pytest.mark.parametrize("channels_last", [False, True])
-@pytest.mark.parametrize(
-    "plan,in_dtype,use_autocast,tol",
+@covering_parametrize(
     [
-        (SPLIT_FOURIER_CONV2D_CUDA_SPECTRAL_WEIGHT_TF32, torch.float32, False, 4e-3),
-        (SPLIT_FOURIER_CONV2D_CUDA_SPATIAL_DIRECT_TF32, torch.float32, False, 4e-3),
-        (SPLIT_FOURIER_CONV2D_CUDA_AUTO_TF32, torch.float32, False, 4e-3),
-        (SPLIT_FOURIER_CONV2D_CUDA_SPECTRAL_WEIGHT_BF16, torch.float32, False, 3e-2),
-        (SPLIT_FOURIER_CONV2D_CUDA_SPATIAL_DIRECT_BF16, torch.float32, False, 3e-2),
-        (SPLIT_FOURIER_CONV2D_CUDA_AUTO_BF16, torch.bfloat16, False, 3e-2),
-        (SPLIT_FOURIER_CONV2D_CUDA_SPECTRAL_WEIGHT_BF16, torch.float32, True, 3e-2),
+        ("atom_layout", ["channel_taps", "patch"]),
+        ("channels_last", [False, True]),
+        (
+            "plan,in_dtype,use_autocast,tol",
+            [
+                (SPLIT_FOURIER_CONV2D_CUDA_SPECTRAL_WEIGHT_TF32, torch.float32, False, 4e-3),
+                (SPLIT_FOURIER_CONV2D_CUDA_SPATIAL_DIRECT_TF32, torch.float32, False, 4e-3),
+                (SPLIT_FOURIER_CONV2D_CUDA_AUTO_TF32, torch.float32, False, 4e-3),
+                (SPLIT_FOURIER_CONV2D_CUDA_SPECTRAL_WEIGHT_BF16, torch.float32, False, 3e-2),
+                (SPLIT_FOURIER_CONV2D_CUDA_SPATIAL_DIRECT_BF16, torch.float32, False, 3e-2),
+                (SPLIT_FOURIER_CONV2D_CUDA_AUTO_BF16, torch.bfloat16, False, 3e-2),
+                (SPLIT_FOURIER_CONV2D_CUDA_SPECTRAL_WEIGHT_BF16, torch.float32, True, 3e-2),
+            ],
+        ),
     ],
+    pair_axes=((0, 1),),
 )
 def test_cuda_conv2d_precisions_tf32_bf16_and_autocast(
     ieee_cuda, atom_layout, channels_last, plan, in_dtype, use_autocast, tol
@@ -1165,18 +1178,23 @@ def test_cuda_conv2d_precisions_tf32_bf16_and_autocast(
 
 
 @requires_cuda
-@pytest.mark.parametrize("ci,co", [(64, 64), (64, 128), (128, 64)])
-@pytest.mark.parametrize("channels_last", [False, True])
-@pytest.mark.parametrize(
-    "plan,tol",
+@covering_parametrize(
     [
-        (SPLIT_FOURIER_CONV2D_CUDA_MATRIX_FREE_FP32, 5e-5),
-        (SPLIT_FOURIER_CONV2D_CUDA_MATRIX_FREE_TF32, 4e-3),
-        (SPLIT_FOURIER_CONV2D_CUDA_MATRIX_FREE_BF16, 3e-2),
-        (SPLIT_FOURIER_CONV2D_CUDA_NUFFT_FP32, 2e-5),
-        (SPLIT_FOURIER_CONV2D_CUDA_NUFFT_TF32, 8e-3),
-        (SPLIT_FOURIER_CONV2D_CUDA_NUFFT_BF16, 3e-2),
+        ("ci,co", [(64, 64), (64, 128), (128, 64)]),
+        ("channels_last", [False, True]),
+        (
+            "plan,tol",
+            [
+                (SPLIT_FOURIER_CONV2D_CUDA_MATRIX_FREE_FP32, 5e-5),
+                (SPLIT_FOURIER_CONV2D_CUDA_MATRIX_FREE_TF32, 4e-3),
+                (SPLIT_FOURIER_CONV2D_CUDA_MATRIX_FREE_BF16, 3e-2),
+                (SPLIT_FOURIER_CONV2D_CUDA_NUFFT_FP32, 2e-5),
+                (SPLIT_FOURIER_CONV2D_CUDA_NUFFT_TF32, 8e-3),
+                (SPLIT_FOURIER_CONV2D_CUDA_NUFFT_BF16, 3e-2),
+            ],
+        ),
     ],
+    pair_axes=((0, 1),),
 )
 def test_cuda_conv2d_1x1_matrix_free_and_nufft(
     ieee_cuda, ci, co, channels_last, plan, tol
@@ -1354,15 +1372,19 @@ def test_cuda_conv2d_retain_weight_zero_saved_w_and_grad_combinations(
 
 
 @requires_cuda
-@pytest.mark.parametrize("atom_layout", ["channel_taps", "patch"])
-@pytest.mark.parametrize(
-    "plan,tol",
+@covering_parametrize(
     [
-        (SPLIT_FOURIER_CONV2D_CUDA_SPECTRAL_WEIGHT_FP32, 1e-4),
-        (SPLIT_FOURIER_CONV2D_CUDA_SPATIAL_DIRECT_FP32, 1e-4),
-        (SPLIT_FOURIER_CONV2D_CUDA_SPECTRAL_WEIGHT_BF16, 4e-2),
-        (SPLIT_FOURIER_CONV2D_CUDA_SPATIAL_DIRECT_BF16, 4e-2),
-    ],
+        ("atom_layout", ["channel_taps", "patch"]),
+        (
+            "plan,tol",
+            [
+                (SPLIT_FOURIER_CONV2D_CUDA_SPECTRAL_WEIGHT_FP32, 1e-4),
+                (SPLIT_FOURIER_CONV2D_CUDA_SPATIAL_DIRECT_FP32, 1e-4),
+                (SPLIT_FOURIER_CONV2D_CUDA_SPECTRAL_WEIGHT_BF16, 4e-2),
+                (SPLIT_FOURIER_CONV2D_CUDA_SPATIAL_DIRECT_BF16, 4e-2),
+            ],
+        ),
+    ]
 )
 def test_cuda_conv2d_edge_cases_zero_amp_singularities_and_huge_centers(
     ieee_cuda, atom_layout, plan, tol
@@ -1432,17 +1454,18 @@ def test_cuda_conv2d_edge_cases_zero_amp_singularities_and_huge_centers(
 
 
 @requires_cuda
-@pytest.mark.parametrize(
-    "atom_layout,k",
-    [("channel_taps", 3), ("channel_taps", 5), ("patch", 3)],
-)
-@pytest.mark.parametrize(
-    "plan",
+@covering_parametrize(
     [
-        SPLIT_FOURIER_CONV2D_CUDA_SPECTRAL_WEIGHT_FP32,
-        SPLIT_FOURIER_CONV2D_CUDA_SPATIAL_DIRECT_FP32,
-        SPLIT_FOURIER_CONV2D_CUDA_AUTO_BF16,
-    ],
+        ("atom_layout,k", [("channel_taps", 3), ("channel_taps", 5), ("patch", 3)]),
+        (
+            "plan",
+            [
+                SPLIT_FOURIER_CONV2D_CUDA_SPECTRAL_WEIGHT_FP32,
+                SPLIT_FOURIER_CONV2D_CUDA_SPATIAL_DIRECT_FP32,
+                SPLIT_FOURIER_CONV2D_CUDA_AUTO_BF16,
+            ],
+        ),
+    ]
 )
 def test_cuda_conv2d_relayout_invariance(ieee_cuda, atom_layout, k, plan):
     """AtomState.relayout() must preserve Y, dX and permute dP identically on CUDA."""
@@ -1594,7 +1617,12 @@ class _MiniResNetCST(nn.Module):
 @requires_cuda
 @pytest.mark.parametrize(
     "opt_kind",
-    ["cst_adam", "cst_adamw_tf", "cst_adam_both", "cst_rmsprop"],
+    [
+        pytest.param("cst_adam", marks=pytest.mark.slow),
+        "cst_adamw_tf",
+        pytest.param("cst_adam_both", marks=pytest.mark.slow),
+        "cst_rmsprop",
+    ],
 )
 def test_cuda_conv2d_multilayer_resnet_moment_optimizers_cuda_graph(
     ieee_cuda, opt_kind

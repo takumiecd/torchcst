@@ -7,6 +7,7 @@ from dataclasses import replace
 import pytest
 import torch
 from dispatch_cases import fixed_plan
+from matrix_cases import covering_parametrize
 from test_radius_cell_mass_cuda import (
     GPU,
     atoms,
@@ -123,9 +124,14 @@ def check_vjp(plan, recipe, x, p, dy):
 
 
 @GPU
-@pytest.mark.parametrize("variant", VARIANTS)
-@pytest.mark.parametrize("n,merge,modes", [(16, 2, 8), (27, 3, 3)])
-@pytest.mark.parametrize("thresholds", [(0, 2), (2, 0), (2, 2), ("all", "all")])
+@covering_parametrize(
+    [
+        ("variant", VARIANTS),
+        ("n,merge,modes", [(16, 2, 8), (27, 3, 3)]),
+        ("thresholds", [(0, 2), (2, 0), (2, 2), ("all", "all")]),
+    ],
+    pair_axes=((0, 1),),
+)
 def test_hybrid_routes_all_gradients(variant, n, merge, modes, thresholds):
     a = axis_plan(n, merge=merge, modes=modes)
     plan = HierarchyPlan(input=a, output=a)

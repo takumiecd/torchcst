@@ -73,6 +73,55 @@ def test_cpu_suite_preserves_pytest_failure_status(monkeypatch):
     ]
 
 
+def test_suite_slow_flag_forwards_run_slow_and_gpu_suites_exist(monkeypatch):
+    assert {"split-fourier", "conv2d"} <= set(dev.GPU_SUITES)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(dev.importlib.util, "find_spec", lambda name: object())
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(dev.subprocess, "run", run)
+    assert dev.main(["test", "--suite", "split-fourier", "--slow"]) == 0
+    assert calls == [
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "--run-slow",
+            *dev.GPU_SUITES["split-fourier"],
+        ]
+    ]
+
+
+def test_covering_parametrize_covers_all_axis_values_and_pairs():
+    import itertools
+
+    from matrix_cases import _select_covering_indices
+
+    # 1-way covering with explicit pair_axes
+    lengths = (16, 3, 2)
+    idx_1way = _select_covering_indices(lengths, pairwise=False, pair_axes=((1, 2),))
+    assert len(idx_1way) == 16
+    combos = list(itertools.product(*(range(n) for n in lengths)))
+    assert {(combos[i][1], combos[i][2]) for i in idx_1way} == {
+        (a, b) for a in range(3) for b in range(2)
+    }
+
+    # 2-way pairwise covering on 5 axes (3 x 2 x 4 x 3 x 2 = 144 -> <= 16)
+    lengths5 = (3, 2, 4, 3, 2)
+    idx_2way = _select_covering_indices(lengths5, pairwise=True)
+    assert len(idx_2way) <= 16
+    combos5 = list(itertools.product(*(range(n) for n in lengths5)))
+    for a in range(5):
+        for b in range(a + 1, 5):
+            covered = {(combos5[i][a], combos5[i][b]) for i in idx_2way}
+            assert len(covered) == lengths5[a] * lengths5[b]
+
+
 def test_gpu_suite_rejects_missing_triton(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(dev.importlib.util, "find_spec", lambda name: None)

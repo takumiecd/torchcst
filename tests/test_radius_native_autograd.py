@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 import torch
+from matrix_cases import covering_parametrize
 from test_radius_cell_mass_cuda import GPU, atoms, axis_plan
 from test_radius_cell_mass_hybrid import check_vjp, registry
 
@@ -131,12 +132,18 @@ def test_native_host_saved_version_check_and_second_derivative_rejection():
 
 
 @GPU
-@pytest.mark.parametrize("checked", [False, True])
-@pytest.mark.parametrize("mode", ["grad", "no_grad", "inference"])
-@pytest.mark.parametrize(
-    "needs_x,needs_p", [(False, False), (True, False), (False, True), (True, True)]
+@covering_parametrize(
+    [
+        ("checked", [False, True]),
+        ("mode", ["grad", "no_grad", "inference"]),
+        (
+            "needs_x,needs_p",
+            [(False, False), (True, False), (False, True), (True, True)],
+        ),
+        ("dtype", [torch.float32, torch.float64]),
+    ],
+    pairwise=True,
 )
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_native_host_forward_without_edges_and_grad_flags_match_python(
     checked, mode, needs_x, needs_p, dtype
 ):

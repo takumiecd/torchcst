@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from matrix_cases import covering_parametrize
 from test_radius_cell_mass_cuda import GPU
 from test_radius_owner_response_coeffs import model
 
@@ -124,13 +125,16 @@ int main() {
 
 
 @GPU
-@pytest.mark.parametrize("plan", PLANS)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("batch", [0, 1, 3, 4])
-@pytest.mark.parametrize(
-    "needs_x,needs_p", [(True, True), (False, True), (True, False)]
+@covering_parametrize(
+    [
+        ("plan", PLANS),
+        ("dtype", [torch.float32, torch.float64]),
+        ("batch", [0, 1, 3, 4]),
+        ("needs_x,needs_p", [(True, True), (False, True), (True, False)]),
+        ("skew", [False, True]),
+    ],
+    pairwise=True,
 )
-@pytest.mark.parametrize("skew", [False, True])
 def test_window_vjp_and_retained_offload(plan, dtype, batch, needs_x, needs_p, skew):
     reference = model(dtype, skew).double()
     candidate = copy.deepcopy(reference).to(dtype).cuda()

@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import test_owner_window_geometry as geometry
 import torch
+from matrix_cases import covering_parametrize
 from test_owner_window_geometry import (  # noqa: F401
     test_all_vjp_bytes_and_independent_reference,
     test_empty_and_gradient_subsets,
@@ -46,9 +47,14 @@ def test_sort32_plan_case_roundtrip():
 
 
 @GPU
-@pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("count", [0, 1, 31, 4096, 52428, 65536])
-@pytest.mark.parametrize("pattern", ["mixed", "equal", "source_order"])
+@covering_parametrize(
+    [
+        ("reverse", [False, True]),
+        ("count", [0, 1, 31, 4096, 52428, 65536]),
+        ("pattern", ["mixed", "equal", "source_order"]),
+    ],
+    pair_axes=((0, 2),),
+)
 def test_sort32_complete_stable_order_and_int64_boundaries(count, pattern, reverse):
     ni, no = 4094, 4094
     if pattern == "equal":

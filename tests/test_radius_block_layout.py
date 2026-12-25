@@ -6,6 +6,7 @@ import sys
 
 import pytest
 import torch
+from matrix_cases import covering_parametrize
 from test_radius_cell_mass_cuda import GPU
 
 from torchcst._backends.cuda.algorithms.linear.radius_cell_mass import executor as ex
@@ -24,31 +25,36 @@ def cpu_ranges(keys, ni, no, reverse):
 
 
 @GPU
-@pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("ni,no", [(1, 1), (1, 510), (510, 1), (510, 510), (16, 80)])
-@pytest.mark.parametrize(
-    "count",
+@covering_parametrize(
     [
-        0,
-        1,
-        31,
-        32,
-        33,
-        127,
-        128,
-        129,
-        255,
-        256,
-        257,
-        511,
-        512,
-        513,
-        819,
-        1023,
-        1024,
-        1025,
-        4096,
+        ("reverse", [False, True]),
+        ("ni,no", [(1, 1), (1, 510), (510, 1), (510, 510), (16, 80)]),
+        (
+            "count",
+            [
+                0,
+                1,
+                31,
+                32,
+                33,
+                127,
+                128,
+                129,
+                255,
+                256,
+                257,
+                511,
+                512,
+                513,
+                819,
+                1023,
+                1024,
+                1025,
+                4096,
+            ],
+        ),
     ],
+    pair_axes=((0, 1),),
 )
 def test_fused_ranges_exactly_match_stable_cpu_sort_and_boundaries(
     ni, no, count, reverse

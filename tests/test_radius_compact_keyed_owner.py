@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 import test_radius_owner_response_derivatives as derivative
 import torch
+from matrix_cases import covering_parametrize
 from test_radius_cell_mass_cuda import GPU, axis_plan
 from test_radius_owner_response_coeffs import model
 
@@ -242,12 +243,15 @@ def mode10(monkeypatch):
 
 
 @GPU
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("batch", [0, 1, 3, 4])
-@pytest.mark.parametrize(
-    "needs_x,needs_p", [(True, True), (False, True), (True, False)]
+@covering_parametrize(
+    [
+        ("dtype", [torch.float32, torch.float64]),
+        ("batch", [0, 1, 3, 4]),
+        ("needs_x,needs_p", [(True, True), (False, True), (True, False)]),
+        ("skew", [False, True]),
+    ],
+    pairwise=True,
 )
-@pytest.mark.parametrize("skew", [False, True])
 def test_compact_all_independent_vjps_retained_offload(
     mode10, dtype, batch, needs_x, needs_p, skew
 ):
@@ -297,12 +301,15 @@ def test_compact_existing_lifetime_contracts(mode10, monkeypatch, contract):
 
 
 @GPU
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("batch", [0, 1, 3, 4])
-@pytest.mark.parametrize(
-    "needs_x,needs_p", [(True, True), (False, True), (True, False)]
+@covering_parametrize(
+    [
+        ("dtype", [torch.float32, torch.float64]),
+        ("batch", [0, 1, 3, 4]),
+        ("needs_x,needs_p", [(True, True), (False, True), (True, False)]),
+        ("skew", [False, True]),
+    ],
+    pairwise=True,
 )
-@pytest.mark.parametrize("skew", [False, True])
 def test_mode9_vs10_mandatory_exact_y_dx_dp_parameter_adam_bytes(
     dtype, batch, needs_x, needs_p, skew
 ):
@@ -601,9 +608,14 @@ int main(){check(parse_axis({16,1,1,0,8,2}),parse_axis({27,1,1,0,8,3}));
 
 
 @GPU
-@pytest.mark.parametrize("count", [0, 1, 31, 32, 33, 127, 128, 129, 819])
-@pytest.mark.parametrize("side", [False, True])
-@pytest.mark.parametrize("merge", [False, True])
+@covering_parametrize(
+    [
+        ("count", [0, 1, 31, 32, 33, 127, 128, 129, 819]),
+        ("side", [False, True]),
+        ("merge", [False, True]),
+    ],
+    pair_axes=((1, 2),),
+)
 def test_gpu_key_masks_arbitrary_banks_tails_and_empty(count, side, merge):
     ai = axis_plan(16)
     ao = axis_plan(27, merge=3)

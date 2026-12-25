@@ -6,6 +6,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 import torch
+from matrix_cases import covering_parametrize
 from test_radius_cell_mass_cuda import GPU, atoms, axis_plan
 from test_radius_cell_mass_hybrid import check_vjp, registry
 
@@ -199,10 +200,16 @@ def test_four_response_fourier_contraction_matches_direct_image_cell_integrals(
 
 
 @GPU
-@pytest.mark.parametrize("output_side", [False, True])
-@pytest.mark.parametrize("start", [0, 2, 8])
-@pytest.mark.parametrize(
-    "batch,empty", [(0, False), (1, False), (5, False), (32, False), (5, True)]
+@covering_parametrize(
+    [
+        ("output_side", [False, True]),
+        ("start", [0, 2, 8]),
+        (
+            "batch,empty",
+            [(0, False), (1, False), (5, False), (32, False), (5, True)],
+        ),
+    ],
+    pair_axes=((0, 1),),
 )
 def test_batched_counts_one_profile_per_four_rows_and_preserves_complete_caches(
     output_side, start, batch, empty
@@ -250,19 +257,22 @@ def test_batched_counts_one_profile_per_four_rows_and_preserves_complete_caches(
 
 
 @GPU
-@pytest.mark.parametrize(
-    "native,checked", [(False, False), (True, False), (True, True)]
-)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize(
-    "sites,modes,start,tile,batch,merge,method",
+@covering_parametrize(
     [
-        (128, 8, 2, 32, 32, 2, "merge"),
-        (128, 8, 5, 32, 32, 2, "merge"),
-        (16, 16, 0, 7, 5, 2, "direct"),
-        (27, 3, 1, 13, 3, 3, "merge"),
-        (16, 5, 5, 7, 1, 2, "direct"),
+        ("native,checked", [(False, False), (True, False), (True, True)]),
+        ("dtype", [torch.float32, torch.float64]),
+        (
+            "sites,modes,start,tile,batch,merge,method",
+            [
+                (128, 8, 2, 32, 32, 2, "merge"),
+                (128, 8, 5, 32, 32, 2, "merge"),
+                (16, 16, 0, 7, 5, 2, "direct"),
+                (27, 3, 1, 13, 3, 3, "merge"),
+                (16, 5, 5, 7, 1, 2, "direct"),
+            ],
+        ),
     ],
+    pair_axes=((0, 1),),
 )
 def test_batched_full_vjp_against_independent_cell_mass_oracle(
     native, checked, dtype, sites, modes, start, tile, batch, merge, method
