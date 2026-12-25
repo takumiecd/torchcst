@@ -23,6 +23,8 @@ class _PreparedAtomStep:
     program: object = None
     inputs: object = None
     field_ratios: tuple = ()
+    fourier_group: dict | None = None
+    previous_rms: torch.Tensor | None = None
 
 
 def prepare_atom_steps(optimizer, groups, *, param_groups, protected=()):
@@ -57,6 +59,11 @@ def prepare_atom_steps(optimizer, groups, *, param_groups, protected=()):
             type(raw_decay) not in (int, float) or raw_decay != 0
         ):
             raise ValueError("amplitude decay requires raw weight_decay=0")
+        widths = getattr(optimizer, "_fourier_widths", {}).get(site)
+        if widths:
+            from ._fourier_options import validate_group
+
+            validate_group(group)
         if point.grad is None:
             continue
         rate = group["lr"]
@@ -75,6 +82,7 @@ def prepare_atom_steps(optimizer, groups, *, param_groups, protected=()):
         program = binding.__dict__.get("_optimizer_program")
         if (
             rate
+            and not widths
             and program is not None
             and program.preflight(
                 optimizer._update_dispatcher,
@@ -110,7 +118,15 @@ def prepare_atom_steps(optimizer, groups, *, param_groups, protected=()):
         if finite.first_nonfinite((projected,)) is not None:
             raise FloatingPointError("non-finite projected atom gradient")
         previous = point.detach().clone()
-        decay = group.get("amplitude_weight_decay", 0.0)
+        rms = None
+        if widths:
+            from torchcst._backends.torch.updates.fourier_moments import previous_rms
+
+            # Logical decay is applied directly to the first Fourier column.
+            decay = 0.0
+            rms = previous_rms(
+                point, optimizer.state.get(point, {}), group, optimizer._fourier_options
+            )
         plan = None
         if rate:
             inputs = AtomUpdateInputs(previous, rate, decay)
@@ -121,7 +137,15 @@ def prepare_atom_steps(optimizer, groups, *, param_groups, protected=()):
             point.grad.copy_(projected)
         prepared.append(
             _PreparedAtomStep(
-                site, point, previous, rate, decay, plan, field_ratios=field_ratios
+                site,
+                point,
+                previous,
+                rate,
+                decay,
+                plan,
+                field_ratios=field_ratios,
+                fourier_group=dict(group) if widths else None,
+                previous_rms=rms,
             )
         )
     return prepared
@@ -134,10 +158,28 @@ def finish_atom_steps(optimizer, prepared):
     for step in prepared:
         if not step.step_size:
             continue
+        group = step.fourier_group
+        if group is not None:
+            from torchcst._backends.torch.updates import fourier_moments
+
+            options = optimizer._fourier_options
+            widths = optimizer._fourier_widths[step.site]
+            state = optimizer.state[step.point]
+            fourier_moments.propose(
+                step.point,
+                step.previous,
+                state,
+                group,
+                options,
+                widths,
+                step.previous_rms,
+            )
         if step.field_ratios:
             from ._field_lrs import apply
 
             apply(step.point, step.previous, step.field_ratios)
+        if group is not None and group.get("amplitude_weight_decay"):
+            fourier_moments.decay_amplitude(step.point, step.previous, group)
         # Only the certified path reuses its private, frozen inputs. Generic
         # callbacks keep fresh input construction after Adam and user hooks.
         if step.program is not None:
@@ -179,6 +221,21 @@ def finish_atom_steps(optimizer, prepared):
         optimizer.state_adapter.transport(
             step.site, step.previous, updated, optimizer.state.get(step.point, {})
         )
+        if group is not None:
+            fourier_moments.transport(updated, step.previous, state, options, widths)
+            if (
+                optimizer.check_finite
+                and finite.first_nonfinite(
+                    [
+                        state[k]
+                        for k in ("exp_avg", "exp_avg_sq", "square_avg")
+                        if k in state
+                    ]
+                )
+                is not None
+            ):
+                raise FloatingPointError("non-finite Split Fourier optimizer state")
+            continue
         binding = optimizer._update_bindings[step.site]
         if not optimizer.check_finite:
             binding.__dict__["_optimizer_program"] = (

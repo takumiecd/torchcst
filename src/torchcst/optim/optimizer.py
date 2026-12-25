@@ -8,8 +8,8 @@ import torch
 from torch import nn
 from torch.optim import LBFGS, Optimizer
 
-from torchcst.atoms import OptimizerFieldSpec
 from torchcst._builtin_callbacks import seal_functions as _seal_functions
+from torchcst.atoms import OptimizerFieldSpec
 from torchcst.geometry.spec import EuclideanGeometrySpec
 from torchcst.nn import CSTModule
 
@@ -228,7 +228,7 @@ class CSTOptimizer(Optimizer):
             "amplitude_weight_decay" in group or group.get("field_lrs")
             for group in self.param_groups
         ):
-            return self._step_with_amplitude_decay(loss, has_closure=has_closure)
+            return self._step_with_prepared_atoms(loss, has_closure=has_closure)
         groups = self._validate_groups(self.param_groups)
         active = []
         for site, point in self._bound_parameters.items():
@@ -305,12 +305,12 @@ class CSTOptimizer(Optimizer):
             self.state_adapter.transport(site, old, new, self.state.get(point, {}))
         return loss if has_closure else result
 
-    def _step_with_amplitude_decay(self, loss, *, has_closure):
-        """Prepare atoms after user pre-hooks and decay their logical amplitude.
+    def _step_with_prepared_atoms(self, loss, *, has_closure):
+        """Prepare active atoms after user pre-hooks, before the base proposal.
 
         A final, temporary base pre-hook observes the settings and gradients
-        actually used by AdamW. It never replaces groups or reruns the user's
-        closure. Ordinary parameters therefore keep standard AdamW behavior.
+        actually used by the base optimizer. It never replaces groups or reruns the user's
+        closure. Ordinary parameters therefore keep their ordinary update.
         """
         initial_groups = self._validate_groups(self.param_groups)
         protected = {
@@ -323,14 +323,14 @@ class CSTOptimizer(Optimizer):
         guard_called = False
         replay_closure = (lambda: loss) if has_closure else None
 
-        def prepare_before_adam(base, args, kwargs):
+        def prepare_before_proposal(base, args, kwargs):
             nonlocal guard_called
             if (
                 len(args) != 1
                 or args[0] is not base
                 or kwargs.get("closure") is not replay_closure
             ):
-                raise ValueError("amplitude decay hooks must not replace the closure")
+                raise ValueError("optimizer hooks must not replace the closure")
             groups = self._validate_groups(base.param_groups)
             prepared.extend(
                 prepare_atom_steps(
@@ -340,8 +340,8 @@ class CSTOptimizer(Optimizer):
             guard_called = True
 
         # Registered last, after existing user pre-hooks; always remove it,
-        # including on invalid settings, hook exceptions or AdamW failures.
-        handle = self.base_optimizer.register_step_pre_hook(prepare_before_adam)
+        # including on invalid settings, hook exceptions or base optimizer failures.
+        handle = self.base_optimizer.register_step_pre_hook(prepare_before_proposal)
         try:
             if has_closure:
                 result = self.base_optimizer.step(closure=replay_closure)
@@ -350,7 +350,9 @@ class CSTOptimizer(Optimizer):
         finally:
             handle.remove()
         if not guard_called:
-            raise RuntimeError("AdamW must execute its standard step pre-hooks")
+            raise RuntimeError(
+                "base optimizer must execute its standard step pre-hooks"
+            )
         self._sync_from_base()
         finish_atom_steps(self, prepared)
         return loss if has_closure else result

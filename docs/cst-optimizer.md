@@ -2,6 +2,52 @@
 
 **English** | [日本語](cst-optimizer.ja.md)
 
+## Split Fourier
+
+`CSTAdam` and `CSTRMSprop` wrap PyTorch Adam and RMSprop. Call `step()` only
+on the wrapper. `CSTAdamW` uses the native lifecycle below. All three take
+`params, model=model`, default to `lr=1e-3`, `eps=1e-8`, `movement_penalty=1.0`,
+`transport_second=False` and `check_finite=False`. Adam and AdamW use
+`betas=(0.9, 0.999)` and `transport_first=True`.
+RMSprop uses `alpha=0.99`, no momentum and no centering. These corrections
+apply only to `kernels.split_fourier()` tables. The generic `CSTOptimizer`
+wrapper and the separate paired `SplitFourierAdam` keep their own behavior.
+
+Let D be the diagonal of JᵀJ for the effective weight evaluated at the old
+parameters. This ignores cross-atom terms. With λ = `movement_penalty` and
+η = group learning rate, each table uses elementwise division
+
+~~~text
+H = RMS + eps + η λ D
+Adam task step     = -η m_hat / H
+RMSprop task step  = -η g / H
+~~~
+
+This penalizes the linearized weight change without imposing a hard radius.
+For positive λ, Adam uses the bias-corrected RMS through the previous step,
+with the current RMS on the first step. For λ = 0 it uses the current RMS.
+RMSprop always uses the current uncorrected square average. To recover the
+ordinary PyTorch proposal, set λ to zero and disable moment transport.
+AdamW amplitude decay defaults to zero.
+
+Field rate overrides scale the task step.
+AdamW then subtracts η × `amplitude_weight_decay` × old amplitude from the
+amplitude column alone. This decay does not enter the gradient or moments.
+
+After the update, each atom uses T = J_newᵀ (J_old⁺)ᵀ for its own Jacobians.
+For ρ = √(output width / (3 × atom count)), the geometry block clips the
+amplitude ratio to [−2, 2] and uses zero for |old amplitude| ≤ 10⁻⁴ρ.
+The geometry-to-amplitude block is zero for |old amplitude| ≤ 10⁻²ρ.
+First transport applies Tm. Optional second transport applies (T ⊙ T)v,
+the diagonal of T diag(v) Tᵀ. Disabling it keeps the square average in place.
+Only transient chunks of T are computed. No Jacobians, transport matrices
+or old parameters are added to the checkpoint.
+
+Use finite positive eps, zero raw weight decay on these atom groups, and
+minimization without AMSGrad. Use separate groups for ordinary weight decay.
+Restore with the same penalty and transport settings. Missing
+gradients skip the table. A zero learning rate still updates moments and clocks.
+
 ## CSTAdamW: one PyTorch lifecycle
 
 `CSTAdamW(params, model=model, ...)` (PyTorch 2.6+) subclasses AdamW. One

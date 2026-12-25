@@ -7,7 +7,15 @@ from dataclasses import replace
 import pytest
 import torch
 
-from torchcst import CSTLinear, SplitFourierAdam, chart_presets, kernels
+from torchcst import (
+    CSTAdam,
+    CSTAdamW,
+    CSTLinear,
+    CSTRMSprop,
+    SplitFourierAdam,
+    chart_presets,
+    kernels,
+)
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
@@ -355,3 +363,176 @@ def test_power_reads_history_without_rewriting_it(device):
         torch.testing.assert_close(
             torch.stack(params).detach() - old, expected, rtol=1e-9, atol=1e-12
         )
+
+
+def _atom_jacobians(point):
+    # Materialize all columns independently of the spectral optimizer code.
+    def weight(row):
+        return atoms(row[None], 8, 12).flatten()
+
+    return torch.vmap(torch.func.jacfwd(weight))(point)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "cls,first,second",
+    [
+        (CSTAdam, True, False),
+        (CSTAdam, False, True),
+        (CSTAdamW, True, True),
+        (CSTAdamW, False, False),
+        (CSTRMSprop, False, True),
+        (CSTRMSprop, False, False),
+    ],
+)
+def test_moment_steps_match_explicit_jacobians(device, cls, first, second):
+    op = layer(8, 12, a=3, device=device)
+    p = op.atoms.p
+    lr, penalty, eps = 0.003, 2.5, 1e-5
+    decay = 0.2 if cls is CSTAdamW else 0.0
+    kwargs = {
+        "transport_second": second,
+        "movement_penalty": penalty,
+        "check_finite": True,
+    }
+    is_adam = cls is not CSTRMSprop
+    if is_adam:
+        kwargs.update(betas=(0.7, 0.9), transport_first=first)
+    else:
+        kwargs.update(alpha=0.9)
+    if decay:
+        kwargs.update(amplitude_weight_decay=decay)
+    opt = cls(op.parameters(), model=op, lr=lr, eps=eps, **kwargs)
+    old = p.detach().clone()
+    m = torch.zeros_like(old)
+    v = torch.zeros_like(old)
+    jac = _atom_jacobians(old)
+    for t in range(1, 5):
+        g = torch.arange(1, 16, dtype=p.dtype, device=device).reshape_as(p).mul(t).cos()
+        if t == 4:
+            g.zero_()
+        p.grad = g.clone()
+        d = jac.square().sum(1)
+        previous = v
+        v = 0.9 * v + 0.1 * g.square()
+        if is_adam:
+            m = 0.7 * m + 0.3 * g
+            numerator = m / (1 - 0.7**t)
+            rms = ((previous if t > 1 else v) / (1 - 0.9 ** max(t - 1, 1))).sqrt()
+        else:
+            numerator = g
+            rms = v.sqrt()
+        h = rms + eps + lr * penalty * d
+        delta = -lr * numerator / h
+        expected = old + delta
+        expected[:, 0] -= lr * decay * old[:, 0]
+        new_jac = _atom_jacobians(expected)
+        transfer = new_jac.mT @ torch.linalg.pinv(jac).mT
+        if first:
+            m = (transfer @ m.unsqueeze(-1)).squeeze(-1)
+        if second:
+            v = (transfer @ torch.diag_embed(v) @ transfer.mT).diagonal(dim1=1, dim2=2)
+        opt.step()
+        torch.testing.assert_close(p, expected, atol=1e-11, rtol=1e-10)
+        torch.testing.assert_close(p.grad, g)
+        state = opt.state[p]
+        assert state["step"] == t
+        if is_adam:
+            torch.testing.assert_close(state["exp_avg"], m, atol=1e-11, rtol=1e-10)
+        torch.testing.assert_close(
+            state["exp_avg_sq" if is_adam else "square_avg"],
+            v,
+            atol=1e-11,
+            rtol=1e-10,
+        )
+        old, jac = expected, new_jac
+
+
+@pytest.mark.parametrize(
+    "cls,plain",
+    [
+        (CSTAdam, torch.optim.Adam),
+        (CSTAdamW, torch.optim.AdamW),
+        (CSTRMSprop, torch.optim.RMSprop),
+    ],
+)
+def test_disable_correction_and_resume(cls, plain):
+    op = layer()
+    model = torch.nn.ModuleList([op, torch.nn.Linear(8, 8).double()])
+    p, dense = op.atoms.p, model[1].weight
+    ref = [x.detach().clone() for x in (p, dense)]
+    kwargs = {"movement_penalty": 0.0, "lr": 0.02}
+    if cls is not CSTRMSprop:
+        kwargs["transport_first"] = False
+    opt = cls([{"params": [p]}, {"params": [dense]}], model=model, **kwargs)
+    native = plain(
+        [{"params": [ref[0]], "weight_decay": 0.0}, {"params": [ref[1]]}], lr=0.02
+    )
+    for _ in range(3):
+        for x, y in zip((p, dense), ref, strict=True):
+            x.grad = torch.randn_like(x)
+            y.grad = x.grad.clone()
+        opt.step()
+        native.step()
+        for x, y in zip((p, dense), ref, strict=True):
+            torch.testing.assert_close(x, y, atol=0, rtol=0)
+            torch.testing.assert_close(opt.state[x], native.state[y])
+        opt.load_state_dict(copy.deepcopy(opt.state_dict()))
+
+
+@pytest.mark.parametrize("cls", [CSTAdam, CSTAdamW, CSTRMSprop])
+def test_resume_transport_and_zero_amplitude(cls):
+    op = layer(a=131, n=512)
+    p = op.atoms.p
+    with torch.no_grad():
+        p[[0, 129], 0] = 0
+    kwargs = {"transport_second": True}
+    opt = cls(op.parameters(), model=op, **kwargs)
+    p.grad = torch.ones_like(p)
+    opt.step()
+    assert all(torch.isfinite(v).all() for v in opt.state[p].values())
+    assert set(opt.state[p]) == (
+        {"step", "square_avg"}
+        if cls is CSTRMSprop
+        else {"step", "exp_avg", "exp_avg_sq"}
+    )
+    other = layer(a=131, n=512)
+    other.load_state_dict(op.state_dict())
+    restored = cls(other.parameters(), model=other, **kwargs)
+    saved = copy.deepcopy(opt.state_dict())
+    restored.load_state_dict(saved)
+    other.atoms.p.grad = p.grad.clone()
+    restored.step()
+    opt.step()
+    torch.testing.assert_close(p, other.atoms.p)
+    torch.testing.assert_close(opt.state[p], restored.state[other.atoms.p])
+    saved["cst"]["split_fourier"]["transport_second"] = False
+    with pytest.raises(ValueError, match="contract"):
+        restored.load_state_dict(saved)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"movement_penalty": -1},
+        {"movement_penalty": float("nan")},
+        {"transport_first": 1},
+        {"transport_second": None},
+    ],
+)
+def test_invalid_moment_options(options):
+    op = layer()
+    with pytest.raises((TypeError, ValueError)):
+        CSTAdam(op.parameters(), model=op, **options)
+
+
+def test_invalid_group_precedes_dense_updates():
+    op = layer()
+    model = torch.nn.ModuleList([torch.nn.Linear(8, 8), op])
+    opt = CSTAdam(model.parameters(), model=model)
+    for p in model.parameters():
+        p.grad = torch.ones_like(p)
+    opt.param_groups[0]["maximize"] = True
+    with pytest.raises(ValueError, match="maximize"):
+        opt.step()
+    assert not opt.state.get(model[0].weight)

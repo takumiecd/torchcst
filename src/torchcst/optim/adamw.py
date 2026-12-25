@@ -16,9 +16,9 @@ from torchcst.nn import CSTModule
 from . import _field_lrs
 from ._checkpoint import kernel_manifest
 from ._coordinate_step import finish_atom_steps, prepare_atom_steps
+from ._fourier_options import FourierOptions
 from .binding import bind_atom_states, field_specs, validate_binding
 from .state import OptimizerStateAdapter
-
 
 _INIT_GROUP_HAS_AMSGRAD = "amsgrad" in inspect.signature(AdamW._init_group).parameters
 
@@ -39,6 +39,9 @@ class CSTAdamW(AdamW):
         *,
         model: nn.Module,
         amplitude_weight_decay: float = 0.0,
+        movement_penalty: float = 1.0,
+        transport_first: bool = True,
+        transport_second: bool = False,
         field_lrs=None,
         state_adapter: OptimizerStateAdapter | None = None,
         state_specs=None,
@@ -66,6 +69,7 @@ class CSTAdamW(AdamW):
         self.check_finite = check_finite
         self._default_amplitude_decay = amplitude_weight_decay
         self._sites = tuple(m for m in model.modules() if isinstance(m, CSTModule))
+        FourierOptions(movement_penalty, transport_first, transport_second).bind(self)
         self._default_field_lrs = _field_lrs.rates(field_lrs)
         self._field_default_lr = adamw_options.get("lr", 1e-3)
         if self._default_field_lrs and not self._sites:
@@ -296,6 +300,7 @@ class CSTAdamW(AdamW):
     def _manifest(self):
         names = {id(p): name for name, p in self.model.named_parameters()}
         return {
+            **self._fourier_options.metadata(self),
             "version": 3,
             "optimizer_type": f"{type(self).__module__}.{type(self).__qualname__}",
             "vector_keys": self.state_adapter.vector_keys,

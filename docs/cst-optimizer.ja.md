@@ -2,6 +2,48 @@
 
 [English](cst-optimizer.md) | **日本語**
 
+## Split Fourier
+
+`CSTAdam` と `CSTRMSprop` は PyTorch の Adam と RMSprop を包む。
+`step()` はラッパーだけで呼ぶ。`CSTAdamW` は後述のネイティブ実装を使う。
+3 種類とも `params, model=model` を受け取り、既定値は `lr=1e-3`、`eps=1e-8`、
+`movement_penalty=1.0`、`transport_second=False`、`check_finite=False`。
+Adam と AdamW は `betas=(0.9, 0.999)`、
+`transport_first=True` が既定。RMSprop は `alpha=0.99` で、モメンタムと中心化は使わない。
+補正は `kernels.split_fourier()` のテーブルだけに適用する。汎用の `CSTOptimizer` と
+ペア用の `SplitFourierAdam` は従来通りの動作を保つ。
+
+更新前のパラメータで実効重みのヤコビアン J を評価し、JᵀJ の対角成分を D とする。
+Atom 間の交差項は省く。λ を `movement_penalty`、η をグループ学習率とすると、
+各テーブルのタスク更新は以下の要素ごとの除算で決まる。
+
+~~~text
+H = RMS + eps + η λ D
+Adam     のタスク更新 = -η m_hat / H
+RMSprop  のタスク更新 = -η g / H
+~~~
+
+実効重みの変化を一次近似してコストを課す。変化量に上限は設けない。
+λ が正のとき、Adam は前ステップまでのバイアス補正済み RMS を使い、初回だけ現在の
+RMS を使う。λ がゼロのときは現在の RMS を使う。RMSprop は常に現在の未補正の
+二乗移動平均の平方根を使う。通常の PyTorch の更新を再現するには λ をゼロにし、
+モーメントの輸送を切る。AdamW の振幅減衰は既定でゼロ。
+
+フィールド別の学習率でタスク更新の大きさを調整する。AdamW は続いて振幅列だけから
+η × `amplitude_weight_decay` × 更新前の振幅を引く。勾配とモーメントにこの減衰は含めない。
+
+更新後、各 Atom のヤコビアンから T = J_newᵀ (J_old⁺)ᵀ を計算する。
+ρ = √(出力幅 / (3 × Atom 数)) とし、幾何座標間の振幅比を [−2, 2] に制限する。
+|旧振幅| ≤ 10⁻⁴ρ ではこの比をゼロにし、|旧振幅| ≤ 10⁻²ρ では幾何座標から振幅への
+成分をゼロにする。一次の輸送は Tm。任意の二次の輸送は T diag(v) Tᵀ の対角成分
+(T ⊙ T)v を使う。オフでも二乗移動平均は蓄積する。T は一時的に分割して計算する。
+ヤコビアン、輸送行列、旧パラメータはチェックポイントに追加しない。
+
+eps は有限の正値とし、対象の Atom グループでは生の重み減衰をゼロにして、
+AMSGrad なしで最小化する。通常の重み減衰には別グループを使う。復元時には
+正則化の強さと輸送の設定を揃える。勾配がないテーブルは更新しない。
+学習率がゼロでもモーメントとステップ数は更新する。
+
 ## CSTAdamW: 単一のPyTorch lifecycle
 
 `CSTAdamW(params, model=model, ...)`（PyTorch 2.6+）はAdamWを継承し、

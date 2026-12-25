@@ -67,6 +67,31 @@ Q/K を合わせた更新の長さは Adam と同じ計量で Adam の提案に�
 方向指定のない旧チェックポイントは power として扱う。
 [導出と長期比較](docs/research-history/split-fourier-current-20261223.ja.md)を参照。
 
+### モデル全体で使える Split Fourier 用オプティマイザー
+
+正方形・長方形の Split Fourier 層を含むモデルに、以下から 1 つ選んで使う。
+通常のパラメータには対応する PyTorch の更新を適用し、他の CST カーネルには
+既存の座標更新を適用する。Q/K のペア指定は不要。
+
+~~~python
+from torchcst import CSTAdam, CSTAdamW, CSTRMSprop
+
+def make_optimizer(model, kind):
+    opts = dict(model=model, lr=1e-3, movement_penalty=1.0, transport_second=False)
+    if kind == "adam":
+        return CSTAdam(model.parameters(), transport_first=True, **opts)
+    if kind == "adamw":
+        return CSTAdamW(model.parameters(), amplitude_weight_decay=0.01, **opts)
+    if kind == "rmsprop":
+        return CSTRMSprop(model.parameters(), alpha=0.99, **opts)
+    raise ValueError(kind)
+~~~
+
+Adam と AdamW はモメンタムを使い、既定で `transport_first=True`。
+RMSprop は現在の勾配を使う。いずれも二次モーメントを蓄積し、
+既定では輸送しない（`transport_second=False`）。
+[更新式、既定値、チェックポイントの条件](docs/cst-optimizer.ja.md#split-fourier)を参照。
+
 ## 標準 optimizer で学習する
 
 以下は16入力を8出力へ写し、CPU で1回の学習 step を実行する完全な例。
