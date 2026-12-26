@@ -285,7 +285,8 @@ class SplitFourierNufftAlgorithm(Algorithm[SplitFourierNufftRecipe]):
             raise TypeError("expected a SplitFourierNufftRecipe")
         if type(recipe.mode) is not str or recipe.mode not in NUFFT_MODES:
             raise ValueError(
-                f"invalid split_fourier_nufft mode {recipe.mode!r}; expected 'nufft'"
+                f"invalid split_fourier_nufft mode {recipe.mode!r}; "
+                f"expected one of {NUFFT_MODES}"
             )
         if type(recipe.precision) is not str or recipe.precision not in VALID_PRECISIONS:
             raise ValueError(
@@ -294,8 +295,10 @@ class SplitFourierNufftAlgorithm(Algorithm[SplitFourierNufftRecipe]):
             )
         if type(recipe.retain_weight) is not bool:
             raise ValueError("retain_weight must be a bool")
-        if recipe.retain_weight:
+        if recipe.mode == "nufft" and recipe.retain_weight:
             raise ValueError("retain_weight=True is incompatible with mode='nufft'")
+        if recipe.mode == "nufft_weight" and recipe.precision != "fp32_exact":
+            raise ValueError("nufft_weight requires precision='fp32_exact'")
 
     def workspace_bound(
         self, context: LinearContext, recipe: SplitFourierNufftRecipe
@@ -310,6 +313,10 @@ class SplitFourierNufftAlgorithm(Algorithm[SplitFourierNufftRecipe]):
             no, ni = _extract_split_fourier_dims(context.operator)
         except (AttributeError, TypeError, ValueError):
             return None
+        if recipe.mode == "nufft_weight":
+            # The 2-D transform calls a vendor FFT whose workspace depends on its
+            # plan. Only the CUDA implementation can determine it for this device.
+            return None
         return _nufft_scratch_bytes(no, ni, context.m)
 
     def supports(
@@ -320,6 +327,11 @@ class SplitFourierNufftAlgorithm(Algorithm[SplitFourierNufftRecipe]):
         except (TypeError, ValueError) as error:
             return SupportResult((str(error),))
         reasons, dims = _common_supports(context, recipe)
+        if recipe.mode == "nufft_weight" and dims is not None:
+            if any(n < 16 or n % 8 for n in dims):
+                reasons.append("nufft_weight requires both dimensions >= 16 and divisible by 8")
+            if context.workspace_limit_bytes is not None:
+                reasons.append("nufft_weight cannot guarantee a fixed FFT workspace limit")
         if not reasons and dims is not None and context.workspace_limit_bytes is not None:
             bound = self.workspace_bound(context, recipe)
             if bound is not None and bound > context.workspace_limit_bytes:
@@ -339,9 +351,9 @@ class SplitFourierNufftAlgorithm(Algorithm[SplitFourierNufftRecipe]):
             parameters=parameters,
             out_features=operator.out_features,
             in_features=operator.in_features,
-            mode="nufft",
+            mode=recipe.mode,
             precision=recipe.precision,
-            retain_weight=False,
+            retain_weight=recipe.retain_weight,
         )
 
 

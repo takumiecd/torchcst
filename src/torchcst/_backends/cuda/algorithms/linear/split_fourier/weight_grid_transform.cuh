@@ -1,0 +1,149 @@
+#pragma once
+
+#include <ATen/ATen.h>
+#include <ATen/ops/fft_fft2.h>
+#include <ATen/ops/fft_ifft2.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <optional>
+#include <utility>
+
+#include "half_bin_transform.cuh"
+#include "weight_grid_spread.cuh"
+
+namespace torchcst::split_fourier::weight_grid_detail {
+
+// Each band contains n/4 frequencies k. After shifting its center frequency
+// into the atom phase, k-n/8 occupies the central half of the n/2 point FFT.
+// Deconvolve the normalized Kaiser-Bessel window once per retained frequency.
+// Its transform at q/M is W*sinh(t)/(I0(beta)*t), t²=beta²-(pi*W*q/M)².
+// The two axis factors include the net 1/sqrt(no*ni) normalization below.
+__global__ void weight_grid_scales(float* scales, int no, int ni) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= (no / 4) + (ni / 4)) return;
+    const bool out = j < no / 4;
+    const int n = out ? no : ni;
+    const int q = (out ? j : j - no / 4) - n / 8;
+    constexpr double i0_beta_over_width = 81514212.25128923;  // I0(23)/10
+    constexpr double pi_width = 31.4159265358979323846;
+    const double arg = pi_width * q / (n / 2);
+    const double t = sqrt(23.0 * 23.0 - arg * arg);
+    scales[j] = static_cast<float>(i0_beta_over_width * t / (sinh(t) * sqrt(double(n))));
+}
+
+// The two signs of the input frequency store the sums of exp(i*(O+I))
+// and exp(i*(O-I)). Their real/imaginary parts recover the four products
+// of cos/sin. The 1/2 in the product identities cancels sqrt(2)*sqrt(2)
+// from the orthonormal half-bin basis. The adjoint writes each sampled
+// grid entry exactly once, with complex derivatives paired as real vectors.
+template <bool Adjoint>
+__global__ void weight_grid_pairs(
+    const float* __restrict__ scales,
+    float2* __restrict__ spectrum,
+    float2* __restrict__ pairs,
+    int no,
+    int ni) {
+    const int mo = no / 2;
+    const int mi = ni / 2;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= mi) return;
+
+    const int c = i >= ni / 4;
+    const int ki = i - c * (ni / 4);
+    const int qi = ki - ni / 8;
+    const int ip = qi < 0 ? qi + mi : qi;
+    const int im = qi > 0 ? mi - qi : -qi;
+    const float si = scales[no / 4 + ki];
+    const int64_t plane = static_cast<int64_t>(mo) * mi;
+
+    for (int o = blockIdx.y; o < mo; o += gridDim.y) {
+        const int b = o >= no / 4;
+        const int ko = o - b * (no / 4);
+        const int qo = ko - no / 8;
+        const int row = qo < 0 ? qo + mo : qo;
+        const int64_t base = (4 * b + 2 * c) * plane + static_cast<int64_t>(row) * mi;
+        const int64_t top = static_cast<int64_t>(2 * o) * mi + i;
+        const float scale = scales[ko] * si;
+
+        if constexpr (Adjoint) {
+            const float2 cos_row = pairs[top];
+            const float2 sin_row = pairs[top + mi];
+            spectrum[base + ip] = make_float2(
+                (cos_row.x - sin_row.y) * scale, (sin_row.x + cos_row.y) * scale);
+            spectrum[base + plane + im] = make_float2(
+                (cos_row.x + sin_row.y) * scale, (sin_row.x - cos_row.y) * scale);
+        } else {
+            const float2 plus = spectrum[base + ip];
+            const float2 minus = spectrum[base + plane + im];
+            pairs[top] = make_float2(
+                (plus.x + minus.x) * scale, (plus.y - minus.y) * scale);
+            pairs[top + mi] = make_float2(
+                (plus.y + minus.y) * scale, (minus.x - plus.x) * scale);
+        }
+    }
+}
+
+template <bool Adjoint>
+inline void launch_weight_grid_pairs(
+    at::Tensor& spectrum, at::Tensor& packed, int no, int ni, cudaStream_t stream) {
+    constexpr int threads = 128;
+    const int count = no / 4 + ni / 4;
+    auto scales = at::empty({count}, packed.options());
+    weight_grid_scales<<<(count + threads - 1) / threads, threads, 0, stream>>>(
+        scales.data_ptr<float>(), no, ni);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    const dim3 blocks((ni / 2 + threads - 1) / threads, std::min(no / 2, 65535));
+    weight_grid_pairs<Adjoint><<<blocks, threads, 0, stream>>>(
+        scales.data_ptr<float>(),
+        reinterpret_cast<float2*>(spectrum.data_ptr<c10::complex<float>>()),
+        reinterpret_cast<float2*>(packed.data_ptr<float>()), no, ni);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// The caller binds the current device and stream. ATen owns the cuFFT
+// plans and workspace. Neither complex grid survives a weight evaluation.
+inline at::Tensor synthesize_weight(
+    const at::Tensor& p, int no, int ni, cudaStream_t stream) {
+    if (p.size(0) == 0) return at::zeros({no, ni}, p.options());
+    auto grid = at::zeros({8, no / 2, ni / 2}, p.options().dtype(at::kComplexFloat));
+    spread(p, grid, no, ni, stream);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    auto spectrum = at::fft_ifft2(
+        grid, std::nullopt, {-2, -1}, c10::string_view("forward")).contiguous();
+    grid.reset();
+
+    auto packed = at::empty({no, ni}, p.options());
+    launch_weight_grid_pairs<false>(spectrum, packed, no, ni, stream);
+    spectrum.reset();
+
+    auto w = at::empty({no, ni}, p.options());
+    spectral_weight_to_spatial(packed, w, stream);
+    return w;
+}
+
+inline at::Tensor differentiate_weight(
+    const at::Tensor& p, at::Tensor dw, int no, int ni, cudaStream_t stream) {
+    if (p.size(0) == 0) return at::empty_like(p);
+    auto packed = at::empty({no, ni}, p.options());
+    spatial_weight_to_spectral(dw, packed, stream);
+    dw.reset();
+
+    auto spectrum = at::zeros({8, no / 2, ni / 2}, p.options().dtype(at::kComplexFloat));
+    launch_weight_grid_pairs<true>(spectrum, packed, no, ni, stream);
+    packed.reset();
+    // Both transforms are unnormalized, so the negative-sign FFT here is
+    // the real-inner-product adjoint of the positive-sign FFT in forward.
+    auto grid = at::fft_fft2(spectrum, std::nullopt, {-2, -1}).contiguous();
+    spectrum.reset();
+
+    auto grad_p = at::empty_like(p);
+    gather(p, grid, grad_p, no, ni, stream);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return grad_p;
+}
+
+}  // namespace torchcst::split_fourier::weight_grid_detail

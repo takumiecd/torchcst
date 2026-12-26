@@ -10,7 +10,7 @@ EXACT_MODES: tuple[str, ...] = (
     "spatial_direct",
     "matrix_free",
 )
-NUFFT_MODES: tuple[str, ...] = ("nufft",)
+NUFFT_MODES: tuple[str, ...] = ("nufft", "nufft_weight")
 VALID_PRECISIONS: tuple[str, ...] = ("fp32_exact", "tf32", "bf16")
 PRECISION_TO_ENUM: dict[str, int] = {
     "fp32_exact": 0,
@@ -32,7 +32,7 @@ class SplitFourierCudaRecipe:
 class SplitFourierNufftRecipe:
     """Validated launch settings for approximate NUFFT Split Fourier CUDA execution."""
 
-    mode: str = "nufft"
+    mode: str = "nufft"  # "nufft" (per input row) or "nufft_weight" (2-D synthesis)
     precision: str = "fp32_exact"  # "fp32_exact", "tf32", "bf16"
     retain_weight: bool = False
 

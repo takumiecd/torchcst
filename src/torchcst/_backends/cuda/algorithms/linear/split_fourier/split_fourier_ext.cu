@@ -25,8 +25,11 @@
 #include "spatial_direct.cuh"
 #include "matrix_free.cuh"
 #include "nufft_large_n.cuh"
+#include "weight_grid_transform.cuh"
 
 namespace {
+
+namespace weight_grid = torchcst::split_fourier::weight_grid_detail;
 
 using torchcst::split_fourier::PrecisionMode;
 using torchcst::split_fourier::cublas_gemm_ex_raw;
@@ -763,6 +766,76 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> spectral_weight
     return std::make_tuple(std::move(dx_opt), std::move(dp_opt));
 }
 
+// The large-Atom NUFFT route evaluates the two-dimensional Fourier series
+// once per weight matrix. It shares the full-precision GEMM with the exact
+// spectral route and keeps only the optional spatial weight for backward.
+inline void check_nufft_weight(
+    const at::Tensor& x, const at::Tensor& p, int no, int ni, int prec_mode) {
+    TORCH_CHECK(no >= 16 && ni >= 16 && no % 8 == 0 && ni % 8 == 0,
+                "nufft_weight requires dimensions >= 16 divisible by 8");
+    check_params(p);
+    check_input_matrix(x, p, ni, "x");
+    TORCH_CHECK(parse_precision(prec_mode) == PrecisionMode::FP32_EXACT &&
+                    x.scalar_type() == at::kFloat,
+                "nufft_weight requires float32 inputs and FP32 precision");
+    TORCH_CHECK(p.size(0) <= 2147483647 && x.size(0) <= 2147483647,
+                "nufft_weight requires Atom and batch counts that fit int32");
+}
+
+std::tuple<at::Tensor, std::optional<at::Tensor>> nufft_weight_linear_fwd(
+    const at::Tensor& x,
+    const at::Tensor& p,
+    int no,
+    int ni,
+    int prec_mode,
+    bool return_weight
+) {
+    check_nufft_weight(x, p, no, ni, prec_mode);
+    c10::cuda::CUDAGuard device_guard(p.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    auto w = weight_grid::synthesize_weight(p, no, ni, stream);
+    auto y = guarded_mm(x, w.t(), PrecisionMode::FP32_EXACT, at::kFloat);
+    std::optional<at::Tensor> saved;
+    if (return_weight) saved = std::move(w);
+    return std::make_tuple(std::move(y), std::move(saved));
+}
+
+std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_weight_linear_bwd(
+    const at::Tensor& x,
+    const at::Tensor& dy,
+    const at::Tensor& p,
+    int no,
+    int ni,
+    bool compute_dx,
+    bool compute_dp,
+    int prec_mode,
+    std::optional<at::Tensor> optional_w
+) {
+    check_nufft_weight(x, p, no, ni, prec_mode);
+    check_input_matrix(dy, p, no, "dy");
+    TORCH_CHECK(dy.size(0) == x.size(0) && dy.scalar_type() == x.scalar_type(),
+                "dy batch and dtype must match x");
+    if (optional_w) {
+        const auto& w = *optional_w;
+        TORCH_CHECK(w.device() == p.device() && w.scalar_type() == at::kFloat &&
+                        w.is_contiguous() && w.dim() == 2 && w.size(0) == no && w.size(1) == ni,
+                    "optional_w must be a contiguous float32 CUDA tensor [no, ni] on p.device");
+    }
+    c10::cuda::CUDAGuard device_guard(p.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    std::optional<at::Tensor> dx;
+    std::optional<at::Tensor> dp;
+    if (compute_dx) {
+        auto w = optional_w ? *optional_w : weight_grid::synthesize_weight(p, no, ni, stream);
+        dx = guarded_mm(dy, w, PrecisionMode::FP32_EXACT, at::kFloat);
+    }
+    if (compute_dp) {
+        auto dw = guarded_mm(dy.t(), x, PrecisionMode::FP32_EXACT, at::kFloat);
+        dp = weight_grid::differentiate_weight(p, std::move(dw), no, ni, stream);
+    }
+    return std::make_tuple(std::move(dx), std::move(dp));
+}
+
 // -----------------------------------------------------------------------------
 // 2. Spatial-Direct Path (v4: Zero-Fill & Direct BF16 Output Wiring)
 // -----------------------------------------------------------------------------
@@ -1378,6 +1451,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("compute_dp"),
         py::arg("prec_mode"),
         py::arg("optional_w") = std::nullopt
+    );
+
+    m.def(
+        "nufft_weight_linear_fwd",
+        &nufft_weight_linear_fwd,
+        py::arg("x"), py::arg("p"), py::arg("no"), py::arg("ni"),
+        py::arg("prec_mode"), py::arg("return_weight") = false
+    );
+    m.def(
+        "nufft_weight_linear_bwd",
+        &nufft_weight_linear_bwd,
+        py::arg("x"), py::arg("dy"), py::arg("p"), py::arg("no"), py::arg("ni"),
+        py::arg("compute_dx"), py::arg("compute_dp"),
+        py::arg("prec_mode"), py::arg("optional_w") = std::nullopt
     );
 
     m.def(

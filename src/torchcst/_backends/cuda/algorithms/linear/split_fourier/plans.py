@@ -5,6 +5,7 @@ from torchcst._builtin_callbacks import seal_functions as _seal_functions
 
 from .recipe import (
     EXACT_MODES,
+    NUFFT_MODES,
     VALID_PRECISIONS,
     SplitFourierCudaRecipe,
     SplitFourierNufftRecipe,
@@ -89,6 +90,18 @@ SPLIT_FOURIER_CUDA_NUFFT_BF16 = ExecutionPlan(
     "v1",
     SplitFourierNufftRecipe(mode="nufft", precision="bf16"),
 )
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_FP32 = ExecutionPlan(
+    "cuda_split_fourier_nufft",
+    "v1",
+    SplitFourierNufftRecipe(mode="nufft_weight", precision="fp32_exact"),
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_FP32 = ExecutionPlan(
+    "cuda_split_fourier_nufft",
+    "v1",
+    SplitFourierNufftRecipe(
+        mode="nufft_weight", precision="fp32_exact", retain_weight=True
+    ),
+)
 
 
 def split_fourier_cuda_selector(
@@ -103,12 +116,12 @@ def split_fourier_cuda_selector(
         raise ValueError(
             f"invalid precision {precision!r}; expected one of {VALID_PRECISIONS}"
         )
-    if mode == "nufft":
+    if mode in NUFFT_MODES:
         plan = ExecutionPlan(
             "cuda_split_fourier_nufft",
             "v1",
             SplitFourierNufftRecipe(
-                mode="nufft", precision=precision, retain_weight=retain_weight
+                mode=mode, precision=precision, retain_weight=retain_weight
             ),
         )
     elif mode in EXACT_MODES:
@@ -121,7 +134,7 @@ def split_fourier_cuda_selector(
         )
     else:
         raise ValueError(
-            f"invalid mode {mode!r}; expected one of {(*EXACT_MODES, 'nufft')}"
+            f"invalid mode {mode!r}; expected one of {(*EXACT_MODES, *NUFFT_MODES)}"
         )
 
     from torchcst._backends.catalog import get_registry
