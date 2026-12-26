@@ -31,6 +31,13 @@ BF16_PLANS = (
 )
 
 
+def test_compact_window_reproduces_cuda_table_and_endpoint_response():
+    from benchmarks.cuda.linear.fit_split_fourier_window import check
+
+    value, derivative = check()
+    assert value < 1e-5 and derivative < 2e-5
+
+
 def _speed(n):
     return math.pi * math.sqrt((1 - n**-2) / 3)
 
