@@ -1,0 +1,195 @@
+"""Independent Split Fourier FFN oracle, benchmark routing and CUDA coverage."""
+
+import math
+
+import pytest
+import torch
+
+from benchmarks.cuda.linear import split_fourier_bench as bench
+from torchcst import CSTLinear, FixedSelector, chart_presets, kernels
+from torchcst._backends.catalog import REGISTRY
+from torchcst._backends.cuda.algorithms.linear.split_fourier import (
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_FP32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_FP32,
+)
+
+PLANS = (
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_FP32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_FP32,
+)
+
+
+def _speed(n):
+    return math.pi * math.sqrt((1 - n**-2) / 3)
+
+
+def test_chunked_oracle_matches_direct_cosine_sum_and_all_gradients():
+    g = torch.Generator().manual_seed(7289)
+    no, ni = 24, 40
+    p = torch.randn(17, 5, generator=g, dtype=torch.float64)
+    p[0].zero_()
+    p[1, 1] = (no + 4) * _speed(no)
+    p[2, 3] = (1 - ni) * _speed(ni)
+    p[3, 1] = 1000.5 * _speed(no)
+    x = torch.randn(9, ni, generator=g)
+    direct = bench._reference_linear_fp64(x, p, no, ni)
+    tiled = bench._reference_linear_fp64(x, p, no, ni, chunk=3)
+    for actual, expected in zip(tiled, direct, strict=True):
+        assert not actual.requires_grad
+        torch.testing.assert_close(actual, expected, atol=1e-10, rtol=1e-10)
+
+
+def test_ffn_oracle_does_not_mask_a_bad_coordinate():
+    dp = torch.ones(32, 5)
+    dp[:, 0] *= 1e6
+    broken = dp.clone()
+    broken[:, 4] *= -1
+    errors = (0, 0, bench._rel_l2(broken, dp))
+    assert errors[-1] < 1e-4
+    with pytest.raises(ValueError, match="columns"):
+        bench._check_ffn_errors(errors, broken, dp)
+
+
+def test_full_token_ffns_are_opt_in_and_use_no_decay_arm_pairs():
+    assert not any(ffn for ffn, _, _ in bench._moment_cases(set(), set()))
+    labels = {"ffn_2048x512_112d", "ffn_1024x4096_112d"}
+    cases = list(bench._moment_cases(labels, set()))
+    assert len(cases) == 20
+    assert {shape for _, shape, _ in cases} == {
+        (2048, 512, 57344, 1536),
+        (1024, 4096, 114688, 1536),
+    }
+    for ffn, _, (name, backend, opt, graph) in cases:
+        assert ffn
+        assert name.endswith("_graph" if graph else "_eager")
+        assert opt == ("adam" if backend == "dense" else "cst_adam")
+        plan = bench._select_moment_linear_plan(backend)
+        if "nufft_weight" in backend:
+            assert plan == PLANS[int("_retain" in backend)]
+    small = list(bench._moment_cases({"ffn_512x2048_4096"}, {"dense_adam_eager"}))
+    assert len(small) == 1 and small[0][1] == (512, 2048, 4096, 1536)
+    with pytest.raises(ValueError, match="unknown"):
+        bench._select_moment_linear_plan("typo")
+
+
+def test_ffn_uses_mode_matched_dense_reference_only():
+    def row(name, ms):
+        return bench.BenchRow(
+            "moment_opt", 512, 1536, 57344, name, in_width=2048, ms=ms
+        )
+
+    graph = row("cuda_nufft_weight_fp32_cst_adam_graph", 4)
+    eager = row("cuda_nufft_weight_fp32_cst_adam_eager", 10)
+    rows = [row("dense_adam_graph", 2), graph, eager]
+    bench._attach_speedups(rows)
+    assert graph.speedup_vs_dense == 0.5
+    assert eager.speedup_vs_dense is None
+    bench._attach_speedups([*rows, row("dense_adam_eager", 3)])
+    assert eager.speedup_vs_dense == 0.3
+
+
+@pytest.fixture
+def cuda_ampere():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 0):
+        pytest.skip("requires CUDA compute capability >= 8.0")
+    previous = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous
+
+
+def _layer(plan, no, ni, atoms):
+    return CSTLinear(
+        chart_presets.regular_grid(no),
+        chart_presets.regular_grid(ni),
+        atoms=atoms,
+        kernel=kernels.split_fourier(),
+        selector=FixedSelector(plan, registry=REGISTRY),
+        dtype=torch.float32,
+        device="cuda",
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("plan", PLANS, ids=("reconstruct", "retain"))
+class TestNufftWeight:
+    def test_integer_one_hot(self, cuda_ampere, plan):
+        no, ni = 16, 64
+        layer = _layer(plan, no, ni, 1)
+        with torch.no_grad():
+            layer.atoms.p.copy_(
+                torch.tensor(
+                    [[1.25, 3 * _speed(no), 0, 9 * _speed(ni), 0]], device="cuda"
+                )
+            )
+            w = layer(torch.eye(ni, device="cuda")).T
+        expected = torch.zeros_like(w)
+        expected[3, 9] = 1.25
+        torch.testing.assert_close(w, expected, atol=1e-5, rtol=1e-5)
+
+    @pytest.mark.parametrize(
+        "no,ni,req_x,req_p",
+        [
+            (24, 40, True, True),
+            (64, 16, True, False),
+            (16, 64, False, True),
+            (16, 16, False, False),
+        ],
+    )
+    def test_projection_and_optional_gradients(
+        self, cuda_ampere, plan, no, ni, req_x, req_p
+    ):
+        torch.manual_seed(852)
+        atoms = 37
+        layer = _layer(plan, no, ni, atoms)
+        p = layer.atoms.p.requires_grad_(req_p)
+        with torch.no_grad():
+            p.normal_()
+            p[0, 0] = 0
+            p[1, 1] = (no + 3) * _speed(no)
+            p[1, 3] = -ni * _speed(ni)
+            p[2, 1] = -5000
+            p[2, 3] = 5000
+            p[3, 2] = math.pi / 4
+            p[3, 4] = -math.pi / 4
+        x = torch.randn(11, ni, device="cuda", requires_grad=req_x)
+        y64, dx64, dp64, dy = bench._reference_linear_fp64(x, p, no, ni)
+        saved = []
+
+        def pack(tensor):
+            saved.append(tuple(tensor.shape))
+            return tensor
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+            y = layer(x)
+        assert bench._rel_l2(y, y64) <= 1e-4
+        assert y.requires_grad == (req_x or req_p)
+        if req_x:
+            assert ((no, ni) in saved) == plan.recipe.retain_weight
+        if req_x or req_p:
+            y.backward(dy)
+        if req_x:
+            assert bench._rel_l2(x.grad, dx64) <= 1e-4
+        else:
+            assert x.grad is None
+        if req_p:
+            for k in range(5):
+                assert bench._rel_l2(p.grad[:, k], dp64[:, k]) <= 2e-4
+            assert torch.count_nonzero(p.grad[0, 1:]) == 0
+            assert p.grad[0, 0].abs() > 0
+        else:
+            assert p.grad is None
+
+    def test_four_step_cst_adam_graph_replay(self, cuda_ampere, plan):
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        backend = (
+            "cuda_nufft_weight_retain_fp32"
+            if plan.recipe.retain_weight
+            else "cuda_nufft_weight_fp32"
+        )
+        with torch.cuda.stream(stream):
+            assert bench._check_ffn_replay(64, 16, 101, 32, backend, "cst_adam", stream)
+        stream.synchronize()

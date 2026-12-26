@@ -17,6 +17,8 @@ Suite 3 (moment_opt):
     rectangular, and wide NUFFT scales comparing Dense AdamW, Torch Split Fourier +
     CSTAdam (eager baseline), and CUDA Split Fourier (Spectral-Weight + NUFFT W=8/W=4)
     + fused CSTAdam/CSTAdamW/CSTRMSprop in eager and capturable=True CUDA Graph modes.
+    Opt into full-token FFNs with --moment-shapes ffn_2048x512_112d,ffn_512x2048_112d.
+    These shapes compare FP32 Adam and CSTAdam without weight decay, in both modes.
 
 Suite 4 (multilayer):
     12-layer Transformer multi-table benchmark (24 tables = Q/K, 48 tables = Q/K/V/O,
@@ -111,42 +113,56 @@ def _oracle_direct_fp64(z: torch.Tensor, n: int) -> torch.Tensor:
     return (coef.unsqueeze(1) * phase.cos()).mean(-1)
 
 
+def _oracle_sinc_fp64(z: torch.Tensor, n: int) -> torch.Tensor:
+    """Sum both odd-cosine bands analytically, independently of FFT execution."""
+    sites = torch.arange(n, device=z.device, dtype=torch.float64)
+    speed = math.pi * math.sqrt((1 - n**-2) / 3)
+    distance = z[:, :1] / speed - sites
+    # Odd modes are antiperiodic after one grid length. Reduce before dividing
+    # so sinc(d/n) stays at least 2/pi even at integer centers and wrap points.
+    turns = (distance / n).round()
+    d = distance - n * turns
+    sign = 1 - 2 * turns.remainder(2)
+    angle = z[:, 1:]
+    # 2/n times the sum of the first m odd cosines at phase pi*d/n is
+    # sin(2*m*pi*d/n) / (n*sin(pi*d/n)). Use m=n/2 and m=n/4.
+    return sign * (
+        (angle.cos() - angle.sin()) * torch.sinc(d) + angle.sin() * torch.sinc(d / 2)
+    ) / torch.sinc(d / n)
+
+
 def _reference_linear_fp64(
-    x: torch.Tensor, p: torch.Tensor, no: int, ni: int | None = None
+    x: torch.Tensor, p: torch.Tensor, no: int, ni: int | None = None, *, chunk: int | None = None
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute FP64 reference (Y, dX, dP) without materializing [A, no, ni]."""
+    """Compute Y and its VJP with only one atom chunk's autograd graph live."""
     ni = no if ni is None else ni
     x64 = x.detach().to(torch.float64).requires_grad_(True)
-    p64 = p.detach().to(torch.float64).requires_grad_(True)
     max_dim = max(no, ni)
-    direct_elems = int(p64.shape[0]) * max_dim * (max_dim // 2)
-    if max_dim <= 256 and direct_elems <= 16_000_000:
-        out_f = _oracle_direct_fp64(p64[:, 1:3], no)
-        inp_f = _oracle_direct_fp64(p64[:, 3:5], ni)
-        y64 = ((x64 @ inp_f.T) * p64[:, 0]) @ out_f
-        p_grad_target = p64
-    else:
-        # Chunked exact FP64 reference to avoid multi-GiB allocator spikes on 8 GB GPUs.
-        from torchcst._backends.torch.kernels.split_fourier import _axes
-        from torchcst.charts import compile_chart
-
-        co = compile_chart(chart_presets.regular_grid(no), device=x.device, dtype=torch.float64)
-        ci = compile_chart(chart_presets.regular_grid(ni), device=x.device, dtype=torch.float64)
-        chunk = max(256, min(p64.shape[0], (8 * 1024 * 1024) // max_dim))
-        y64 = torch.zeros(x64.shape[0], no, device=x.device, dtype=torch.float64)
-        for a0 in range(0, p64.shape[0], chunk):
-            pc = p64[a0 : a0 + chunk]
-            out_c, inp_c = _axes(co, ci, pc)
-            y64 = y64 + ((x64 @ inp_c.T) * pc[:, 0]) @ out_c
-        p_grad_target = p64
+    direct_elems = int(p.shape[0]) * max_dim * (max_dim // 2)
+    direct = chunk is None and max_dim <= 256 and direct_elems <= 16_000_000
+    axis = _oracle_direct_fp64 if direct else _oracle_sinc_fp64
+    if chunk is None:
+        chunk = p.shape[0] if direct else max(1, 2**21 // max_dim)
+    y64 = x64.new_zeros((x64.shape[0], no))
+    dx64 = torch.zeros_like(x64)
+    dp64 = torch.empty_like(p, dtype=torch.float64)
     torch.manual_seed(911 + no * 7 + ni)
     dy = torch.randn_like(y64, dtype=torch.float32)
-    dx64, dp64 = torch.autograd.grad(y64, (x64, p_grad_target), dy.to(torch.float64))
-    return y64.detach(), dx64.detach(), dp64.detach(), dy
+    dy64 = dy.double()
+    for a in range(0, p.shape[0], chunk):
+        pc = p[a : a + chunk].detach().double().requires_grad_(True)
+        out = axis(pc[:, 1:3], no)
+        inp = axis(pc[:, 3:5], ni)
+        part = ((x64 @ inp.T) * pc[:, 0]) @ out
+        dx, dp = torch.autograd.grad(part, (x64, pc), dy64)
+        y64.add_(part.detach())
+        dx64.add_(dx)
+        dp64[a : a + chunk].copy_(dp)
+    return y64, dx64, dp64, dy
 
 
 def _check_linear_correctness(
-    no: int, batch: int, atoms: int, plan, ni: int | None = None
+    no: int, batch: int, atoms: int, plan, ni: int | None = None, *, check_ffn: bool = False
 ) -> tuple[float, float, float]:
     """Check one Split Fourier CUDA/Torch linear plan against FP64 reference."""
     ni = no if ni is None else ni
@@ -165,14 +181,28 @@ def _check_linear_correctness(
     torch.manual_seed(427 + no * 3 + ni)
     chk_batch = min(batch, 16 if max(no, ni) >= 4096 else 64)
     x = torch.randn(chk_batch, ni, device="cuda", dtype=torch.float32, requires_grad=True)
+    if check_ffn:
+        # Include fractional centers and angles as well as some original grid sites.
+        with torch.no_grad():
+            layer.atoms.p[::2, 1:].add_(0.3 * torch.randn_like(layer.atoms.p[::2, 1:]))
+            layer.atoms.p[::17, 0] = 0
     y64, dx64, dp64, dy = _reference_linear_fp64(x, layer.atoms.p, no, ni)
     y = layer(x)
     dx, dp = torch.autograd.grad(y, (x, layer.atoms.p), dy)
     res = (_rel_l2(y, y64), _rel_l2(dx, dx64), _rel_l2(dp, dp64))
+    if check_ffn:
+        _check_ffn_errors(res, dp, dp64)
     del layer, x, y64, dx64, dp64, dy, y, dx, dp
     gc.collect()
     torch.cuda.empty_cache()
     return res
+
+
+def _check_ffn_errors(errors, dp, dp64):
+    # Keep the published aggregate metric and guard each coordinate separately.
+    columns = tuple(_rel_l2(dp[:, j], dp64[:, j]) for j in range(5))
+    if not (all(v <= 1e-4 for v in errors[:2]) and all(v <= 2e-4 for v in columns)):
+        raise ValueError(f"FFN oracle failed: (Y, dX, dP)={errors}, columns={columns}")
 
 
 def _read_state(model, opt):
@@ -517,6 +547,32 @@ MOMENT_OPT_SHAPES: tuple[tuple[str, int, int, int, int], ...] = (
     ("wide_8192", 8192, 8192, 65536, 64),
 )
 
+# Large-Atom runs are opt-in. The label gives output × input and a count per
+# projection: 4096 is absolute, while e.g. 112d denotes 112 * min(no, ni).
+FFN_SHAPES = tuple(
+    (f"ffn_{no}x{ni}_{suffix}", no, ni, atoms, 24 * 64)
+    for d in (256, 512, 1024)
+    for no, ni in ((4 * d, d), (d, 4 * d))
+    for suffix, atoms in (
+        ("4096", 4096),
+        ("28d", 28 * d),
+        ("56d", 56 * d),
+        ("90d", 90 * d),
+        ("112d", 112 * d),
+    )
+)
+FFN_ARMS = tuple(
+    (f"{backend}_{optimizer}_{mode}", backend, optimizer, mode == "graph", "all")
+    for backend, optimizer in (
+        ("dense", "adam"),
+        ("cuda_sw_fp32", "cst_adam"),
+        ("cuda_nufft_fp32", "cst_adam"),
+        ("cuda_nufft_weight_fp32", "cst_adam"),
+        ("cuda_nufft_weight_retain_fp32", "cst_adam"),
+    )
+    for mode in ("eager", "graph")
+)
+
 # (arm_name, backend_kind, opt_kind, use_graph, scope)
 # scope: "all", "non_wide", "mlp_only", "wide_only", "wide_4096"
 MOMENT_OPT_ARMS: tuple[tuple[str, str, str, bool, str], ...] = (
@@ -552,6 +608,22 @@ def _moment_arm_enabled_for_shape(scope: str, label: str, no: int, ni: int) -> b
     return True
 
 
+def _moment_cases(shape_filter: set[str], arm_filter: set[str]):
+    """Keep the default Suite 3 unchanged unless a full-token FFN was requested."""
+    for ffn, shapes, arms in (
+        (False, MOMENT_OPT_SHAPES, MOMENT_OPT_ARMS),
+        (True, FFN_SHAPES, FFN_ARMS),
+    ):
+        for label, no, ni, atoms, batch in shapes:
+            if (shape_filter or ffn) and label not in shape_filter:
+                continue
+            for arm_name, backend, optimizer, graph, scope in arms:
+                if arm_filter and arm_name not in arm_filter:
+                    continue
+                if _moment_arm_enabled_for_shape(scope, label, no, ni):
+                    yield ffn, (no, ni, atoms, batch), (arm_name, backend, optimizer, graph)
+
+
 def _select_moment_linear_plan(backend_kind: str):
     if backend_kind == "dense":
         return None
@@ -559,11 +631,22 @@ def _select_moment_linear_plan(backend_kind: str):
         return TORCH_FACTORED_LINEAR
     if backend_kind == "cuda_nufft_fp32":
         return SPLIT_FOURIER_CUDA_NUFFT_FP32
+    if backend_kind in ("cuda_nufft_weight_fp32", "cuda_nufft_weight_retain_fp32"):
+        from torchcst._backends.cuda.algorithms.linear.split_fourier import (
+            SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_FP32,
+            SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_FP32,
+        )
+
+        if backend_kind == "cuda_nufft_weight_retain_fp32":
+            return SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_FP32
+        return SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_FP32
     if backend_kind == "cuda_nufft_bf16":
         return SPLIT_FOURIER_CUDA_NUFFT_BF16
     if backend_kind == "cuda_sw_bf16":
         return SPLIT_FOURIER_CUDA_SPECTRAL_WEIGHT_BF16
-    return SPLIT_FOURIER_CUDA_SPECTRAL_WEIGHT_FP32
+    if backend_kind == "cuda_sw_fp32":
+        return SPLIT_FOURIER_CUDA_SPECTRAL_WEIGHT_FP32
+    raise ValueError(f"unknown moment_opt backend: {backend_kind}")
 
 
 def _build_moment_opt_arm(
@@ -584,7 +667,11 @@ def _build_moment_opt_arm(
             device="cuda",
         )
 
-    if opt_kind == "adamw":
+    if opt_kind == "adam":
+        opt = torch.optim.Adam(
+            layer.parameters(), lr=1e-3, weight_decay=0.0, capturable=use_graph, fused=True
+        )
+    elif opt_kind == "adamw":
         opt = torch.optim.AdamW(
             layer.parameters(),
             lr=1e-3,
@@ -637,6 +724,55 @@ def _build_moment_opt_arm(
     return layer, opt, plan
 
 
+def _moment_update(layer, opt, no: int, ni: int, batch: int):
+    torch.manual_seed(427 + no * 7 + ni + batch)
+    x = torch.randn(batch, ni, device="cuda", requires_grad=True)
+    target = torch.randn(batch, no, device="cuda")
+
+    def update():
+        opt.zero_grad(set_to_none=True)
+        x.grad = None
+        loss = F.mse_loss(layer(x), target)
+        loss.backward()
+        opt.step()
+        return loss
+
+    return x, update
+
+
+def _check_ffn_replay(no, ni, atoms, batch, backend_kind, opt_kind, stream):
+    """Compare four captured updates with four eager ones from the same state."""
+    layer, opt, _ = _build_moment_opt_arm(no, ni, atoms, backend_kind, opt_kind, True)
+    x, update = _moment_update(layer, opt, no, ni, batch)
+    for _ in range(3):
+        update()
+    before = _read_state(layer, opt)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        loss = update()
+    for _ in range(4):
+        graph.replay()
+
+    def state(value):
+        return _read_state(layer, opt) + [
+            *(p.grad.detach().clone() for p in layer.parameters()),
+            x.grad.detach().clone(),
+            value.detach().clone(),
+        ]
+
+    actual = state(loss)
+    with torch.no_grad():
+        live = [v for p in layer.parameters() for v in (p, *opt.state[p].values())]
+        for dst, src in zip(live, before, strict=True):
+            dst.copy_(src)
+    for _ in range(4):
+        eager = update()
+    return all(
+        a.isfinite().all() and torch.allclose(a, b, rtol=1e-4, atol=1e-4)
+        for a, b in zip(actual, state(eager), strict=True)
+    )
+
+
 def _run_moment_opt_arm(
     no: int,
     ni: int,
@@ -651,6 +787,8 @@ def _run_moment_opt_arm(
     steps: int,
     check_correctness: bool,
     stream: torch.cuda.Stream,
+    ffn: bool = False,
+    check_graph: bool = True,
 ) -> BenchRow:
     is_wide = max(no, ni) >= 4096
     row = BenchRow(
@@ -663,19 +801,26 @@ def _run_moment_opt_arm(
     )
     try:
         plan_for_chk = _select_moment_linear_plan(backend_kind)
-        if check_correctness and plan_for_chk is not None and arm_name in (
+        check_arm = ffn or arm_name in (
             "torch_split_cst_adam_eager",
             "cuda_sw_fp32_cst_adam_eager",
             "cuda_sw_bf16_cst_adamw_graph",
             "cuda_nufft_fp32_cst_adam_graph",
             "cuda_nufft_bf16_cst_adamw_graph",
-        ):
+        )
+        if check_correctness and plan_for_chk is not None and check_arm:
             ey, edx, edp = _check_linear_correctness(
-                no, min(batch, 64), atoms, plan_for_chk, ni=ni
+                no, min(batch, 64), atoms, plan_for_chk, ni=ni, check_ffn=ffn
             )
             row.max_rel_l2_y, row.max_rel_l2_dx, row.max_rel_l2_dp = ey, edx, edp
 
         with torch.cuda.stream(stream):
+            if ffn and check_graph and use_graph:
+                row.graph_parity_ok = _check_ffn_replay(
+                    no, ni, atoms, batch, backend_kind, opt_kind, stream
+                )
+                if not row.graph_parity_ok:
+                    raise ValueError("FFN CUDA Graph replay differs from eager")
             gc.collect()
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats()
@@ -683,25 +828,15 @@ def _run_moment_opt_arm(
             layer, opt, _ = _build_moment_opt_arm(
                 no, ni, atoms, backend_kind, opt_kind, use_graph
             )
-            torch.manual_seed(427 + no * 7 + ni + batch)
-            x = torch.randn(batch, ni, device="cuda", requires_grad=True)
-            target = torch.randn(batch, no, device="cuda")
-
-            def update():
-                opt.zero_grad(set_to_none=True)
-                x.grad = None
-                out = layer(x)
-                loss = F.mse_loss(out, target)
-                loss.backward()
-                opt.step()
-                return loss
+            _, update = _moment_update(layer, opt, no, ni, batch)
 
             eager_warmup = 3 if is_wide else 5
             for _ in range(eager_warmup):
                 loss = update()
 
-            eff_warmup = min(warmup, 3) if (is_wide and not use_graph) else warmup
-            eff_steps = min(steps, 20) if (is_wide and not use_graph) else steps
+            trim = is_wide and not use_graph and not ffn
+            eff_warmup = min(warmup, 3) if trim else warmup
+            eff_steps = min(steps, 20) if trim else steps
 
             if use_graph:
                 graph = torch.cuda.CUDAGraph()
@@ -942,6 +1077,14 @@ def _attach_speedups(rows: list[BenchRow]) -> None:
         grouped.setdefault(key, []).append(row)
     for group in grouped.values():
         suite = group[0].suite
+        if suite == "moment_opt" and any(r.arm.startswith("dense_adam_") for r in group):
+            # Eager and graph FFN rows each use their own no-decay Dense reference.
+            dense = {r.arm: r.ms for r in group if r.status == "ok" and r.ms}
+            for row in group:
+                ref = dense.get("dense_adam_" + row.arm.rsplit("_", 1)[-1])
+                if ref and row.status == "ok" and row.ms:
+                    row.speedup_vs_dense = ref / row.ms
+            continue
         if suite == "multilayer":
             dense_opt_ms = next(
                 (r.ms for r in group if r.arm == "dense_adamw_opt_only_graph" and r.ms is not None),
@@ -1075,7 +1218,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Optional comma-separated Suite 3/4 shape labels to run "
             f"(default all Suite 3: {','.join(s[0] for s in MOMENT_OPT_SHAPES)}; "
-            f"also supports {','.join(s[0] for s in MULTILAYER_CONFIGS)})."
+            f"also supports {','.join(s[0] for s in MULTILAYER_CONFIGS)}). "
+            "Opt-in moment_opt FFNs use ffn_<out>x<in>_<count>, e.g. ffn_2048x512_112d. "
+            "Use 4:1 or 1:4 with D=256/512/1024, count=4096/28d/56d/90d/112d, batch=1536."
         ),
     )
     parser.add_argument(
@@ -1097,7 +1242,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--skip-graph-check",
         action="store_true",
-        help="Skip 4-step CUDA Graph vs eager parity check in Suite 1.",
+        help="Skip 4-step CUDA Graph vs eager parity check for Q/K and full-token FFNs.",
     )
     parser.add_argument("--output-json", type=Path, default=None, help="Write full JSON results.")
     parser.add_argument("--output-md", type=Path, default=None, help="Write Markdown table report.")
@@ -1176,29 +1321,18 @@ def main(argv: list[str] | None = None) -> int:
                     rows.append(row)
 
     if args.suite in ("all", "moment_opt"):
-        for label, no, ni, atoms, batch in MOMENT_OPT_SHAPES:
-            if shape_filter and label not in shape_filter:
-                continue
-            for arm_name, backend_kind, opt_kind, use_graph, scope in MOMENT_OPT_ARMS:
-                if not _moment_arm_enabled_for_shape(scope, label, no, ni):
-                    continue
-                if arm_filter and arm_name not in arm_filter:
-                    continue
-                row = _run_moment_opt_arm(
-                    no,
-                    ni,
-                    atoms,
-                    batch,
-                    arm_name,
-                    backend_kind,
-                    opt_kind,
-                    use_graph,
-                    warmup=args.warmup,
-                    steps=args.steps,
-                    check_correctness=not args.skip_correctness,
-                    stream=stream,
-                )
-                rows.append(row)
+        for ffn, shape, arm in _moment_cases(shape_filter, arm_filter):
+            row = _run_moment_opt_arm(
+                *shape,
+                *arm,
+                warmup=args.warmup,
+                steps=args.steps,
+                check_correctness=not args.skip_correctness,
+                stream=stream,
+                ffn=ffn,
+                check_graph=not args.skip_graph_check,
+            )
+            rows.append(row)
 
     multilayer_requested = args.suite in ("all", "multilayer") or bool(
         shape_filter.intersection({cfg[0] for cfg in MULTILAYER_CONFIGS})
