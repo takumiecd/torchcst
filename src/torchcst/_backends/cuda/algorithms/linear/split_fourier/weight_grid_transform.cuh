@@ -107,8 +107,9 @@ inline void launch_weight_grid_pairs(
 // The caller binds the current device and stream. ATen owns the cuFFT
 // plans and workspace. Neither complex grid survives a weight evaluation.
 inline at::Tensor synthesize_weight(
-    const at::Tensor& p, int no, int ni, cudaStream_t stream) {
-    if (p.size(0) == 0) return at::zeros({no, ni}, p.options());
+    const at::Tensor& p, int no, int ni, cudaStream_t stream, c10::ScalarType weight_dtype) {
+    const auto weight_options = p.options().dtype(weight_dtype);
+    if (p.size(0) == 0) return at::zeros({no, ni}, weight_options);
     auto grid = at::empty({8, no / 2, ni / 2}, p.options().dtype(at::kComplexFloat));
     spread_tiled8(p, grid, no, ni, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -120,7 +121,9 @@ inline at::Tensor synthesize_weight(
     launch_weight_grid_pairs<false>(spectrum, packed, no, ni, stream);
     spectrum.reset();
 
-    auto w = at::empty({no, ni}, p.options());
+    // Only the final column store rounds to the GEMM operand type. Both
+    // half-bin transforms and the preceding grid synthesis compute in FP32.
+    auto w = at::empty({no, ni}, weight_options);
     spectral_weight_to_spatial(packed, w, stream);
     return w;
 }

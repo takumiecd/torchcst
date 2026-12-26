@@ -95,12 +95,32 @@ SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_FP32 = ExecutionPlan(
     "v1",
     SplitFourierNufftRecipe(mode="nufft_weight", precision="fp32_exact"),
 )
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_TF32 = ExecutionPlan(
+    "cuda_split_fourier_nufft",
+    "v1",
+    SplitFourierNufftRecipe(mode="nufft_weight", precision="tf32"),
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_BF16 = ExecutionPlan(
+    "cuda_split_fourier_nufft",
+    "v1",
+    SplitFourierNufftRecipe(mode="nufft_weight", precision="bf16"),
+)
 SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_FP32 = ExecutionPlan(
     "cuda_split_fourier_nufft",
     "v1",
     SplitFourierNufftRecipe(
         mode="nufft_weight", precision="fp32_exact", retain_weight=True
     ),
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_TF32 = ExecutionPlan(
+    "cuda_split_fourier_nufft",
+    "v1",
+    SplitFourierNufftRecipe(mode="nufft_weight", precision="tf32", retain_weight=True),
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_BF16 = ExecutionPlan(
+    "cuda_split_fourier_nufft",
+    "v1",
+    SplitFourierNufftRecipe(mode="nufft_weight", precision="bf16", retain_weight=True),
 )
 
 

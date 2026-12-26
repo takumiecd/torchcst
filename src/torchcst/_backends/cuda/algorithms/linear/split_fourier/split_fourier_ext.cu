@@ -766,20 +766,25 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> spectral_weight
     return std::make_tuple(std::move(dx_opt), std::move(dp_opt));
 }
 
-// The large-Atom NUFFT route evaluates the two-dimensional Fourier series
-// once per weight matrix. It shares the full-precision GEMM with the exact
-// spectral route and keeps only the optional spatial weight for backward.
-inline void check_nufft_weight(
+// Grid synthesis and its adjoint operate in FP32. Precision selects GEMM
+// operands independently of the FP32 activation and parameter interfaces.
+inline PrecisionMode check_nufft_weight(
     const at::Tensor& x, const at::Tensor& p, int no, int ni, int prec_mode) {
     TORCH_CHECK(no >= 16 && ni >= 16 && no % 8 == 0 && ni % 8 == 0,
                 "nufft_weight requires dimensions >= 16 divisible by 8");
     check_params(p);
     check_input_matrix(x, p, ni, "x");
-    TORCH_CHECK(parse_precision(prec_mode) == PrecisionMode::FP32_EXACT &&
-                    x.scalar_type() == at::kFloat,
-                "nufft_weight requires float32 inputs and FP32 precision");
+    TORCH_CHECK(x.scalar_type() == at::kFloat, "nufft_weight requires float32 inputs");
     TORCH_CHECK(p.size(0) <= 2147483647 && x.size(0) <= 2147483647,
                 "nufft_weight requires Atom and batch counts that fit int32");
+    const auto prec = parse_precision(prec_mode);
+    TORCH_CHECK(prec == PrecisionMode::FP32_EXACT || current_sm_arch(p.device().index()) >= 800,
+                "nufft_weight TF32 and BF16 require compute capability >= 8.0");
+    return prec;
+}
+
+inline c10::ScalarType nufft_weight_dtype(PrecisionMode prec) {
+    return prec == PrecisionMode::BF16 ? at::kBFloat16 : at::kFloat;
 }
 
 std::tuple<at::Tensor, std::optional<at::Tensor>> nufft_weight_linear_fwd(
@@ -790,11 +795,11 @@ std::tuple<at::Tensor, std::optional<at::Tensor>> nufft_weight_linear_fwd(
     int prec_mode,
     bool return_weight
 ) {
-    check_nufft_weight(x, p, no, ni, prec_mode);
+    const auto prec = check_nufft_weight(x, p, no, ni, prec_mode);
     c10::cuda::CUDAGuard device_guard(p.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    auto w = weight_grid::synthesize_weight(p, no, ni, stream);
-    auto y = guarded_mm(x, w.t(), PrecisionMode::FP32_EXACT, at::kFloat);
+    auto w = weight_grid::synthesize_weight(p, no, ni, stream, nufft_weight_dtype(prec));
+    auto y = guarded_mm(x, w.t(), prec, at::kFloat);
     std::optional<at::Tensor> saved;
     if (return_weight) saved = std::move(w);
     return std::make_tuple(std::move(y), std::move(saved));
@@ -811,26 +816,37 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_weight_li
     int prec_mode,
     std::optional<at::Tensor> optional_w
 ) {
-    check_nufft_weight(x, p, no, ni, prec_mode);
+    const auto prec = check_nufft_weight(x, p, no, ni, prec_mode);
+    const auto weight_dtype = nufft_weight_dtype(prec);
     check_input_matrix(dy, p, no, "dy");
     TORCH_CHECK(dy.size(0) == x.size(0) && dy.scalar_type() == x.scalar_type(),
                 "dy batch and dtype must match x");
     if (optional_w) {
         const auto& w = *optional_w;
-        TORCH_CHECK(w.device() == p.device() && w.scalar_type() == at::kFloat &&
+        TORCH_CHECK(w.device() == p.device() && w.scalar_type() == weight_dtype &&
                         w.is_contiguous() && w.dim() == 2 && w.size(0) == no && w.size(1) == ni,
-                    "optional_w must be a contiguous float32 CUDA tensor [no, ni] on p.device");
+                    "optional_w must be a contiguous CUDA tensor [no, ni] on p.device "
+                    "with dtype bfloat16 in BF16 mode and float32 otherwise");
     }
     c10::cuda::CUDAGuard device_guard(p.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     std::optional<at::Tensor> dx;
     std::optional<at::Tensor> dp;
+    at::Tensor dy_gemm = dy;
+    at::Tensor x_gemm = x;
     if (compute_dx) {
-        auto w = optional_w ? *optional_w : weight_grid::synthesize_weight(p, no, ni, stream);
-        dx = guarded_mm(dy, w, PrecisionMode::FP32_EXACT, at::kFloat);
+        auto w = optional_w ? *optional_w
+                            : weight_grid::synthesize_weight(p, no, ni, stream, weight_dtype);
+        if (compute_dp && prec == PrecisionMode::BF16) {
+            // Cast dY once for both products, after any weight reconstruction.
+            std::tie(dy_gemm, x_gemm) = fast_dual_f32_to_bf16(dy, x);
+        }
+        dx = guarded_mm(dy_gemm, w, prec, at::kFloat);
     }
     if (compute_dp) {
-        auto dw = guarded_mm(dy.t(), x, PrecisionMode::FP32_EXACT, at::kFloat);
+        auto dw = guarded_mm(dy_gemm.t(), x_gemm, prec, at::kFloat);
+        dy_gemm.reset();
+        x_gemm.reset();
         dp = weight_grid::differentiate_weight(p, std::move(dw), no, ni, stream);
     }
     return std::make_tuple(std::move(dx), std::move(dp));

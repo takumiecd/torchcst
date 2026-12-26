@@ -9,13 +9,25 @@ from benchmarks.cuda.linear import split_fourier_bench as bench
 from torchcst import CSTLinear, FixedSelector, chart_presets, kernels
 from torchcst._backends.catalog import REGISTRY
 from torchcst._backends.cuda.algorithms.linear.split_fourier import (
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_BF16,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_FP32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_BF16,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_FP32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_TF32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_TF32,
 )
 
 PLANS = (
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_FP32,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_FP32,
+)
+TF32_PLANS = (
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_TF32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_TF32,
+)
+BF16_PLANS = (
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_BF16,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_BF16,
 )
 
 
@@ -119,11 +131,11 @@ def _layer(plan, no, ni, atoms):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("plan", PLANS, ids=("reconstruct", "retain"))
+@pytest.mark.parametrize("retain", (False, True), ids=("reconstruct", "retain"))
 class TestNufftWeight:
-    def test_integer_one_hot(self, cuda_ampere, plan):
+    def test_integer_one_hot(self, cuda_ampere, retain):
         no, ni = 16, 64
-        layer = _layer(plan, no, ni, 1)
+        layer = _layer(PLANS[retain], no, ni, 1)
         with torch.no_grad():
             layer.atoms.p.copy_(
                 torch.tensor(
@@ -136,23 +148,37 @@ class TestNufftWeight:
         torch.testing.assert_close(w, expected, atol=1e-5, rtol=1e-5)
 
     @pytest.mark.parametrize(
-        "no,ni,req_x,req_p",
+        "plans,no,ni,req_x,req_p",
         [
-            (24, 40, True, True),
-            (256, 1024, True, True),
-            (2048, 256, True, True),
-            (512, 4096, True, True),
-            (4096, 1024, True, True),
-            (64, 16, True, False),
-            (16, 64, False, True),
-            (16, 16, False, False),
+            (PLANS, 24, 40, True, True),
+            (PLANS, 256, 1024, True, True),
+            (PLANS, 2048, 256, True, True),
+            (PLANS, 512, 4096, True, True),
+            (PLANS, 4096, 1024, True, True),
+            (PLANS, 64, 16, True, False),
+            (PLANS, 16, 64, False, True),
+            (PLANS, 16, 16, False, False),
+            pytest.param(TF32_PLANS, 32, 128, True, True, id="tf32"),
+            pytest.param(TF32_PLANS, 64, 16, True, False, id="tf32-dx"),
+            pytest.param(BF16_PLANS, 128, 32, True, True, id="bf16"),
+            pytest.param(BF16_PLANS, 64, 16, True, False, id="bf16-dx"),
+            pytest.param(BF16_PLANS, 16, 64, False, True, id="bf16-dp"),
         ],
     )
     def test_projection_and_optional_gradients(
-        self, cuda_ampere, plan, no, ni, req_x, req_p
+        self, cuda_ampere, retain, plans, no, ni, req_x, req_p
     ):
         torch.manual_seed(852)
         atoms = 37
+        plan = plans[retain]
+        # Both low-precision operands can round. Check every coordinate separately
+        # since a large amplitude gradient can hide a bad center or angle gradient.
+        tol, grad_tol = {
+            "fp32_exact": (1e-4, 2e-4),
+            "tf32": (1e-3, 2e-3),
+            "bf16": (6e-3, 1e-2),
+        }[plan.recipe.precision]
+        bf16 = plan.recipe.precision == "bf16"
         layer = _layer(plan, no, ni, atoms)
         p = layer.atoms.p.requires_grad_(req_p)
         with torch.no_grad():
@@ -171,34 +197,42 @@ class TestNufftWeight:
         saved = []
 
         def pack(tensor):
-            saved.append(tuple(tensor.shape))
+            if tensor.shape == (no, ni):
+                saved.append(tensor.dtype)
             return tensor
 
-        with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        with (
+            torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor),
+            torch.autocast("cuda", dtype=torch.bfloat16, enabled=bf16 and retain),
+        ):
             y = layer(x)
-        assert bench._rel_l2(y, y64) <= 1e-4
+        assert y.dtype == torch.float32
+        assert bench._rel_l2(y, y64) <= tol
         assert y.requires_grad == (req_x or req_p)
-        assert ((no, ni) in saved) == (req_x and plan.recipe.retain_weight)
+        weight_dtype = torch.bfloat16 if bf16 else torch.float32
+        assert saved == ([weight_dtype] if req_x and retain else [])
         if req_x or req_p:
             y.backward(dy)
         if req_x:
-            assert bench._rel_l2(x.grad, dx64) <= 1e-4
+            assert x.grad.dtype == torch.float32
+            assert bench._rel_l2(x.grad, dx64) <= tol
         else:
             assert x.grad is None
         if req_p:
+            assert p.grad.dtype == torch.float32
             for k in range(5):
-                assert bench._rel_l2(p.grad[:, k], dp64[:, k]) <= 2e-4
+                assert bench._rel_l2(p.grad[:, k], dp64[:, k]) <= grad_tol
             assert torch.count_nonzero(p.grad[0, 1:]) == 0
             assert p.grad[0, 0].abs() > 0
         else:
             assert p.grad is None
 
     @pytest.mark.parametrize("no,ni", [(16, 16), (256, 1024)])
-    def test_concentrated_atoms_and_grid_wrap(self, cuda_ampere, plan, no, ni):
+    def test_concentrated_atoms_and_grid_wrap(self, cuda_ampere, retain, no, ni):
         # More than 64 atoms cross the same tile. The fallback must include
         # every overflowing contribution, even on the smallest periodic grid.
         torch.manual_seed(7823)
-        layer = _layer(plan, no, ni, min(513, no * ni))
+        layer = _layer(PLANS[retain], no, ni, min(513, no * ni))
         p = layer.atoms.p
         with torch.no_grad():
             p.normal_()
@@ -216,14 +250,14 @@ class TestNufftWeight:
             assert bench._rel_l2(dp[:, k], dp64[:, k]) <= 2e-4
 
     @torch.no_grad()
-    def test_graph_replay_changes_tile_occupancy(self, cuda_ampere, plan):
+    def test_graph_replay_changes_tile_occupancy(self, cuda_ampere, retain):
         # A single graph must handle empty tiles and more spills than the
         # number of warps draining the queue, with no stale entries.
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             torch.manual_seed(484)
-            layer = _layer(plan, 128, 128, 1537)
+            layer = _layer(PLANS[retain], 128, 128, 1537)
             p = layer.atoms.p
             scattered = p.clone()
             clustered = scattered.clone()
@@ -242,14 +276,75 @@ class TestNufftWeight:
                 assert bench._rel_l2(y, ref) <= 1e-4
         stream.synchronize()
 
-    def test_four_step_cst_adam_graph_replay(self, cuda_ampere, plan):
+    def test_four_step_cst_adam_graph_replay(self, cuda_ampere, retain):
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         backend = (
-            "cuda_nufft_weight_retain_fp32"
-            if plan.recipe.retain_weight
-            else "cuda_nufft_weight_fp32"
+            "cuda_nufft_weight_retain_fp32" if retain else "cuda_nufft_weight_fp32"
         )
         with torch.cuda.stream(stream):
             assert bench._check_ffn_replay(64, 16, 101, 32, backend, "cst_adam", stream)
         stream.synchronize()
+
+
+@pytest.mark.gpu
+def test_extension_rejects_mismatched_grid_precision(cuda_ampere):
+    from torchcst._backends.cuda.algorithms.linear.split_fourier.executor import (
+        get_extension,
+    )
+
+    ext = get_extension()
+    x = torch.zeros(8, 64, device="cuda")
+    dy = torch.zeros(8, 16, device="cuda")
+    p = torch.zeros(1, 5, device="cuda")
+    with pytest.raises(RuntimeError, match="float32"):
+        ext.nufft_weight_linear_fwd(x.bfloat16(), p, 16, 64, 2, True)
+    with pytest.raises(RuntimeError, match="dtype"):
+        ext.nufft_weight_linear_bwd(x, dy.bfloat16(), p, 16, 64, True, True, 2)
+    for mode, wrong in ((0, torch.bfloat16), (1, torch.bfloat16), (2, torch.float32)):
+        w = torch.zeros(16, 64, device="cuda", dtype=wrong)
+        with pytest.raises(RuntimeError, match="optional_w"):
+            ext.nufft_weight_linear_bwd(x, dy, p, 16, 64, True, True, mode, w)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "plan",
+    (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_TF32, SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_BF16),
+    ids=("tf32-reconstruct", "bf16-retain"),
+)
+def test_mixed_grid_graph_replays_changed_operands(cuda_ampere, plan):
+    # One Atom at both origins has exactly one nonzero weight. Choose numbers
+    # that expose missing BF16 operand casts or a rounded FP32 GEMM result.
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        layer = _layer(plan, 32, 64, 1)
+        p = layer.atoms.p
+        x = torch.zeros(16, 64, device="cuda", requires_grad=True)
+        dy = torch.zeros(16, 32, device="cuda")
+        with torch.no_grad():
+            p.zero_()
+        for _ in range(3):
+            torch.autograd.grad(layer(x), (x, p), dy)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            y = layer(x)
+            dx, dp = torch.autograd.grad(y, (x, p), dy)
+        for a, z, g in ((1.003, 1.003, 1.003), (-1.013, 0.998, -1.004)):
+            with torch.no_grad():
+                p[0, 0] = a
+                x[:, 0] = z
+                dy[:, 0] = g
+            graph.replay()
+            rtol = 1.5e-3
+            if plan.recipe.precision == "bf16":
+                a, z, g = torch.tensor([a, z, g], dtype=torch.bfloat16).tolist()
+                rtol = 1e-5
+            y_ref, dx_ref, dp_ref = (torch.zeros_like(t) for t in (y, dx, dp))
+            y_ref[:, 0] = a * z
+            dx_ref[:, 0] = a * g
+            dp_ref[0, 0] = len(x) * g * z
+            for got, ref in ((y, y_ref), (dx, dx_ref), (dp, dp_ref)):
+                torch.testing.assert_close(got, ref, rtol=rtol, atol=5e-5)
+    stream.synchronize()

@@ -297,8 +297,6 @@ class SplitFourierNufftAlgorithm(Algorithm[SplitFourierNufftRecipe]):
             raise ValueError("retain_weight must be a bool")
         if recipe.mode == "nufft" and recipe.retain_weight:
             raise ValueError("retain_weight=True is incompatible with mode='nufft'")
-        if recipe.mode == "nufft_weight" and recipe.precision != "fp32_exact":
-            raise ValueError("nufft_weight requires precision='fp32_exact'")
 
     def workspace_bound(
         self, context: LinearContext, recipe: SplitFourierNufftRecipe

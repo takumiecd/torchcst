@@ -30,7 +30,12 @@ class SplitFourierCudaRecipe:
 
 @dataclass(frozen=True)
 class SplitFourierNufftRecipe:
-    """Validated launch settings for approximate NUFFT Split Fourier CUDA execution."""
+    """Validated launch settings for approximate NUFFT Split Fourier CUDA execution.
+
+    For nufft_weight, precision selects the GEMMs. Inputs, outputs, parameter
+    gradients and grid transforms remain FP32. BF16 also rounds the spatial
+    weight on its final write and retains that same tensor when requested.
+    """
 
     mode: str = "nufft"  # "nufft" (per input row) or "nufft_weight" (2-D synthesis)
     precision: str = "fp32_exact"  # "fp32_exact", "tf32", "bf16"
