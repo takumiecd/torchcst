@@ -551,7 +551,7 @@ MOMENT_OPT_SHAPES: tuple[tuple[str, int, int, int, int], ...] = (
 # projection: 4096 is absolute, while e.g. 112d denotes 112 * min(no, ni).
 FFN_SHAPES = tuple(
     (f"ffn_{no}x{ni}_{suffix}", no, ni, atoms, 24 * 64)
-    for d in (256, 512, 1024)
+    for d in (128, 256, 512, 1024, 1536, 2048)
     for no, ni in ((4 * d, d), (d, 4 * d))
     for suffix, atoms in (
         ("4096", 4096),
@@ -610,6 +610,16 @@ def _moment_arm_enabled_for_shape(scope: str, label: str, no: int, ni: int) -> b
 
 def _moment_cases(shape_filter: set[str], arm_filter: set[str]):
     """Keep the default Suite 3 unchanged unless a full-token FFN was requested."""
+    requested = {s for s in shape_filter if s.startswith("ffn_")}
+    unknown = requested.difference(s[0] for s in FFN_SHAPES)
+    if unknown:
+        raise ValueError(f"unknown full-token FFN shapes: {sorted(unknown)}")
+    if requested and arm_filter:
+        names = {arm[0] for arm in FFN_ARMS}
+        if not names.intersection(arm_filter):
+            raise ValueError("no selected arms apply to full-token FFNs")
+        if requested == shape_filter and not arm_filter <= names:
+            raise ValueError(f"unknown full-token FFN arms: {sorted(arm_filter - names)}")
     for ffn, shapes, arms in (
         (False, MOMENT_OPT_SHAPES, MOMENT_OPT_ARMS),
         (True, FFN_SHAPES, FFN_ARMS),
@@ -1220,7 +1230,8 @@ def build_parser() -> argparse.ArgumentParser:
             f"(default all Suite 3: {','.join(s[0] for s in MOMENT_OPT_SHAPES)}; "
             f"also supports {','.join(s[0] for s in MULTILAYER_CONFIGS)}). "
             "Opt-in moment_opt FFNs use ffn_<out>x<in>_<count>, e.g. ffn_2048x512_112d. "
-            "Use 4:1 or 1:4 with D=256/512/1024, count=4096/28d/56d/90d/112d, batch=1536."
+            "Use 4:1 or 1:4 with D=128/256/512/1024/1536/2048, "
+            "count=4096/28d/56d/90d/112d, batch=1536."
         ),
     )
     parser.add_argument(
@@ -1281,6 +1292,7 @@ def main(argv: list[str] | None = None) -> int:
     stream.wait_stream(torch.cuda.current_stream())
 
     rows: list[BenchRow] = []
+    failed_ffn = False
 
     if args.suite in ("all", "qk"):
         for n in _parse_int_list(args.widths):
@@ -1332,6 +1344,8 @@ def main(argv: list[str] | None = None) -> int:
                 ffn=ffn,
                 check_graph=not args.skip_graph_check,
             )
+            if ffn and row.status != "ok":
+                failed_ffn = True
             rows.append(row)
 
     multilayer_requested = args.suite in ("all", "multilayer") or bool(
@@ -1377,7 +1391,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(payload, indent=2))
     else:
         print(markdown)
-    return 0
+    return int(failed_ffn)
 
 
 if __name__ == "__main__":

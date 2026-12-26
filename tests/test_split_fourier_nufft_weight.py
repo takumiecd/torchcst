@@ -70,6 +70,12 @@ def test_full_token_ffns_are_opt_in_and_use_no_decay_arm_pairs():
     assert len(small) == 1 and small[0][1] == (512, 2048, 4096, 1536)
     with pytest.raises(ValueError, match="unknown"):
         bench._select_moment_linear_plan("typo")
+    with pytest.raises(ValueError, match="unknown"):
+        list(bench._moment_cases({"ffn_2048x512_typo"}, set()))
+    with pytest.raises(ValueError, match="no selected arms"):
+        list(bench._moment_cases(labels, {"typo"}))
+    with pytest.raises(ValueError, match="unknown"):
+        list(bench._moment_cases(labels, {"dense_adam_eager", "typo"}))
 
 
 def test_ffn_uses_mode_matched_dense_reference_only():
