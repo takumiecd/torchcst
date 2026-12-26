@@ -17,20 +17,22 @@
 namespace torchcst::split_fourier::weight_grid_detail {
 
 // Each band contains n/4 frequencies k. After shifting its center frequency
-// into the atom phase, k-n/8 occupies the central half of the n/2 point FFT.
+// into the atom phase, k-n/8 occupies the central n/4 bins of the M point FFT.
 // Deconvolve the normalized Kaiser-Bessel window once per retained frequency.
 // Its transform at q/M is W*sinh(t)/(I0(beta)*t), t²=beta²-(pi*W*q/M)².
 // The two axis factors include the net 1/sqrt(no*ni) normalization below.
+template <bool Compact>
 __global__ void weight_grid_scales(float* scales, int no, int ni) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= (no / 4) + (ni / 4)) return;
     const bool out = j < no / 4;
     const int n = out ? no : ni;
     const int q = (out ? j : j - no / 4) - n / 8;
-    constexpr double i0_beta_over_width = atom_detail::kI0Beta / atom_detail::kWidth;
+    using Window = atom_detail::Window<Compact>;
+    constexpr double i0_beta_over_width = Window::i0 / atom_detail::kWidth;
     constexpr double pi_width = kPi * atom_detail::kWidth;
-    const double arg = pi_width * q / (n / 2);
-    const double t = sqrt(atom_detail::kBeta * atom_detail::kBeta - arg * arg);
+    const double arg = pi_width * q / atom_detail::grid_extent<Compact>(n);
+    const double t = sqrt(Window::beta * Window::beta - arg * arg);
     scales[j] = static_cast<float>(i0_beta_over_width * t / (sinh(t) * sqrt(double(n))));
 }
 
@@ -39,17 +41,21 @@ __global__ void weight_grid_scales(float* scales, int no, int ni) {
 // of cos/sin. The 1/2 in the product identities cancels sqrt(2)*sqrt(2)
 // from the orthonormal half-bin basis. The adjoint writes each sampled
 // grid entry exactly once, with complex derivatives paired as real vectors.
-template <bool Adjoint>
+template <bool Adjoint, bool Compact>
 __global__ void weight_grid_pairs(
     const float* __restrict__ scales,
     float2* __restrict__ spectrum,
     float2* __restrict__ pairs,
     int no,
     int ni) {
-    const int mo = no / 2;
-    const int mi = ni / 2;
+    // The pair matrix always has no rows and ni/2 float2 columns.
+    // The FFT planes alone use the reduced lattice extents.
+    const int fo = no / 2;
+    const int fi = ni / 2;
+    const int mo = atom_detail::grid_extent<Compact>(no);
+    const int mi = atom_detail::grid_extent<Compact>(ni);
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= mi) return;
+    if (i >= fi) return;
 
     const int c = i >= ni / 4;
     const int ki = i - c * (ni / 4);
@@ -59,18 +65,18 @@ __global__ void weight_grid_pairs(
     const float si = scales[no / 4 + ki];
     const int64_t plane = static_cast<int64_t>(mo) * mi;
 
-    for (int o = blockIdx.y; o < mo; o += gridDim.y) {
+    for (int o = blockIdx.y; o < fo; o += gridDim.y) {
         const int b = o >= no / 4;
         const int ko = o - b * (no / 4);
         const int qo = ko - no / 8;
         const int row = qo < 0 ? qo + mo : qo;
         const int64_t base = (4 * b + 2 * c) * plane + static_cast<int64_t>(row) * mi;
-        const int64_t top = static_cast<int64_t>(2 * o) * mi + i;
+        const int64_t top = static_cast<int64_t>(2 * o) * fi + i;
         const float scale = scales[ko] * si;
 
         if constexpr (Adjoint) {
             const float2 cos_row = pairs[top];
-            const float2 sin_row = pairs[top + mi];
+            const float2 sin_row = pairs[top + fi];
             spectrum[base + ip] = make_float2(
                 (cos_row.x - sin_row.y) * scale, (sin_row.x + cos_row.y) * scale);
             spectrum[base + plane + im] = make_float2(
@@ -80,24 +86,24 @@ __global__ void weight_grid_pairs(
             const float2 minus = spectrum[base + plane + im];
             pairs[top] = make_float2(
                 (plus.x + minus.x) * scale, (plus.y - minus.y) * scale);
-            pairs[top + mi] = make_float2(
+            pairs[top + fi] = make_float2(
                 (plus.y + minus.y) * scale, (minus.x - plus.x) * scale);
         }
     }
 }
 
-template <bool Adjoint>
+template <bool Adjoint, bool Compact>
 inline void launch_weight_grid_pairs(
     at::Tensor& spectrum, at::Tensor& packed, int no, int ni, cudaStream_t stream) {
     constexpr int threads = 128;
     const int count = no / 4 + ni / 4;
     auto scales = at::empty({count}, packed.options());
-    weight_grid_scales<<<(count + threads - 1) / threads, threads, 0, stream>>>(
+    weight_grid_scales<Compact><<<(count + threads - 1) / threads, threads, 0, stream>>>(
         scales.data_ptr<float>(), no, ni);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     const dim3 blocks((ni / 2 + threads - 1) / threads, std::min(no / 2, 65535));
-    weight_grid_pairs<Adjoint><<<blocks, threads, 0, stream>>>(
+    weight_grid_pairs<Adjoint, Compact><<<blocks, threads, 0, stream>>>(
         scales.data_ptr<float>(),
         reinterpret_cast<float2*>(spectrum.data_ptr<c10::complex<float>>()),
         reinterpret_cast<float2*>(packed.data_ptr<float>()), no, ni);
@@ -106,37 +112,51 @@ inline void launch_weight_grid_pairs(
 
 // The caller binds the current device and stream. ATen owns the cuFFT
 // plans and workspace. Neither complex grid survives a weight evaluation.
+template <bool Compact>
 inline at::Tensor synthesize_weight(
-    const at::Tensor& p, int no, int ni, cudaStream_t stream, c10::ScalarType weight_dtype) {
-    const auto weight_options = p.options().dtype(weight_dtype);
+    const at::Tensor& p, int no, int ni, cudaStream_t stream,
+    c10::ScalarType dtype, bool spectral = false) {
+    const auto weight_options = p.options().dtype(dtype);
     if (p.size(0) == 0) return at::zeros({no, ni}, weight_options);
-    auto grid = at::empty({8, no / 2, ni / 2}, p.options().dtype(at::kComplexFloat));
-    spread_tiled8(p, grid, no, ni, stream);
+    const int mo = atom_detail::grid_extent<Compact>(no);
+    const int mi = atom_detail::grid_extent<Compact>(ni);
+    auto grid = at::empty({8, mo, mi}, p.options().dtype(at::kComplexFloat));
+    spread_tiled8<Compact>(p, grid, no, ni, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     auto spectrum = at::fft_ifft2(
         grid, std::nullopt, {-2, -1}, c10::string_view("forward")).contiguous();
     grid.reset();
 
     auto packed = at::empty({no, ni}, p.options());
-    launch_weight_grid_pairs<false>(spectrum, packed, no, ni, stream);
+    launch_weight_grid_pairs<false, Compact>(spectrum, packed, no, ni, stream);
     spectrum.reset();
 
-    // Only the final column store rounds to the GEMM operand type. Both
-    // half-bin transforms and the preceding grid synthesis compute in FP32.
+    // The spectral plan feeds the pair matrix directly to GEMM.
+    // In both bases only the GEMM operand is rounded to the selected dtype.
+    if (spectral) return packed.to(dtype);
     auto w = at::empty({no, ni}, weight_options);
     spectral_weight_to_spatial(packed, w, stream);
     return w;
 }
 
+template <bool Compact>
 inline at::Tensor differentiate_weight(
-    const at::Tensor& p, at::Tensor dw, int no, int ni, cudaStream_t stream) {
+    const at::Tensor& p, at::Tensor dw, int no, int ni, cudaStream_t stream,
+    bool spectral = false) {
     if (p.size(0) == 0) return at::empty_like(p);
-    auto packed = at::empty({no, ni}, p.options());
-    spatial_weight_to_spectral(dw, packed, stream);
-    dw.reset();
+    at::Tensor packed;
+    if (spectral) {
+        packed = std::move(dw);
+    } else {
+        packed = at::empty({no, ni}, p.options());
+        spatial_weight_to_spectral(dw, packed, stream);
+        dw.reset();
+    }
 
-    auto spectrum = at::zeros({8, no / 2, ni / 2}, p.options().dtype(at::kComplexFloat));
-    launch_weight_grid_pairs<true>(spectrum, packed, no, ni, stream);
+    const int mo = atom_detail::grid_extent<Compact>(no);
+    const int mi = atom_detail::grid_extent<Compact>(ni);
+    auto spectrum = at::zeros({8, mo, mi}, p.options().dtype(at::kComplexFloat));
+    launch_weight_grid_pairs<true, Compact>(spectrum, packed, no, ni, stream);
     packed.reset();
     // Both transforms are unnormalized, so the negative-sign FFT here is
     // the real-inner-product adjoint of the positive-sign FFT in forward.
@@ -144,7 +164,7 @@ inline at::Tensor differentiate_weight(
     spectrum.reset();
 
     auto grad_p = at::empty_like(p);
-    gather(p, grid, grad_p, no, ni, stream);
+    gather<Compact>(p, grid, grad_p, no, ni, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return grad_p;
 }

@@ -16,6 +16,7 @@ from torchcst.operators.execution import LinearInputs, linear_execution
 from .recipe import (
     EXACT_MODES,
     NUFFT_MODES,
+    REDUCED_GRID_MODES,
     VALID_PRECISIONS,
     SplitFourierCudaRecipe,
     SplitFourierNufftRecipe,
@@ -297,6 +298,8 @@ class SplitFourierNufftAlgorithm(Algorithm[SplitFourierNufftRecipe]):
             raise ValueError("retain_weight must be a bool")
         if recipe.mode == "nufft" and recipe.retain_weight:
             raise ValueError("retain_weight=True is incompatible with mode='nufft'")
+        if recipe.mode in REDUCED_GRID_MODES and not recipe.retain_weight:
+            raise ValueError(f"{recipe.mode} requires retain_weight=True")
 
     def workspace_bound(
         self, context: LinearContext, recipe: SplitFourierNufftRecipe
@@ -311,7 +314,7 @@ class SplitFourierNufftAlgorithm(Algorithm[SplitFourierNufftRecipe]):
             no, ni = _extract_split_fourier_dims(context.operator)
         except (AttributeError, TypeError, ValueError):
             return None
-        if recipe.mode == "nufft_weight":
+        if recipe.mode != "nufft":
             # The 2-D transform calls a vendor FFT whose workspace depends on its
             # plan. Only the CUDA implementation can determine it for this device.
             return None
@@ -325,13 +328,17 @@ class SplitFourierNufftAlgorithm(Algorithm[SplitFourierNufftRecipe]):
         except (TypeError, ValueError) as error:
             return SupportResult((str(error),))
         reasons, dims = _common_supports(context, recipe)
-        if recipe.mode == "nufft_weight" and dims is not None:
-            if any(n < 16 or n % 8 for n in dims):
-                reasons.append("nufft_weight requires both dimensions >= 16 and divisible by 8")
+        if recipe.mode != "nufft" and dims is not None:
+            minimum, multiple = (512, 64) if recipe.mode in REDUCED_GRID_MODES else (16, 8)
+            if any(n < minimum or n % multiple for n in dims):
+                reasons.append(
+                    f"{recipe.mode} requires both dimensions >= {minimum} "
+                    f"and divisible by {multiple}"
+                )
             if max(*dims, context.m, context.atom_count) > 2**31 - 1:
-                reasons.append("nufft_weight requires dimensions and counts that fit int32")
+                reasons.append(f"{recipe.mode} requires dimensions and counts that fit int32")
             if context.workspace_limit_bytes is not None:
-                reasons.append("nufft_weight cannot guarantee a fixed FFT workspace limit")
+                reasons.append(f"{recipe.mode} cannot guarantee a fixed FFT workspace limit")
         if not reasons and dims is not None and context.workspace_limit_bytes is not None:
             bound = self.workspace_bound(context, recipe)
             if bound is not None and bound > context.workspace_limit_bytes:

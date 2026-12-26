@@ -227,7 +227,7 @@ class TestNufftWeight:
         else:
             assert p.grad is None
 
-    @pytest.mark.parametrize("no,ni", [(16, 16), (256, 1024)])
+    @pytest.mark.parametrize("no,ni", [(16, 16), (16, 24), (256, 1024)])
     def test_concentrated_atoms_and_grid_wrap(self, cuda_ampere, retain, no, ni):
         # More than 64 atoms cross the same tile. The fallback must include
         # every overflowing contribution, even on the smallest periodic grid.
@@ -250,20 +250,21 @@ class TestNufftWeight:
             assert bench._rel_l2(dp[:, k], dp64[:, k]) <= 2e-4
 
     @torch.no_grad()
-    def test_graph_replay_changes_tile_occupancy(self, cuda_ampere, retain):
+    @pytest.mark.parametrize("ni", [128, 120])
+    def test_graph_replay_changes_tile_occupancy(self, cuda_ampere, retain, ni):
         # A single graph must handle empty tiles and more spills than the
         # number of warps draining the queue, with no stale entries.
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             torch.manual_seed(484)
-            layer = _layer(PLANS[retain], 128, 128, 1537)
+            layer = _layer(PLANS[retain], 128, ni, 1537)
             p = layer.atoms.p
             scattered = p.clone()
             clustered = scattered.clone()
             clustered[:, 0].fill_(1.0 / len(p))
             clustered[:, 1:].zero_()
-            x = torch.randn(9, 128, device="cuda")
+            x = torch.randn(9, ni, device="cuda")
             layer(x)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=stream):
@@ -272,9 +273,98 @@ class TestNufftWeight:
                 p.copy_(q)
                 graph.replay()
                 with torch.enable_grad():
-                    ref, *_ = bench._reference_linear_fp64(x, p, 128, 128, chunk=256)
+                    ref, *_ = bench._reference_linear_fp64(x, p, 128, ni, chunk=256)
                 assert bench._rel_l2(y, ref) <= 1e-4
         stream.synchronize()
+
+    @pytest.mark.parametrize(
+        "no,ni,groups,repeats",
+        [
+            (4096, 1024, 1, 112 * 1024),
+            (2048, 72, 1, 112 * 1024),
+            (256, 128, 4, 3013),
+        ],
+    )
+    def test_repeated_windows_in_long_spill_queues(
+        self, cuda_ampere, retain, no, ni, groups, repeats
+    ):
+        # Same center with different angles can share a window. Different
+        # subpixel centers may share a stencil but must retain separate taps.
+        torch.manual_seed(215)
+        layer = _layer(PLANS[retain], no, ni, groups * repeats)
+        p = layer.atoms.p
+        with torch.no_grad():
+            atoms = p.new_tensor(
+                [
+                    [1.0, 0, 0, 0, 0],
+                    [0.7, 0, 0.3, 0, 0.4],
+                    [0.2, 0.4, -0.8, 0.1, 0.9],
+                    [-0.2, 0.1, 0.2, 0.3, 0.1],
+                ]
+            )[:groups]
+            atoms[:, 0].div_(repeats)
+            p.copy_(atoms.repeat(repeats, 1))
+        x = torch.randn(11, ni, device="cuda", requires_grad=True)
+        y0, dx0, dp0, dy = bench._reference_linear_fp64(x, atoms, no, ni)
+        y = layer(x)
+        dx, dp = torch.autograd.grad(y, (x, p), dy)
+        assert bench._rel_l2(y, repeats * y0) <= 1e-4
+        assert bench._rel_l2(dx, repeats * dx0) <= 1e-4
+        reference = dp0.repeat(repeats, 1)
+        for k in range(5):
+            assert bench._rel_l2(dp[:, k], reference[:, k]) <= 2e-4
+
+    @pytest.mark.parametrize("ni", [128, 120])
+    def test_distinct_centers_in_high_occupancy_tiles(self, cuda_ampere, retain, ni):
+        # Nearly coincident centers have different interpolation weights.
+        # A second cluster crosses both seams, including the ninth tile
+        # when the last four columns are partial. Mix in ordinary tiles.
+        no, n = 1024, 112 * 1024
+        torch.manual_seed(1032)
+        layer = _layer(PLANS[retain], no, ni, n)
+        p = layer.atoms.p
+        with torch.no_grad():
+            i = torch.arange(n, device="cuda", dtype=p.dtype)
+            p.zero_()
+            p[:, 0] = 1 / n
+            p[:, 1] = i.remainder(340) * 1e-6
+            p[:, 3] = i.div(340, rounding_mode="floor") * 1e-6
+            p[::5, 1] -= 2.2 * _speed(no)
+            p[::5, 3] -= 2.2 * _speed(ni)
+            p[::257, 1] += 50 * _speed(no)
+            p[::257, 3] += 36 * _speed(ni)
+        x = torch.randn(7, ni, device="cuda", requires_grad=True)
+        y0, dx0, dp0, dy = bench._reference_linear_fp64(x, p, no, ni)
+        y = layer(x)
+        dx, dp = torch.autograd.grad(y, (x, p), dy)
+        assert bench._rel_l2(y, y0) <= 1e-4
+        assert bench._rel_l2(dx, dx0) <= 1e-4
+        for k in range(5):
+            assert bench._rel_l2(dp[:, k], dp0[:, k]) <= 2e-4
+
+    def test_partial_tile_seams(self, cuda_ampere, retain):
+        # Sweep all first tap positions in the 12 x 20 grid. Both the
+        # clipped last tile and full wrap entries occur in a single pass.
+        no, ni = 24, 40
+        row, col = torch.cartesian_prod(
+            torch.arange(0, no, 2, device="cuda"),
+            torch.arange(0, ni, 2, device="cuda"),
+        ).T
+        torch.manual_seed(119)
+        layer = _layer(PLANS[retain], no, ni, row.numel())
+        p = layer.atoms.p
+        with torch.no_grad():
+            p.normal_()
+            p[:, 1] = (row + 0.25) * _speed(no)
+            p[:, 3] = (col + 0.75) * _speed(ni)
+        x = torch.randn(13, ni, device="cuda", requires_grad=True)
+        y0, dx0, dp0, dy = bench._reference_linear_fp64(x, p, no, ni)
+        y = layer(x)
+        dx, dp = torch.autograd.grad(y, (x, p), dy)
+        assert bench._rel_l2(y, y0) <= 1e-4
+        assert bench._rel_l2(dx, dx0) <= 1e-4
+        for k in range(5):
+            assert bench._rel_l2(dp[:, k], dp0[:, k]) <= 2e-4
 
     def test_four_step_cst_adam_graph_replay(self, cuda_ampere, retain):
         stream = torch.cuda.Stream()

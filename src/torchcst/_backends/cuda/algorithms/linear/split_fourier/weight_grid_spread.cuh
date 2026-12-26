@@ -19,53 +19,74 @@ constexpr unsigned kAll = 0xffffffffu;
 
 struct Axis {
     double inv_n_speed;
-    float half_inv_speed;
+    float grid_inv_speed;
     float low_rate;
     float high_rate;
     int extent;
+    int band;
 };
 
+// The physical frequencies are always measured against the original n.
+// Only the periodic interpolation lattice has extent M.
+template <bool Compact>
+__host__ __device__ constexpr int grid_extent(int n) {
+    return Compact ? 3 * (n / 8) : n / 2;
+}
+
+inline bool supports_compact(int no, int ni) {
+    return no >= 512 && ni >= 512 && no % 64 == 0 && ni % 64 == 0;
+}
+
+template <bool Compact>
 inline Axis axis(int n) {
     const double inv = split_fourier_inv_speed(n);
     const double per_turn = inv / n;
+    const int extent = grid_extent<Compact>(n);
     return {
         per_turn,
-        static_cast<float>(0.5 * inv),
+        static_cast<float>(extent * per_turn),
         static_cast<float>(kTwoPi * (n / 8 + 0.5) * per_turn),
         static_cast<float>(kTwoPi * (3 * (n / 8) + 0.5) * per_turn),
-        n / 2
+        extent,
+        n / 8
     };
 }
 
-// Keep spread, gather and deconvolution on the same Kaiser-Bessel window.
+// Deconvolution uses the same band response as the Kaiser-Bessel transform.
+// The compact window below approximates this response with edge constraints.
 // With eight taps in each direction one warp processes exactly two cells
 // per lane. No cell needs a lane mask, including at a periodic boundary.
 constexpr int kWidth = 8;
-constexpr double kBeta = 18.7;
-constexpr double kI0Beta = 12282349.869762337;
 constexpr int kDegree = 26;
+
+template <bool Compact>
+struct Window {
+    static constexpr double beta = Compact ? 16.6 : 18.7;
+    static constexpr double i0 = Compact ? 1597791.3359867807 : 12282349.869762337;
+};
 
 // I0(beta sqrt(t)) / I0(beta) = sum_k (beta^2/4)^k t^k / (k!^2 I0(beta)).
 // For 0 <= t <= 1 the omitted tail is <9e-11. Keeping the polynomial
 // in t also gives a finite derivative at the ends of the stencil.
+template <bool Compact>
 __device__ constexpr float tap_coefficient(int k) {
-    double v = 1.0 / kI0Beta;
-    constexpr double beta = kBeta;
+    double v = 1.0 / Window<Compact>::i0;
+    constexpr double beta = Window<Compact>::beta;
     for (int j = 1; j <= k; ++j) {
         v *= (0.25 * beta * beta) / (j * j);
     }
     return static_cast<float>(v);
 }
 
-template <int K, bool Backward>
+template <int K, bool Backward, bool Compact>
 __device__ __forceinline__ void horner(float t, float& v, float& dv) {
     if constexpr (Backward) {
         dv = fmaf(dv, t, v);
     }
-    constexpr float c = tap_coefficient(K);
+    constexpr float c = tap_coefficient<Compact>(K);
     v = fmaf(v, t, c);
     if constexpr (K > 0) {
-        horner<K - 1, Backward>(t, v, dv);
+        horner<K - 1, Backward, Compact>(t, v, dv);
     }
 }
 
@@ -75,7 +96,66 @@ struct Tap {
     float dz;
 };
 
+
+// Compact grid only. Even taper on |r| in [0,4], C1 across unit intervals.
+// The 12 coefficients per interval fit the KB transfer while matching its
+// value at q/M=-1/3, including the half-bin center derivative. Both end
+// constraints at |r|=4 are zero before FP32 coefficient rounding.
+static __device__ const float4 kCompactTaps[3][4] = {
+    {
+        {8.8144105673e-01f, -2.2330319881e-01f, -8.5086241364e-02f, 2.4567183107e-02f},
+        {3.0947774649e-01f, -2.5119829178e-01f, 5.3460251540e-02f, 9.2347748578e-03f},
+        {2.9733022675e-02f, -4.7439232469e-02f, 3.0201448128e-02f, -8.8777272031e-03f},
+        {2.7591598337e-04f, -9.7815156914e-04f, 1.4272362459e-03f, -1.1233970290e-03f}
+    },
+    {
+        {3.7765463348e-03f, -1.2446560431e-03f, -1.0159716476e-04f, -3.4415235859e-05f},
+        {-4.8867673613e-03f, 1.1653509864e-04f, 1.8487863417e-04f, 5.8208253904e-05f},
+        {5.8401247952e-04f, 3.7140247878e-04f, -8.6365202151e-05f, -2.8875141652e-05f},
+        {5.2209111163e-04f, -1.5616674500e-04f, 2.1978010409e-05f, 5.1812839956e-05f}
+    },
+    {
+        {1.2610571503e-06f, 8.8551722001e-05f, 2.0446948668e-07f, -3.5897850466e-05f},
+        {-1.2716622223e-05f, -8.8168155344e-05f, 4.0084273678e-06f, 3.5537737858e-05f},
+        {-2.2591962079e-06f, 3.4214386687e-05f, 2.0504339773e-06f, -1.3871504052e-05f},
+        {-1.3947480511e-05f, -5.5041859014e-05f, 5.6372987274e-06f, 2.2033191271e-05f}
+    }
+};
+
 template <bool Backward>
+__device__ __forceinline__ void eval_step(float x, float c, float& v, float& dv) {
+    if constexpr (Backward) dv = fmaf(dv, x, v);
+    v = fmaf(v, x, c);
+}
+
+template <bool Backward>
+__device__ __forceinline__ Tap compact_window(
+    int index, int j, double fraction, float grid_inv_speed
+) {
+    // Segment 0 covers the central pair. The derivative uses the same
+    // power polynomial as the value, with dx/df = +2 or -2 by symmetry.
+    const int segment = j < 4 ? 3 - j : j - 4;
+    const float sign = j < 4 ? 1.0f : -1.0f;
+    const float x = sign * static_cast<float>(2.0 * fraction - 1.0);
+    const float4 a = kCompactTaps[0][segment];
+    const float4 b = kCompactTaps[1][segment];
+    const float4 c = kCompactTaps[2][segment];
+    float v = c.w, dv = 0.0f;
+    eval_step<Backward>(x, c.z, v, dv);
+    eval_step<Backward>(x, c.y, v, dv);
+    eval_step<Backward>(x, c.x, v, dv);
+    eval_step<Backward>(x, b.w, v, dv);
+    eval_step<Backward>(x, b.z, v, dv);
+    eval_step<Backward>(x, b.y, v, dv);
+    eval_step<Backward>(x, b.x, v, dv);
+    eval_step<Backward>(x, a.w, v, dv);
+    eval_step<Backward>(x, a.z, v, dv);
+    eval_step<Backward>(x, a.y, v, dv);
+    eval_step<Backward>(x, a.x, v, dv);
+    return {index, v, dv * (2.0f * grid_inv_speed) * sign};
+}
+
+template <bool Backward, bool Compact>
 __device__ __forceinline__ Tap window(double turns, Axis ax, int j) {
     // Reduce before conversion to FP32. Only the stencil position is
     // periodic in n. The half-bin carrier below retains its sign at x+n.
@@ -87,14 +167,17 @@ __device__ __forceinline__ Tap window(double turns, Axis ax, int j) {
     int index = (base >= 0.0 && base <= ax.extent ? __double2int_rz(base) : 0) + delta;
     if (index < 0) index += ax.extent;
     if (index >= ax.extent) index -= ax.extent;
+    if constexpr (Compact) {
+        return compact_window<Backward>(index, j, u - base, ax.grid_inv_speed);
+    }
     const float r = static_cast<float>(delta - (u - base));
     constexpr float scale = 4.0f / (kWidth * kWidth);
     const float t = fmaxf(0.0f, fmaf(-scale * r, r, 1.0f));
-    float v = tap_coefficient(kDegree);
+    float v = tap_coefficient<Compact>(kDegree);
     float dv = 0.0f;
-    horner<kDegree - 1, Backward>(t, v, dv);
-    // r = j - z/(2 speed(n)), t = 1 - 4r^2/kWidth^2.
-    return {index, v, dv * (2.0f * scale * ax.half_inv_speed) * r};
+    horner<kDegree - 1, Backward, Compact>(t, v, dv);
+    // r = j - M*z/(n*speed(n)), t = 1 - 4r^2/kWidth^2.
+    return {index, v, dv * (2.0f * scale * ax.grid_inv_speed) * r};
 }
 
 struct Carrier {
@@ -113,8 +196,8 @@ __device__ __forceinline__ Carrier carrier(
     const int c = (lane >> 1) & 1;
     const double xo = __shfl_sync(kAll, turns, 0);
     const double xi = __shfl_sync(kAll, turns, kWidth);
-    const double fo = (2 * b + 1) * (ao.extent / 4) + 0.5;
-    const double fi = (2 * c + 1) * (ai.extent / 4) + 0.5;
+    const double fo = (2 * b + 1) * ao.band + 0.5;
+    const double fi = (2 * c + 1) * ai.band + 0.5;
     const double phase = fo * xo + ((lane & 1) ? -fi : fi) * xi;
     float re, im;
     sincosf(static_cast<float>(kTwoPi * (phase - rint(phase))), &im, &re);
@@ -138,7 +221,7 @@ __device__ __forceinline__ float sum_warp(float x) {
     return x;
 }
 
-template <bool Backward>
+template <bool Backward, bool Compact>
 __global__ __launch_bounds__(kThreads, 4) void stencil(
     const float* __restrict__ params,
     int64_t atoms,
@@ -158,7 +241,7 @@ __global__ __launch_bounds__(kThreads, 4) void stencil(
     const Axis ax = input ? ai : ao;
     const double turns = static_cast<double>(p[input ? 3 : 1]) * ax.inv_n_speed;
     const Carrier z = carrier(lane, turns, p[input ? 4 : 2], ao, ai);
-    const Tap tap = window<Backward>(turns, ax, lane % kWidth);
+    const Tap tap = window<Backward, Compact>(turns, ax, lane % kWidth);
 
     // Map each group of eight lanes to consecutive complex cells in a row.
     // For 8 taps the warp covers four rows in each of two passes. Every
@@ -253,28 +336,32 @@ inline unsigned block_count(int64_t atoms) {
 
 }  // namespace atom_detail
 
-// Caller provides an initially zero complex64 [8, no/2, ni/2] grid.
+// Caller provides an initially zero complex64 [8, Mo, Mi] grid.
 // Gather overwrites the complete FP32 [A, 5] gradient.
+template <bool Compact>
 inline void spread(
     const at::Tensor& p, at::Tensor& grid, int no, int ni, cudaStream_t stream
 ) {
     if (!p.size(0)) return;
-    atom_detail::stencil<false>
+    atom_detail::stencil<false, Compact>
         <<<atom_detail::block_count(p.size(0)), atom_detail::kThreads, 0, stream>>>(
-            p.data_ptr<float>(), p.size(0), atom_detail::axis(no), atom_detail::axis(ni),
+            p.data_ptr<float>(), p.size(0),
+            atom_detail::axis<Compact>(no), atom_detail::axis<Compact>(ni),
             reinterpret_cast<float2*>(grid.data_ptr<c10::complex<float>>()), nullptr, nullptr
         );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+template <bool Compact>
 inline void gather(
     const at::Tensor& p, const at::Tensor& grad_grid, at::Tensor& grad_p,
     int no, int ni, cudaStream_t stream
 ) {
     if (!p.size(0)) return;
-    atom_detail::stencil<true>
+    atom_detail::stencil<true, Compact>
         <<<atom_detail::block_count(p.size(0)), atom_detail::kThreads, 0, stream>>>(
-            p.data_ptr<float>(), p.size(0), atom_detail::axis(no), atom_detail::axis(ni),
+            p.data_ptr<float>(), p.size(0),
+            atom_detail::axis<Compact>(no), atom_detail::axis<Compact>(ni),
             nullptr, reinterpret_cast<const float2*>(grad_grid.data_ptr<c10::complex<float>>()),
             grad_p.data_ptr<float>()
         );

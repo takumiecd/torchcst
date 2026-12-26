@@ -124,6 +124,34 @@ SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_BF16 = ExecutionPlan(
 )
 
 
+def _retained_grid_plan(mode: str, precision: str) -> ExecutionPlan:
+    return ExecutionPlan(
+        "cuda_split_fourier_nufft",
+        "v1",
+        SplitFourierNufftRecipe(mode=mode, precision=precision, retain_weight=True),
+    )
+
+
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_FP32 = _retained_grid_plan(
+    "nufft_weight_compact", "fp32_exact"
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_TF32 = _retained_grid_plan(
+    "nufft_weight_compact", "tf32"
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_BF16 = _retained_grid_plan(
+    "nufft_weight_compact", "bf16"
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_FP32 = _retained_grid_plan(
+    "nufft_weight_packed", "fp32_exact"
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_TF32 = _retained_grid_plan(
+    "nufft_weight_packed", "tf32"
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_BF16 = _retained_grid_plan(
+    "nufft_weight_packed", "bf16"
+)
+
+
 def split_fourier_cuda_selector(
     precision: str = "fp32_exact",
     mode: str = "auto",

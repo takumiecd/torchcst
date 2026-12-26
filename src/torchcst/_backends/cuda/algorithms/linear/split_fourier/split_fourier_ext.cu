@@ -768,10 +768,16 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> spectral_weight
 
 // Grid synthesis and its adjoint operate in FP32. Precision selects GEMM
 // operands independently of the FP32 activation and parameter interfaces.
+template <bool Compact>
 inline PrecisionMode check_nufft_weight(
     const at::Tensor& x, const at::Tensor& p, int no, int ni, int prec_mode) {
     TORCH_CHECK(no >= 16 && ni >= 16 && no % 8 == 0 && ni % 8 == 0,
                 "nufft_weight requires dimensions >= 16 divisible by 8");
+    if constexpr (Compact) {
+        TORCH_CHECK(weight_grid::atom_detail::supports_compact(no, ni),
+                    "compact NUFFT weights require dimensions >= 512 divisible by 64");
+        TORCH_CHECK(x.dim() == 2 && x.size(0) > 0, "compact NUFFT requires a positive batch");
+    }
     check_params(p);
     check_input_matrix(x, p, ni, "x");
     TORCH_CHECK(x.scalar_type() == at::kFloat, "nufft_weight requires float32 inputs");
@@ -787,6 +793,7 @@ inline c10::ScalarType nufft_weight_dtype(PrecisionMode prec) {
     return prec == PrecisionMode::BF16 ? at::kBFloat16 : at::kFloat;
 }
 
+template <bool Compact>
 std::tuple<at::Tensor, std::optional<at::Tensor>> nufft_weight_linear_fwd(
     const at::Tensor& x,
     const at::Tensor& p,
@@ -795,16 +802,17 @@ std::tuple<at::Tensor, std::optional<at::Tensor>> nufft_weight_linear_fwd(
     int prec_mode,
     bool return_weight
 ) {
-    const auto prec = check_nufft_weight(x, p, no, ni, prec_mode);
+    const auto prec = check_nufft_weight<Compact>(x, p, no, ni, prec_mode);
     c10::cuda::CUDAGuard device_guard(p.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    auto w = weight_grid::synthesize_weight(p, no, ni, stream, nufft_weight_dtype(prec));
+    auto w = weight_grid::synthesize_weight<Compact>(p, no, ni, stream, nufft_weight_dtype(prec));
     auto y = guarded_mm(x, w.t(), prec, at::kFloat);
     std::optional<at::Tensor> saved;
     if (return_weight) saved = std::move(w);
     return std::make_tuple(std::move(y), std::move(saved));
 }
 
+template <bool Compact>
 std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_weight_linear_bwd(
     const at::Tensor& x,
     const at::Tensor& dy,
@@ -816,7 +824,7 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_weight_li
     int prec_mode,
     std::optional<at::Tensor> optional_w
 ) {
-    const auto prec = check_nufft_weight(x, p, no, ni, prec_mode);
+    const auto prec = check_nufft_weight<Compact>(x, p, no, ni, prec_mode);
     const auto weight_dtype = nufft_weight_dtype(prec);
     check_input_matrix(dy, p, no, "dy");
     TORCH_CHECK(dy.size(0) == x.size(0) && dy.scalar_type() == x.scalar_type(),
@@ -836,7 +844,7 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_weight_li
     at::Tensor x_gemm = x;
     if (compute_dx) {
         auto w = optional_w ? *optional_w
-                            : weight_grid::synthesize_weight(p, no, ni, stream, weight_dtype);
+                            : weight_grid::synthesize_weight<Compact>(p, no, ni, stream, weight_dtype);
         if (compute_dp && prec == PrecisionMode::BF16) {
             // Cast dY once for both products, after any weight reconstruction.
             std::tie(dy_gemm, x_gemm) = fast_dual_f32_to_bf16(dy, x);
@@ -847,7 +855,68 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_weight_li
         auto dw = guarded_mm(dy_gemm.t(), x_gemm, prec, at::kFloat);
         dy_gemm.reset();
         x_gemm.reset();
-        dp = weight_grid::differentiate_weight(p, std::move(dw), no, ni, stream);
+        dp = weight_grid::differentiate_weight<Compact>(p, std::move(dw), no, ni, stream);
+    }
+    return std::make_tuple(std::move(dx), std::move(dp));
+}
+
+// The packed route holds the same approximate weight in the orthogonal
+// half-bin basis. W = Uo^T W_hat Ui. X_hat = X Ui^T, Y = (X_hat W_hat^T) Uo.
+// Its saved operands must never be interpreted as spatial tensors.
+std::tuple<at::Tensor, at::Tensor, at::Tensor> nufft_packed_fwd(
+    const at::Tensor& x, const at::Tensor& p, int no, int ni, int prec_mode) {
+    const auto prec = check_nufft_weight<true>(x, p, no, ni, prec_mode);
+    c10::cuda::CUDAGuard device_guard(p.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const auto dtype = nufft_weight_dtype(prec);
+    auto w_hat = weight_grid::synthesize_weight<true>(
+        p, no, ni, stream, dtype, /*spectral=*/true);
+    auto x_hat = at::empty(x.sizes(), x.options().dtype(dtype));
+    spatial_to_spectral(x, x_hat, stream);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    auto y_hat = guarded_mm(x_hat, w_hat.t(), prec, at::kFloat);
+    auto y = at::empty_like(y_hat);
+    spectral_to_spatial(y_hat, y, stream);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return std::make_tuple(std::move(y), std::move(x_hat), std::move(w_hat));
+}
+
+std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_packed_bwd(
+    const at::Tensor& dy, const at::Tensor& p, int no, int ni, int prec_mode,
+    const std::optional<at::Tensor>& x_hat, const std::optional<at::Tensor>& w_hat) {
+    // Each example in dY has out_features columns. Swap the axes for input validation.
+    const auto prec = check_nufft_weight<true>(dy, p, ni, no, prec_mode);
+    const auto dtype = nufft_weight_dtype(prec);
+    if (x_hat) {
+        check_input_matrix(*x_hat, p, ni, "x_hat");
+        TORCH_CHECK(x_hat->size(0) == dy.size(0) && x_hat->scalar_type() == dtype,
+                    "x_hat must have dY's batch size and the requested operand dtype");
+    }
+    if (w_hat) {
+        check_input_matrix(*w_hat, p, ni, "w_hat");
+        TORCH_CHECK(w_hat->size(0) == no && w_hat->scalar_type() == dtype,
+                    "w_hat must have shape [no, ni] and the requested operand dtype");
+    }
+    if (!x_hat && !w_hat) return {std::nullopt, std::nullopt};
+
+    c10::cuda::CUDAGuard device_guard(p.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    auto dy_hat = at::empty(dy.sizes(), dy.options().dtype(dtype));
+    spatial_to_spectral(dy, dy_hat, stream);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    std::optional<at::Tensor> dx;
+    std::optional<at::Tensor> dp;
+    if (w_hat) {
+        auto dx_hat = guarded_mm(dy_hat, *w_hat, prec, at::kFloat);
+        dx = at::empty_like(dx_hat);
+        spectral_to_spatial(dx_hat, *dx, stream);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    if (x_hat) {
+        auto dw_hat = guarded_mm(dy_hat.t(), *x_hat, prec, at::kFloat);
+        dy_hat.reset();
+        dp = weight_grid::differentiate_weight<true>(
+            p, std::move(dw_hat), no, ni, stream, /*spectral=*/true);
     }
     return std::make_tuple(std::move(dx), std::move(dp));
 }
@@ -1471,17 +1540,22 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
     m.def(
         "nufft_weight_linear_fwd",
-        &nufft_weight_linear_fwd,
+        &nufft_weight_linear_fwd<false>,
         py::arg("x"), py::arg("p"), py::arg("no"), py::arg("ni"),
         py::arg("prec_mode"), py::arg("return_weight") = false
     );
     m.def(
         "nufft_weight_linear_bwd",
-        &nufft_weight_linear_bwd,
+        &nufft_weight_linear_bwd<false>,
         py::arg("x"), py::arg("dy"), py::arg("p"), py::arg("no"), py::arg("ni"),
         py::arg("compute_dx"), py::arg("compute_dp"),
         py::arg("prec_mode"), py::arg("optional_w") = std::nullopt
     );
+
+    m.def("_nufft_compact_fwd", &nufft_weight_linear_fwd<true>);
+    m.def("_nufft_compact_bwd", &nufft_weight_linear_bwd<true>);
+    m.def("_nufft_packed_fwd", &nufft_packed_fwd);
+    m.def("_nufft_packed_bwd", &nufft_packed_bwd);
 
     m.def(
         "spatial_direct_linear_fwd",

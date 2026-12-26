@@ -10,7 +10,8 @@ EXACT_MODES: tuple[str, ...] = (
     "spatial_direct",
     "matrix_free",
 )
-NUFFT_MODES: tuple[str, ...] = ("nufft", "nufft_weight")
+REDUCED_GRID_MODES: tuple[str, ...] = ("nufft_weight_compact", "nufft_weight_packed")
+NUFFT_MODES: tuple[str, ...] = ("nufft", "nufft_weight", *REDUCED_GRID_MODES)
 VALID_PRECISIONS: tuple[str, ...] = ("fp32_exact", "tf32", "bf16")
 PRECISION_TO_ENUM: dict[str, int] = {
     "fp32_exact": 0,
@@ -32,12 +33,14 @@ class SplitFourierCudaRecipe:
 class SplitFourierNufftRecipe:
     """Validated launch settings for approximate NUFFT Split Fourier CUDA execution.
 
-    For nufft_weight, precision selects the GEMMs. Inputs, outputs, parameter
-    gradients and grid transforms remain FP32. BF16 also rounds the spatial
-    weight on its final write and retains that same tensor when requested.
+    For 2-D weight synthesis, precision selects the GEMMs. Inputs, outputs,
+    parameter gradients and grid transforms remain FP32. The reduced-grid
+    modes require retention and multiply in the spatial (nufft_weight_compact)
+    or spectral (nufft_weight_packed) basis. In nufft_weight, BF16 rounds the
+    spatial weight on its final write and retains that tensor when requested.
     """
 
-    mode: str = "nufft"  # "nufft" (per input row) or "nufft_weight" (2-D synthesis)
+    mode: str = "nufft"  # Per input row by default. Weight synthesis is opt-in.
     precision: str = "fp32_exact"  # "fp32_exact", "tf32", "bf16"
     retain_weight: bool = False
 

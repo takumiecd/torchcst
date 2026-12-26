@@ -11,11 +11,17 @@ using atom_detail::kThreads;
 static_assert(atom_detail::kWidth == 8, "tile geometry assumes an 8 x 8 stencil");
 
 // A warp owns a 4 x 8 tile of all eight channels. An 8 x 8 stencil
-// intersects at most 3 x 2 such tiles, including across periodic seams.
+// intersects at most three tiles per axis, counting periodic seam
+// pieces separately. A short final column tile can be four cells wide.
 // The low byte of each entry encodes both signed offsets, biased by 7.
 constexpr int kCapacity = 64;
 constexpr int kWarp = 32;
+// Occupancy is counted before bin truncation. Only tiles with at least
+// this many contributions use double precision for the spilled terms.
+constexpr int kHot = 1024;
+constexpr int kTileValues = kWarp * 8;
 
+template <bool Compact>
 static __global__ __launch_bounds__(kThreads, 4) void bin_atoms(
     const float* __restrict__ params, int atoms, Axis ao, Axis ai,
     float* __restrict__ coeff, int* __restrict__ counts,
@@ -29,7 +35,7 @@ static __global__ __launch_bounds__(kThreads, 4) void bin_atoms(
     const Axis ax = input ? ai : ao;
     const double turns = static_cast<double>(p[input ? 3 : 1]) * ax.inv_n_speed;
     const auto z = atom_detail::carrier(lane, turns, p[input ? 4 : 2], ao, ai);
-    const auto tap = atom_detail::window<false>(turns, ax, lane & 7);
+    const auto tap = atom_detail::window<false, Compact>(turns, ax, lane & 7);
     const float re = (p[0] * z.gain) * z.re;
     const float im = (p[0] * z.gain) * z.im;
 
@@ -38,15 +44,19 @@ static __global__ __launch_bounds__(kThreads, 4) void bin_atoms(
     coeff[atom * kWarp + lane] = lane < 16 ? tap.w : ((lane & 8) ? im : re);
     const int top = __shfl_sync(kAll, tap.index, 0);
     const int left = __shfl_sync(kAll, tap.index, 8);
-    const int dr = (lane / 2) * 4 - (top & 3);
-    const int dc = (lane & 1) * 8 - (left & 7);
+    const int dr = (lane / 3) * 4 - (top & 3);
+    int dc = (lane % 3) * 8 - (left & 7);
+    // Skip the four missing columns after the last partial tile. In
+    // particular, one stencil can visit a full tile, the last four
+    // columns and then the first tile again.
+    if ((ai.extent & 7) && left + dc >= ai.extent) dc -= 4;
     bool overflow = false;
-    if (lane < 6 && dr < 8 && dc < 8) {
+    if (lane < 9 && dr < 8 && dc < 8) {
         int row = top + dr;
         int col = left + dc;
         if (row >= ao.extent) row -= ao.extent;
         if (col >= ai.extent) col -= ai.extent;
-        const int tile = (row / 4) * (ai.extent / 8) + col / 8;
+        const int tile = (row / 4) * ((ai.extent + 7) / 8) + col / 8;
         const int slot = atomicAdd(counts + tile, 1);
         if (slot < kCapacity) {
             bins[tile * kCapacity + slot] = (static_cast<unsigned>(atom) << 8)
@@ -61,8 +71,11 @@ static __global__ __launch_bounds__(kThreads, 4) void bin_atoms(
     const unsigned spilled = __ballot_sync(kAll, overflow);
     if (spilled && lane == 0) {
         const int slot = atomicAdd(queued, 1);
-        queue[2 * slot] = (static_cast<unsigned>(atom) << 6) | spilled;
-        queue[2 * slot + 1] = top * ai.extent + left;
+        // 24 atom bits plus 9 mask bits. The tile-count guard below
+        // bounds the flattened grid index by 2^30, leaving a spare bit.
+        queue[2 * slot] = (static_cast<unsigned>(atom) << 8) | (spilled & 255u);
+        queue[2 * slot + 1] = (static_cast<unsigned>(top * ai.extent + left) << 1)
+            | (spilled >> 8);
     }
 }
 
@@ -71,21 +84,25 @@ static __global__ __launch_bounds__(kThreads, 4) void bin_atoms(
 static __global__ __launch_bounds__(kThreads, 4) void add_spills(
     const float* __restrict__ coeff, const int* __restrict__ queued,
     const unsigned* __restrict__ queue, float2* __restrict__ grid,
-    int rows, int columns, int64_t plane
+    int rows, int columns, int64_t plane, const int* __restrict__ counts,
+    const int* __restrict__ hot_count, double2* __restrict__ partial
 ) {
     const int warp = blockIdx.x * (kThreads / kWarp) + threadIdx.x / kWarp;
     const int lane = threadIdx.x & 31;
     const int count = *queued;
+    const bool any_hot = *hot_count != 0;
     for (int k = warp; k < count; k += gridDim.x * (kThreads / kWarp)) {
         const unsigned entry = queue[2 * k];
-        const unsigned spilled = entry & 63;
-        const int start = queue[2 * k + 1];
+        const unsigned packed = queue[2 * k + 1];
+        const unsigned spilled = (entry & 255u) | ((packed & 1u) << 8);
+        const int start = static_cast<int>(packed >> 1);
         const int top = start / columns;
         const int left = start - top * columns;
-        const float part = coeff[(entry >> 6) * kWarp + lane];
+        const float part = coeff[(entry >> 8) * kWarp + lane];
         const int col = lane & 7;
-        int v = left + col;
-        if (v >= columns) v -= columns;
+        const bool wrap = left + col >= columns;
+        const int v = left + col - (wrap ? columns : 0);
+        const int dc = (left & 7) + col + (wrap ? (columns & 7) : 0);
         const float wi = __shfl_sync(kAll, part, 8 + col);
         #pragma unroll
         for (int j = 0; j < 2; ++j) {
@@ -93,16 +110,25 @@ static __global__ __launch_bounds__(kThreads, 4) void add_spills(
             int u = top + row;
             if (u >= rows) u -= rows;
             const float w = wi * __shfl_sync(kAll, part, row);
-            const int owner = 2 * (((top & 3) + row) / 4) + (((left & 7) + col) / 8);
+            const int owner = 3 * (((top & 3) + row) / 4) + dc / 8;
             const int64_t offset = static_cast<int64_t>(u) * columns + v;
+            // sum_tiles recycles the count of each hot tile as -(slot+1).
+            const int slot = any_hot ? -1 - counts[(u / 4) * ((columns + 7) / 8) + v / 8] : -1;
+            const int point = (u & 3) * 8 + (v & 7);
             #pragma unroll 2
             for (int h = 0; h < 8; ++h) {
                 const float cr = __shfl_sync(kAll, part, 16 + h);
                 const float ci = __shfl_sync(kAll, part, 24 + h);
                 if (spilled & (1u << owner)) {
-                    float2* dest = grid + h * plane + offset;
-                    atomicAdd(&dest->x, w * cr);
-                    atomicAdd(&dest->y, w * ci);
+                    if (slot >= 0) {
+                        double2* dst = partial + slot * kTileValues + h * kWarp + point;
+                        atomicAdd(&dst->x, static_cast<double>(w * cr));
+                        atomicAdd(&dst->y, static_cast<double>(w * ci));
+                    } else {
+                        float2* dst = grid + h * plane + offset;
+                        atomicAdd(&dst->x, w * cr);
+                        atomicAdd(&dst->y, w * ci);
+                    }
                 }
             }
         }
@@ -110,9 +136,10 @@ static __global__ __launch_bounds__(kThreads, 4) void add_spills(
 }
 
 static __global__ __launch_bounds__(kThreads, 6) void sum_tiles(
-    const float* __restrict__ coeff, const int* __restrict__ counts,
+    const float* __restrict__ coeff, int* __restrict__ counts,
     const unsigned* __restrict__ bins, float2* __restrict__ grid,
-    int tiles, int columns, int64_t plane
+    int tiles, int columns, int64_t plane, int* __restrict__ hot_count,
+    int* __restrict__ hot_tiles, double2* __restrict__ partial
 ) {
     const int tile = blockIdx.x * (kThreads / kWarp) + threadIdx.x / kWarp;
     if (tile >= tiles) return;
@@ -151,10 +178,28 @@ static __global__ __launch_bounds__(kThreads, 6) void sum_tiles(
             }
         }
     }
-    const int tr = tile / (columns / 8);
-    const int tc = tile - tr * (columns / 8);
-    const int64_t offset = static_cast<int64_t>(tr * 4 + lane / 8) * columns
-        + tc * 8 + (lane & 7);
+    if (total >= kHot) {
+        int id = 0;
+        if (lane == 0) {
+            id = atomicAdd(hot_count, 1);
+            hot_tiles[id] = tile;
+            counts[tile] = -(id + 1);
+        }
+        id = __shfl_sync(kAll, id, 0);
+        #pragma unroll
+        for (int h = 0; h < 8; ++h) {
+            partial[id * kTileValues + h * kWarp + lane] =
+                make_double2(sum[h].x, sum[h].y);
+        }
+        return;
+    }
+    const int pitch = (columns + 7) / 8;
+    const int tr = tile / pitch;
+    const int tc = tile - tr * pitch;
+    const int col = tc * 8 + (lane & 7);
+    // All lanes have participated in the shuffles before the last store.
+    if (col >= columns) return;
+    const int64_t offset = static_cast<int64_t>(tr * 4 + lane / 8) * columns + col;
     #pragma unroll
     for (int h = 0; h < 8; ++h) {
         float2* dest = grid + h * plane + offset;
@@ -162,46 +207,90 @@ static __global__ __launch_bounds__(kThreads, 6) void sum_tiles(
     }
 }
 
+// Grid-striding keeps launch geometry independent of the runtime count.
+// Each output cell is rounded once after accumulating all spilled terms.
+static __global__ void finish_hot(
+    const int* __restrict__ hot_count, const int* __restrict__ hot_tiles,
+    const double2* __restrict__ partial, float2* __restrict__ grid,
+    int columns, int64_t plane
+) {
+    const int n = *hot_count;
+    const int pitch = (columns + 7) / 8;
+    for (int i = blockIdx.x; i < n; i += gridDim.x) {
+        const int tile = hot_tiles[i];
+        const int tr = tile / pitch;
+        const int tc = tile - tr * pitch;
+        const int col = tc * 8 + (threadIdx.x & 7);
+        if (col >= columns) continue;
+        const int row = tr * 4 + ((threadIdx.x & 31) / 8);
+        const int channel = threadIdx.x / kWarp;
+        const double2 z = partial[i * kTileValues + threadIdx.x];
+        grid[channel * plane + static_cast<int64_t>(row) * columns + col] =
+            make_float2(static_cast<float>(z.x), static_cast<float>(z.y));
+    }
+}
+
 }  // namespace tile8_detail
 
 // This variant overwrites every cell of a contiguous complex64 grid.
 // Call with at::empty instead of zeroing the grid. Temporary storage
-// is 136 bytes per atom plus 260 bytes per 32 complex spatial sites.
+// is 136 bytes per atom plus 260 bytes per (possibly partial) 4 x 8 tile
+// plus two counters and a bounded 4 KiB + tile index per hot tile.
+template <bool Compact>
 inline void spread_tiled8(
     const at::Tensor& p, at::Tensor& grid, int no, int ni, cudaStream_t stream
 ) {
     const auto atoms = p.size(0);
-    const int64_t plane = static_cast<int64_t>(no / 2) * (ni / 2);
-    const int64_t tiles = plane / 32;
+    const auto ao = atom_detail::axis<Compact>(no);
+    const auto ai = atom_detail::axis<Compact>(ni);
+    const int64_t plane = static_cast<int64_t>(ao.extent) * ai.extent;
+    const int64_t tiles = static_cast<int64_t>(ao.extent / 4) * ((ai.extent + 7) / 8);
     auto* dest = reinterpret_cast<float2*>(grid.data_ptr<c10::complex<float>>());
-    if (!atoms || (no % 8) || (ni % 16) || atoms > (1 << 24) || tiles >= (1 << 25)) {
+    if (!atoms || (ao.extent % 4) || (ai.extent % 4) || atoms > (1 << 24) || tiles >= (1 << 25)) {
         C10_CUDA_CHECK(cudaMemsetAsync(dest, 0, grid.numel() * sizeof(float2), stream));
-        if (atoms) spread(p, grid, no, ni, stream);
+        if (atoms) spread<Compact>(p, grid, no, ni, stream);
         return;
     }
     constexpr int capacity = tile8_detail::kCapacity;
-    auto scratch = at::empty({atoms * 34 + tiles * (capacity + 1) + 1}, p.options());
-    auto* coeff = scratch.data_ptr<float>();
+    // A stencil costs at most six entries (nine with a partial column).
+    // Consequently at most floor(entries / kHot) tiles can be hot.
+    const int64_t entries = (ai.extent % 8 ? 9 : 6) * atoms;
+    const int64_t slots = std::min(tiles, entries / tile8_detail::kHot);
+    const int64_t wide = slots * tile8_detail::kTileValues * 4;
+    auto scratch = at::empty(
+        {wide + atoms * 34 + tiles * (capacity + 1) + 2 + slots}, p.options());
+    auto* partial = reinterpret_cast<double2*>(scratch.data_ptr<float>());
+    auto* coeff = scratch.data_ptr<float>() + wide;
     auto* bins = reinterpret_cast<unsigned*>(coeff + atoms * 32);
     auto* counts = reinterpret_cast<int*>(bins + tiles * capacity);
     auto* queued = counts + tiles;
-    auto* queue = reinterpret_cast<unsigned*>(queued + 1);
-    C10_CUDA_CHECK(cudaMemsetAsync(counts, 0, (tiles + 1) * sizeof(int), stream));
-    tile8_detail::bin_atoms
+    auto* hot_count = queued + 1;
+    auto* queue = reinterpret_cast<unsigned*>(hot_count + 1);
+    auto* hot_tiles = reinterpret_cast<int*>(queue + 2 * atoms);
+    C10_CUDA_CHECK(cudaMemsetAsync(counts, 0, (tiles + 2) * sizeof(int), stream));
+    tile8_detail::bin_atoms<Compact>
         <<<atom_detail::block_count(atoms), atom_detail::kThreads, 0, stream>>>(
-            p.data_ptr<float>(), static_cast<int>(atoms), atom_detail::axis(no),
-            atom_detail::axis(ni), coeff, counts, bins, queued, queue
+            p.data_ptr<float>(), static_cast<int>(atoms), ao, ai, coeff, counts, bins, queued, queue
         );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     tile8_detail::sum_tiles
         <<<atom_detail::block_count(tiles), atom_detail::kThreads, 0, stream>>>(
-            coeff, counts, bins, dest, static_cast<int>(tiles), ni / 2, plane
+            coeff, counts, bins, dest, static_cast<int>(tiles), ai.extent, plane,
+            hot_count, hot_tiles, partial
         );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     tile8_detail::add_spills<<<128, atom_detail::kThreads, 0, stream>>>(
-        coeff, queued, queue, dest, no / 2, ni / 2, plane
+        coeff, queued, queue, dest, ao.extent, ai.extent, plane, counts, hot_count, partial
     );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (slots) {
+        tile8_detail::finish_hot
+            <<<static_cast<unsigned>(std::min<int64_t>(slots, 128)),
+               tile8_detail::kTileValues, 0, stream>>>(
+                hot_count, hot_tiles, partial, dest, ai.extent, plane
+            );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
 }
 
 }  // namespace torchcst::split_fourier::weight_grid_detail
