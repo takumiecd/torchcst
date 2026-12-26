@@ -233,6 +233,10 @@ class _SplitFourierWeightFn(torch.autograd.Function):
         ext = get_extension(p.device)
         ctx.grid = grid
         fwd = ext.nufft_weight_linear_fwd if grid else ext.spectral_weight_linear_fwd
+        if grid and not ctx.needs_input_grad[0]:
+            # Only dX uses the synthesized weight. An input without gradients
+            # is common in the first layer and when training a frozen prefix.
+            retain_weight = False
         y, maybe_w = fwd(x, p, no, ni, prec_enum, retain_weight)
         if retain_weight and maybe_w is not None:
             ctx.save_for_backward(x, p, maybe_w)

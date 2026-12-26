@@ -172,8 +172,7 @@ class TestNufftWeight:
             y = layer(x)
         assert bench._rel_l2(y, y64) <= 1e-4
         assert y.requires_grad == (req_x or req_p)
-        if req_x:
-            assert ((no, ni) in saved) == plan.recipe.retain_weight
+        assert ((no, ni) in saved) == (req_x and plan.recipe.retain_weight)
         if req_x or req_p:
             y.backward(dy)
         if req_x:
@@ -209,6 +208,33 @@ class TestNufftWeight:
         assert bench._rel_l2(dx, dx64) <= 1e-4
         for k in range(5):
             assert bench._rel_l2(dp[:, k], dp64[:, k]) <= 2e-4
+
+    @torch.no_grad()
+    def test_graph_replay_changes_tile_occupancy(self, cuda_ampere, plan):
+        # A single graph must handle empty tiles and more spills than the
+        # number of warps draining the queue, with no stale entries.
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            torch.manual_seed(484)
+            layer = _layer(plan, 128, 128, 1537)
+            p = layer.atoms.p
+            scattered = p.clone()
+            clustered = scattered.clone()
+            clustered[:, 0].fill_(1.0 / len(p))
+            clustered[:, 1:].zero_()
+            x = torch.randn(9, 128, device="cuda")
+            layer(x)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                y = layer(x)
+            for q in (scattered, clustered, scattered):
+                p.copy_(q)
+                graph.replay()
+                with torch.enable_grad():
+                    ref, *_ = bench._reference_linear_fp64(x, p, 128, 128, chunk=256)
+                assert bench._rel_l2(y, ref) <= 1e-4
+        stream.synchronize()
 
     def test_four_step_cst_adam_graph_replay(self, cuda_ampere, plan):
         stream = torch.cuda.Stream()

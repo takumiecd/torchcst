@@ -456,6 +456,8 @@ def test_nufft_weight_plan_contract(plan):
     for ctx in (
         _context(8, 16),
         _context(20, 16),
+        _context(batch=2**31),
+        _context(atoms=2**31),
         _context(16, 28),
         _context(deterministic=True),
         _context(precision=PrecisionPolicy(autocast=False, allow_tf32=True)),

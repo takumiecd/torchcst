@@ -330,6 +330,8 @@ class SplitFourierNufftAlgorithm(Algorithm[SplitFourierNufftRecipe]):
         if recipe.mode == "nufft_weight" and dims is not None:
             if any(n < 16 or n % 8 for n in dims):
                 reasons.append("nufft_weight requires both dimensions >= 16 and divisible by 8")
+            if max(*dims, context.m, context.atom_count) > 2**31 - 1:
+                reasons.append("nufft_weight requires dimensions and counts that fit int32")
             if context.workspace_limit_bytes is not None:
                 reasons.append("nufft_weight cannot guarantee a fixed FFT workspace limit")
         if not reasons and dims is not None and context.workspace_limit_bytes is not None:
