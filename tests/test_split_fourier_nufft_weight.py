@@ -207,7 +207,10 @@ def test_ffn_mixed_matmul_policy_restores_flags(monkeypatch):
     ):
         pytest.fail("TF32 was disabled")
     monkeypatch.setattr(bench, "_matmul_flags", lambda: (*old[:2], None, None))
-    with pytest.raises(RuntimeError, match="BF16 reduction"), bench._matmul_policy("dense_bf16"):
+    with (
+        pytest.raises(RuntimeError, match="BF16 reduction"),
+        bench._matmul_policy("dense_bf16"),
+    ):
         pytest.fail("BF16 reduction precision was unavailable")
 
 
@@ -564,4 +567,53 @@ def test_mixed_grid_graph_replays_changed_operands(cuda_ampere, plan):
             dp_ref[0, 0] = len(x) * g * z
             for got, ref in ((y, y_ref), (dx, dx_ref), (dp, dp_ref)):
                 torch.testing.assert_close(got, ref, rtol=rtol, atol=5e-5)
+    stream.synchronize()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "compact,no,ni,atoms",
+    [
+        pytest.param(False, 2048, 2576, 16385, id="partial-16x16"),
+        pytest.param(True, 6144, 1536, 86019, id="compact-8x8"),
+        pytest.param(False, 8192, 2048, 262145, id="max-bins", marks=pytest.mark.slow),
+    ],
+)
+def test_ordered_gather_replays_every_row(cuda_ampere, compact, no, ni, atoms):
+    from torchcst._backends.cuda.algorithms.linear.split_fourier.executor import (
+        get_extension,
+    )
+
+    ext = get_extension()
+    backward = ext._nufft_compact_bwd if compact else ext.nufft_weight_linear_bwd
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        gen = torch.Generator(device="cuda").manual_seed(361)
+        x = torch.randn(16, ni, device="cuda", generator=gen)
+        dy = torch.randn(16, no, device="cuda", generator=gen)
+        points = torch.randn(atoms, 5, device="cuda", generator=gen)
+        points[:, 1].mul_(no * _speed(no))
+        points[:, 3].mul_(ni * _speed(ni))
+        p = points.clone()
+
+        def vjp(q):
+            return backward(x, dy, q, no, ni, False, True, 0, None)[1]
+
+        for _ in range(3):
+            vjp(p)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            dp = vjp(p)
+        crowded = points.clone()
+        crowded[:, 1] = -no * _speed(no)
+        crowded[:, 3] = 0.0
+        for changed in (points, crowded, points.flip(0)):
+            p.copy_(changed)
+            graph.replay()
+            # With fixed X and dY each dP row is independent. Split into
+            # small direct gathers to bypass the permutation in the oracle.
+            expected = torch.cat([vjp(chunk) for chunk in p.split(16383)])
+            assert torch.isfinite(dp).all()
+            assert torch.equal(dp.view(torch.int32), expected.view(torch.int32))
     stream.synchronize()

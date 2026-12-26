@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "half_bin_transform.cuh"
+#include "weight_grid_gather.cuh"
 #include "weight_grid_spread_tiled.cuh"
 
 namespace torchcst::split_fourier::weight_grid_detail {
@@ -194,7 +195,7 @@ inline at::Tensor differentiate_weight(
     spectrum.reset();
 
     auto grad_p = at::empty_like(p);
-    gather<Compact>(p, grid, grad_p, no, ni, stream);
+    gather_order::gather_by_tile<Compact>(p, grid, grad_p, no, ni, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return grad_p;
 }

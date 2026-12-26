@@ -221,7 +221,7 @@ __device__ __forceinline__ float sum_warp(float x) {
     return x;
 }
 
-template <bool Backward, bool Compact>
+template <bool Backward, bool Compact, bool Ordered = false>
 __global__ __launch_bounds__(kThreads, 4) void stencil(
     const float* __restrict__ params,
     int64_t atoms,
@@ -229,11 +229,13 @@ __global__ __launch_bounds__(kThreads, 4) void stencil(
     Axis ai,
     float2* __restrict__ grid,
     const float2* __restrict__ grad_grid,
-    float* __restrict__ grad_params
+    float* __restrict__ grad_params,
+    const int* __restrict__ order
 ) {
-    const int64_t atom = static_cast<int64_t>(blockIdx.x) * (kThreads / 32)
+    const int64_t slot = static_cast<int64_t>(blockIdx.x) * (kThreads / 32)
         + (threadIdx.x >> 5);
-    if (atom >= atoms) return;
+    if (slot >= atoms) return;
+    const int64_t atom = Ordered ? order[slot] : slot;
     const int lane = threadIdx.x & 31;
     const float* p = params + atom * 5;
     const float a = p[0];
@@ -347,7 +349,7 @@ inline void spread(
         <<<atom_detail::block_count(p.size(0)), atom_detail::kThreads, 0, stream>>>(
             p.data_ptr<float>(), p.size(0),
             atom_detail::axis<Compact>(no), atom_detail::axis<Compact>(ni),
-            reinterpret_cast<float2*>(grid.data_ptr<c10::complex<float>>()), nullptr, nullptr
+            reinterpret_cast<float2*>(grid.data_ptr<c10::complex<float>>()), nullptr, nullptr, nullptr
         );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -363,7 +365,7 @@ inline void gather(
             p.data_ptr<float>(), p.size(0),
             atom_detail::axis<Compact>(no), atom_detail::axis<Compact>(ni),
             nullptr, reinterpret_cast<const float2*>(grad_grid.data_ptr<c10::complex<float>>()),
-            grad_p.data_ptr<float>()
+            grad_p.data_ptr<float>(), nullptr
         );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
