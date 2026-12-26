@@ -109,7 +109,7 @@ inline void launch_weight_grid_pairs(
 inline at::Tensor synthesize_weight(
     const at::Tensor& p, int no, int ni, cudaStream_t stream) {
     if (p.size(0) == 0) return at::zeros({no, ni}, p.options());
-    auto grid = at::zeros({8, no / 2, ni / 2}, p.options().dtype(at::kComplexFloat));
+    auto grid = at::empty({8, no / 2, ni / 2}, p.options().dtype(at::kComplexFloat));
     spread_tiled8(p, grid, no, ni, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     auto spectrum = at::fft_ifft2(

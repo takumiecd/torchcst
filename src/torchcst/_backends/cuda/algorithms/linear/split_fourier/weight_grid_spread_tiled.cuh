@@ -19,7 +19,7 @@ constexpr int kWarp = 32;
 static __global__ __launch_bounds__(kThreads, 4) void bin_atoms(
     const float* __restrict__ params, int atoms, Axis ao, Axis ai,
     float* __restrict__ coeff, int* __restrict__ counts,
-    unsigned* __restrict__ bins, float2* __restrict__ grid
+    unsigned* __restrict__ bins, int* __restrict__ queued, unsigned* __restrict__ queue
 ) {
     const int atom = blockIdx.x * (kThreads / kWarp) + threadIdx.x / kWarp;
     if (atom >= atoms) return;
@@ -56,30 +56,54 @@ static __global__ __launch_bounds__(kThreads, 4) void bin_atoms(
         }
     }
 
-    // A dense cluster cannot drop an atom or overrun a bin. Only the parts
-    // that lost a slot use atomicAdd on the caller's initially zero grid.
-    // No other kernel touches this grid until bin_atoms has completed.
+    // At most one pair per atom. Keeping spills separate frees the tile
+    // kernel to overwrite every grid cell, including untouched ones.
     const unsigned spilled = __ballot_sync(kAll, overflow);
-    if (!spilled) return;
-    const int col = lane & 7;
-    const int v = __shfl_sync(kAll, tap.index, 8 + col);
-    const float wi = __shfl_sync(kAll, tap.w, 8 + col);
-    const int64_t plane = static_cast<int64_t>(ao.extent) * ai.extent;
-    #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const int row = lane / 8 + j * 4;
-        const int u = __shfl_sync(kAll, tap.index, row);
-        const float w = wi * __shfl_sync(kAll, tap.w, row);
-        const int owner = 2 * (((top & 3) + row) / 4) + (((left & 7) + col) / 8);
-        const int64_t offset = static_cast<int64_t>(u) * ai.extent + v;
-        #pragma unroll 2
-        for (int h = 0; h < 8; ++h) {
-            const float cr = __shfl_sync(kAll, re, h);
-            const float ci = __shfl_sync(kAll, im, h);
-            if (spilled & (1u << owner)) {
-                float2* dest = grid + h * plane + offset;
-                atomicAdd(&dest->x, w * cr);
-                atomicAdd(&dest->y, w * ci);
+    if (spilled && lane == 0) {
+        const int slot = atomicAdd(queued, 1);
+        queue[2 * slot] = (static_cast<unsigned>(atom) << 6) | spilled;
+        queue[2 * slot + 1] = top * ai.extent + left;
+    }
+}
+
+// A fixed, small grid is enough to drain rare spills. For a concentrated
+// input, grid-striding keeps the queue bounded without a host synchronization.
+static __global__ __launch_bounds__(kThreads, 4) void add_spills(
+    const float* __restrict__ coeff, const int* __restrict__ queued,
+    const unsigned* __restrict__ queue, float2* __restrict__ grid,
+    int rows, int columns, int64_t plane
+) {
+    const int warp = blockIdx.x * (kThreads / kWarp) + threadIdx.x / kWarp;
+    const int lane = threadIdx.x & 31;
+    const int count = *queued;
+    for (int k = warp; k < count; k += gridDim.x * (kThreads / kWarp)) {
+        const unsigned entry = queue[2 * k];
+        const unsigned spilled = entry & 63;
+        const int start = queue[2 * k + 1];
+        const int top = start / columns;
+        const int left = start - top * columns;
+        const float part = coeff[(entry >> 6) * kWarp + lane];
+        const int col = lane & 7;
+        int v = left + col;
+        if (v >= columns) v -= columns;
+        const float wi = __shfl_sync(kAll, part, 8 + col);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int row = lane / 8 + j * 4;
+            int u = top + row;
+            if (u >= rows) u -= rows;
+            const float w = wi * __shfl_sync(kAll, part, row);
+            const int owner = 2 * (((top & 3) + row) / 4) + (((left & 7) + col) / 8);
+            const int64_t offset = static_cast<int64_t>(u) * columns + v;
+            #pragma unroll 2
+            for (int h = 0; h < 8; ++h) {
+                const float cr = __shfl_sync(kAll, part, 16 + h);
+                const float ci = __shfl_sync(kAll, part, 24 + h);
+                if (spilled & (1u << owner)) {
+                    float2* dest = grid + h * plane + offset;
+                    atomicAdd(&dest->x, w * cr);
+                    atomicAdd(&dest->y, w * ci);
+                }
             }
         }
     }
@@ -94,7 +118,6 @@ static __global__ __launch_bounds__(kThreads, 6) void sum_tiles(
     if (tile >= tiles) return;
     const int lane = threadIdx.x & 31;
     const int total = counts[tile];
-    if (!total) return;
     const int n = total > kCapacity ? kCapacity : total;
     const unsigned* list = bins + tile * kCapacity;
     const unsigned lo = lane < n ? list[lane] : 0u;
@@ -135,47 +158,49 @@ static __global__ __launch_bounds__(kThreads, 6) void sum_tiles(
     #pragma unroll
     for (int h = 0; h < 8; ++h) {
         float2* dest = grid + h * plane + offset;
-        if (total > kCapacity) {
-            const float2 tail = *dest;
-            sum[h].x += tail.x;
-            sum[h].y += tail.y;
-        }
         *dest = sum[h];
     }
 }
 
 }  // namespace tile8_detail
 
-// Same zero-grid and stream contract as spread. The two kernels allocate
-// 128 bytes per atom plus 260 bytes per 32 complex spatial sites.
+// This variant overwrites every cell of a contiguous complex64 grid.
+// Call with at::empty instead of zeroing the grid. Temporary storage
+// is 136 bytes per atom plus 260 bytes per 32 complex spatial sites.
 inline void spread_tiled8(
     const at::Tensor& p, at::Tensor& grid, int no, int ni, cudaStream_t stream
 ) {
     const auto atoms = p.size(0);
-    if (!atoms) return;
     const int64_t plane = static_cast<int64_t>(no / 2) * (ni / 2);
     const int64_t tiles = plane / 32;
-    if ((no % 8) || (ni % 16) || atoms > (1 << 24) || tiles >= (1 << 25)) {
-        spread(p, grid, no, ni, stream);
+    auto* dest = reinterpret_cast<float2*>(grid.data_ptr<c10::complex<float>>());
+    if (!atoms || (no % 8) || (ni % 16) || atoms > (1 << 24) || tiles >= (1 << 25)) {
+        C10_CUDA_CHECK(cudaMemsetAsync(dest, 0, grid.numel() * sizeof(float2), stream));
+        if (atoms) spread(p, grid, no, ni, stream);
         return;
     }
     constexpr int capacity = tile8_detail::kCapacity;
-    auto scratch = at::empty({atoms * 32 + tiles * (capacity + 1)}, p.options());
+    auto scratch = at::empty({atoms * 34 + tiles * (capacity + 1) + 1}, p.options());
     auto* coeff = scratch.data_ptr<float>();
-    auto* counts = reinterpret_cast<int*>(coeff + atoms * 32);
-    auto* bins = reinterpret_cast<unsigned*>(counts + tiles);
-    auto* dest = reinterpret_cast<float2*>(grid.data_ptr<c10::complex<float>>());
-    C10_CUDA_CHECK(cudaMemsetAsync(counts, 0, tiles * sizeof(int), stream));
+    auto* bins = reinterpret_cast<unsigned*>(coeff + atoms * 32);
+    auto* counts = reinterpret_cast<int*>(bins + tiles * capacity);
+    auto* queued = counts + tiles;
+    auto* queue = reinterpret_cast<unsigned*>(queued + 1);
+    C10_CUDA_CHECK(cudaMemsetAsync(counts, 0, (tiles + 1) * sizeof(int), stream));
     tile8_detail::bin_atoms
         <<<atom_detail::block_count(atoms), atom_detail::kThreads, 0, stream>>>(
             p.data_ptr<float>(), static_cast<int>(atoms), atom_detail::axis(no),
-            atom_detail::axis(ni), coeff, counts, bins, dest
+            atom_detail::axis(ni), coeff, counts, bins, queued, queue
         );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     tile8_detail::sum_tiles
         <<<atom_detail::block_count(tiles), atom_detail::kThreads, 0, stream>>>(
             coeff, counts, bins, dest, static_cast<int>(tiles), ni / 2, plane
         );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    tile8_detail::add_spills<<<128, atom_detail::kThreads, 0, stream>>>(
+        coeff, queued, queue, dest, no / 2, ni / 2, plane
+    );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
