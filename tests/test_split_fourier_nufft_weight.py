@@ -133,6 +133,10 @@ class TestNufftWeight:
         "no,ni,req_x,req_p",
         [
             (24, 40, True, True),
+            (256, 1024, True, True),
+            (2048, 256, True, True),
+            (512, 4096, True, True),
+            (4096, 1024, True, True),
             (64, 16, True, False),
             (16, 64, False, True),
             (16, 16, False, False),
@@ -147,6 +151,8 @@ class TestNufftWeight:
         p = layer.atoms.p.requires_grad_(req_p)
         with torch.no_grad():
             p.normal_()
+            p[:, 1].mul_(no * _speed(no))
+            p[:, 3].mul_(ni * _speed(ni))
             p[0, 0] = 0
             p[1, 1] = (no + 3) * _speed(no)
             p[1, 3] = -ni * _speed(ni)
