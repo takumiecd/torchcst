@@ -188,6 +188,28 @@ class TestNufftWeight:
         else:
             assert p.grad is None
 
+    @pytest.mark.parametrize("no,ni", [(16, 16), (256, 1024)])
+    def test_concentrated_atoms_and_grid_wrap(self, cuda_ampere, plan, no, ni):
+        # More than 64 atoms cross the same tile. The fallback must include
+        # every overflowing contribution, even on the smallest periodic grid.
+        torch.manual_seed(7823)
+        layer = _layer(plan, no, ni, 513)
+        p = layer.atoms.p
+        with torch.no_grad():
+            p.normal_()
+            p[:, 1].mul_(0.1).add_(_speed(no) * no)
+            p[:, 3].mul_(0.1)
+            p[::9, 0] = 0
+            p[::11, 2] = math.pi / 4
+        x = torch.randn(7, ni, device="cuda", requires_grad=True)
+        y64, dx64, dp64, dy = bench._reference_linear_fp64(x, p, no, ni)
+        y = layer(x)
+        dx, dp = torch.autograd.grad(y, (x, p), dy)
+        assert bench._rel_l2(y, y64) <= 1e-4
+        assert bench._rel_l2(dx, dx64) <= 1e-4
+        for k in range(5):
+            assert bench._rel_l2(dp[:, k], dp64[:, k]) <= 2e-4
+
     def test_four_step_cst_adam_graph_replay(self, cuda_ampere, plan):
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())

@@ -12,7 +12,7 @@
 #include <utility>
 
 #include "half_bin_transform.cuh"
-#include "weight_grid_spread.cuh"
+#include "weight_grid_spread_tiled.cuh"
 
 namespace torchcst::split_fourier::weight_grid_detail {
 
@@ -337,7 +337,7 @@ inline at::Tensor synthesize_weight(
     const at::Tensor& p, int no, int ni, cudaStream_t stream) {
     if (p.size(0) == 0) return at::zeros({no, ni}, p.options());
     auto grid = at::zeros({8, no / 2, ni / 2}, p.options().dtype(at::kComplexFloat));
-    spread(p, grid, no, ni, stream);
+    spread_tiled8(p, grid, no, ni, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     at::Tensor packed;
     if (pruned::supported(no, ni)) {
