@@ -62,8 +62,32 @@ def test_ffn_oracle_does_not_mask_a_bad_coordinate():
         bench._check_ffn_errors(errors, broken, dp)
 
 
+@pytest.mark.parametrize(
+    "precision,tol,grad_tol",
+    [("fp32_exact", 1e-4, 2e-4), ("tf32", 1e-3, 2e-3), ("bf16", 6e-3, 1e-2)],
+)
+def test_ffn_oracle_enforces_precision_limits_per_output_and_coordinate(
+    precision, tol, grad_tol
+):
+    dp = torch.ones(4, 5, dtype=torch.float64)
+    bench._check_ffn_errors(
+        (tol, tol, 0), dp * (1 + 0.99 * grad_tol), dp, precision=precision
+    )
+    for errors in ((1.01 * tol, 0, 0), (0, 1.01 * tol, 0)):
+        with pytest.raises(ValueError, match="FFN oracle failed"):
+            bench._check_ffn_errors(errors, dp, dp, precision=precision)
+    for j in range(5):
+        bad = dp.clone()
+        bad[:, j] += 1.01 * grad_tol
+        errors = (0, 0, bench._rel_l2(bad, dp))
+        assert errors[-1] < grad_tol
+        with pytest.raises(ValueError, match="columns"):
+            bench._check_ffn_errors(errors, bad, dp, precision=precision)
+
+
 def test_full_token_ffns_are_opt_in_and_use_no_decay_arm_pairs():
-    assert not any(ffn for ffn, _, _ in bench._moment_cases(set(), set()))
+    default = list(bench._moment_cases(set(), set()))
+    assert len(default) == 61 and not any(ffn for ffn, _, _ in default)
     labels = {"ffn_2048x512_112d", "ffn_1024x4096_112d"}
     cases = list(bench._moment_cases(labels, set()))
     assert len(cases) == 20
@@ -90,6 +114,35 @@ def test_full_token_ffns_are_opt_in_and_use_no_decay_arm_pairs():
         list(bench._moment_cases(labels, {"dense_adam_eager", "typo"}))
 
 
+def test_reduced_grid_ffns_require_explicit_eligible_shapes_and_arms():
+    labels = {"ffn_2048x512_112d", "ffn_768x3072_56d"}
+    arms = {
+        f"cuda_nufft_weight_{kind}_retain_{precision}_cst_adam_{mode}"
+        for kind in ("compact", "packed")
+        for precision in ("fp32", "tf32", "bf16")
+        for mode in ("eager", "graph")
+    }
+    cases = list(bench._moment_cases(labels, arms))
+    assert len(cases) == 2 * len(arms)
+    assert {shape for _, shape, _ in cases} == {
+        (2048, 512, 57344, 1536),
+        (768, 3072, 43008, 1536),
+    }
+    assert {arm[0] for _, _, arm in cases} == arms
+    for ffn, _, (name, backend, opt, graph) in cases:
+        assert ffn and opt == "cst_adam"
+        mode = "graph" if graph else "eager"
+        assert name == f"{backend}_cst_adam_{mode}"
+        plan = bench._select_moment_linear_plan(backend)
+        REGISTRY.validate_plan(plan)
+        assert plan.recipe.retain_weight
+        precision = plan.recipe.precision.removesuffix("_exact")
+        assert backend == f"cuda_{plan.recipe.mode}_retain_{precision}"
+    for unsupported in (set(), {"ffn_1024x256_112d"}, labels | {"ffn_128x512_56d"}):
+        with pytest.raises(ValueError, match="D >= 512"):
+            list(bench._moment_cases(unsupported, arms))
+
+
 def test_ffn_uses_mode_matched_dense_reference_only():
     def row(name, ms):
         return bench.BenchRow(
@@ -98,12 +151,17 @@ def test_ffn_uses_mode_matched_dense_reference_only():
 
     graph = row("cuda_nufft_weight_fp32_cst_adam_graph", 4)
     eager = row("cuda_nufft_weight_fp32_cst_adam_eager", 10)
-    rows = [row("dense_adam_graph", 2), graph, eager]
+    compact = row("cuda_nufft_weight_compact_retain_fp32_cst_adam_graph", 5)
+    tf32 = row("cuda_nufft_weight_compact_retain_tf32_cst_adam_graph", 1)
+    bf16 = row("cuda_nufft_weight_packed_retain_bf16_cst_adam_eager", 1)
+    rows = [row("dense_adam_graph", 2), graph, eager, compact, tf32, bf16]
     bench._attach_speedups(rows)
     assert graph.speedup_vs_dense == 0.5
     assert eager.speedup_vs_dense is None
     bench._attach_speedups([*rows, row("dense_adam_eager", 3)])
     assert eager.speedup_vs_dense == 0.3
+    assert compact.speedup_vs_dense == 0.4
+    assert tf32.speedup_vs_dense is bf16.speedup_vs_dense is None
 
 
 @pytest.fixture

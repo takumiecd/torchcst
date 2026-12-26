@@ -19,6 +19,8 @@ Suite 3 (moment_opt):
     + fused CSTAdam/CSTAdamW/CSTRMSprop in eager and capturable=True CUDA Graph modes.
     Opt into full-token FFNs with --moment-shapes ffn_2048x512_112d,ffn_512x2048_112d.
     These shapes compare FP32 Adam and CSTAdam without weight decay, in both modes.
+    Select compact or packed weight plans explicitly with --arms for D >= 512.
+    Only FP32 arms report speedups against the FP32 Dense reference.
 
 Suite 4 (multilayer):
     12-layer Transformer multi-table benchmark (24 tables = Q/K, 48 tables = Q/K/V/O,
@@ -56,6 +58,12 @@ from torchcst._backends.cuda.algorithms.linear.split_fourier import (
     SPLIT_FOURIER_CUDA_MATRIX_FREE_TF32,
     SPLIT_FOURIER_CUDA_NUFFT_BF16,
     SPLIT_FOURIER_CUDA_NUFFT_FP32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_BF16,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_FP32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_TF32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_BF16,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_FP32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_TF32,
     SPLIT_FOURIER_CUDA_SPATIAL_DIRECT_BF16,
     SPLIT_FOURIER_CUDA_SPATIAL_DIRECT_FP32,
     SPLIT_FOURIER_CUDA_SPECTRAL_WEIGHT_BF16,
@@ -191,17 +199,26 @@ def _check_linear_correctness(
     dx, dp = torch.autograd.grad(y, (x, layer.atoms.p), dy)
     res = (_rel_l2(y, y64), _rel_l2(dx, dx64), _rel_l2(dp, dp64))
     if check_ffn:
-        _check_ffn_errors(res, dp, dp64)
+        _check_ffn_errors(res, dp, dp64, precision=plan.recipe.precision)
     del layer, x, y64, dx64, dp64, dy, y, dx, dp
     gc.collect()
     torch.cuda.empty_cache()
     return res
 
 
-def _check_ffn_errors(errors, dp, dp64):
+# Relative L2 limits for (Y and dX, each dP coordinate) against the FP64 oracle.
+FFN_TOLERANCES = {
+    "fp32_exact": (1e-4, 2e-4),
+    "tf32": (1e-3, 2e-3),
+    "bf16": (6e-3, 1e-2),
+}
+
+
+def _check_ffn_errors(errors, dp, dp64, *, precision="fp32_exact"):
     # Keep the published aggregate metric and guard each coordinate separately.
+    tol, grad_tol = FFN_TOLERANCES[precision]
     columns = tuple(_rel_l2(dp[:, j], dp64[:, j]) for j in range(5))
-    if not (all(v <= 1e-4 for v in errors[:2]) and all(v <= 2e-4 for v in columns)):
+    if not (all(v <= tol for v in errors[:2]) and all(v <= grad_tol for v in columns)):
         raise ValueError(f"FFN oracle failed: (Y, dX, dP)={errors}, columns={columns}")
 
 
@@ -551,7 +568,7 @@ MOMENT_OPT_SHAPES: tuple[tuple[str, int, int, int, int], ...] = (
 # projection: 4096 is absolute, while e.g. 112d denotes 112 * min(no, ni).
 FFN_SHAPES = tuple(
     (f"ffn_{no}x{ni}_{suffix}", no, ni, atoms, 24 * 64)
-    for d in (128, 256, 512, 1024, 1536, 2048)
+    for d in (128, 256, 512, 768, 1024, 1536, 2048)
     for no, ni in ((4 * d, d), (d, 4 * d))
     for suffix, atoms in (
         ("4096", 4096),
@@ -572,6 +589,23 @@ FFN_ARMS = tuple(
     )
     for mode in ("eager", "graph")
 )
+FFN_REDUCED_PLANS = {
+    "cuda_nufft_weight_compact_retain_fp32": SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_FP32,
+    "cuda_nufft_weight_compact_retain_tf32": SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_TF32,
+    "cuda_nufft_weight_compact_retain_bf16": SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_BF16,
+    "cuda_nufft_weight_packed_retain_fp32": SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_FP32,
+    "cuda_nufft_weight_packed_retain_tf32": SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_TF32,
+    "cuda_nufft_weight_packed_retain_bf16": SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_BF16,
+}
+FFN_REDUCED_ARMS = tuple(
+    (f"{backend}_cst_adam_{mode}", backend, "cst_adam", mode == "graph", "all")
+    for backend in FFN_REDUCED_PLANS
+    for mode in ("eager", "graph")
+)
+FFN_MIXED_PRECISION_ARMS = {
+    name for name, backend, *_ in FFN_REDUCED_ARMS
+    if FFN_REDUCED_PLANS[backend].recipe.precision != "fp32_exact"
+}
 
 # (arm_name, backend_kind, opt_kind, use_graph, scope)
 # scope: "all", "non_wide", "mlp_only", "wide_only", "wide_4096"
@@ -614,15 +648,22 @@ def _moment_cases(shape_filter: set[str], arm_filter: set[str]):
     unknown = requested.difference(s[0] for s in FFN_SHAPES)
     if unknown:
         raise ValueError(f"unknown full-token FFN shapes: {sorted(unknown)}")
+    ffn_arms = FFN_ARMS
+    if arm_filter.intersection(arm[0] for arm in FFN_REDUCED_ARMS):
+        if not requested or any(
+            min(no, ni) < 512 for label, no, ni, _, _ in FFN_SHAPES if label in requested
+        ):
+            raise ValueError("compact and packed arms require full-token FFNs with D >= 512")
+        ffn_arms += FFN_REDUCED_ARMS
     if requested and arm_filter:
-        names = {arm[0] for arm in FFN_ARMS}
+        names = {arm[0] for arm in ffn_arms}
         if not names.intersection(arm_filter):
             raise ValueError("no selected arms apply to full-token FFNs")
         if requested == shape_filter and not arm_filter <= names:
             raise ValueError(f"unknown full-token FFN arms: {sorted(arm_filter - names)}")
     for ffn, shapes, arms in (
         (False, MOMENT_OPT_SHAPES, MOMENT_OPT_ARMS),
-        (True, FFN_SHAPES, FFN_ARMS),
+        (True, FFN_SHAPES, ffn_arms),
     ):
         for label, no, ni, atoms, batch in shapes:
             if (shape_filter or ffn) and label not in shape_filter:
@@ -635,6 +676,8 @@ def _moment_cases(shape_filter: set[str], arm_filter: set[str]):
 
 
 def _select_moment_linear_plan(backend_kind: str):
+    if backend_kind in FFN_REDUCED_PLANS:
+        return FFN_REDUCED_PLANS[backend_kind]
     if backend_kind == "dense":
         return None
     if backend_kind == "torch":
@@ -1083,6 +1126,9 @@ def _run_multilayer_arm(
 def _attach_speedups(rows: list[BenchRow]) -> None:
     grouped: dict[tuple[str, int, int | None, int, int], list[BenchRow]] = {}
     for row in rows:
+        # The full-token FFN suite has only FP32 references.
+        if row.suite == "moment_opt" and row.arm in FFN_MIXED_PRECISION_ARMS:
+            continue
         key = (row.suite, row.width, row.in_width, row.batch, row.atoms)
         grouped.setdefault(key, []).append(row)
     for group in grouped.values():
@@ -1230,7 +1276,7 @@ def build_parser() -> argparse.ArgumentParser:
             f"(default all Suite 3: {','.join(s[0] for s in MOMENT_OPT_SHAPES)}; "
             f"also supports {','.join(s[0] for s in MULTILAYER_CONFIGS)}). "
             "Opt-in moment_opt FFNs use ffn_<out>x<in>_<count>, e.g. ffn_2048x512_112d. "
-            "Use 4:1 or 1:4 with D=128/256/512/1024/1536/2048, "
+            "Use 4:1 or 1:4 with D=128/256/512/768/1024/1536/2048, "
             "count=4096/28d/56d/90d/112d, batch=1536."
         ),
     )
@@ -1245,7 +1291,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--arms",
         default="",
-        help="Optional comma-separated filter of arm names to execute.",
+        help=(
+            "Optional comma-separated arm names. For full-token FFNs with D >= 512, "
+            "explicitly select cuda_nufft_weight_{compact,packed}_retain_"
+            "{fp32,tf32,bf16}_cst_adam_{eager,graph}. Only FP32 has a Dense reference."
+        ),
     )
     parser.add_argument(
         "--skip-correctness", action="store_true", help="Skip FP64 correctness check before timing."
