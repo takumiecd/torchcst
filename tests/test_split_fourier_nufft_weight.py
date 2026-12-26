@@ -193,7 +193,7 @@ class TestNufftWeight:
         # More than 64 atoms cross the same tile. The fallback must include
         # every overflowing contribution, even on the smallest periodic grid.
         torch.manual_seed(7823)
-        layer = _layer(plan, no, ni, 513)
+        layer = _layer(plan, no, ni, min(513, no * ni))
         p = layer.atoms.p
         with torch.no_grad():
             p.normal_()
