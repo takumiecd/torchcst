@@ -27,10 +27,10 @@ __global__ void weight_grid_scales(float* scales, int no, int ni) {
     const bool out = j < no / 4;
     const int n = out ? no : ni;
     const int q = (out ? j : j - no / 4) - n / 8;
-    constexpr double i0_beta_over_width = 81514212.25128923;  // I0(23)/10
-    constexpr double pi_width = 31.4159265358979323846;
+    constexpr double i0_beta_over_width = atom_detail::kI0Beta / atom_detail::kWidth;
+    constexpr double pi_width = kPi * atom_detail::kWidth;
     const double arg = pi_width * q / (n / 2);
-    const double t = sqrt(23.0 * 23.0 - arg * arg);
+    const double t = sqrt(atom_detail::kBeta * atom_detail::kBeta - arg * arg);
     scales[j] = static_cast<float>(i0_beta_over_width * t / (sinh(t) * sqrt(double(n))));
 }
 

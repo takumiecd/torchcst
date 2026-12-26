@@ -11,7 +11,7 @@
 namespace torchcst::split_fourier::weight_grid_detail {
 namespace atom_detail {
 
-// One warp owns the entire 10 x 10 stencil of one atom. Its first 20 lanes
+// One warp owns the entire 8 x 8 stencil of one atom. Its first 16 lanes
 // tabulate the two axes. Lanes 0..7 also hold the eight complex carriers.
 // No atom-sized or grid-sized intermediate tensors are required.
 constexpr int kThreads = 128;
@@ -37,13 +37,22 @@ inline Axis axis(int n) {
     };
 }
 
-// I0(23 sqrt(t)) / I0(23) = sum_k (23^2/4)^k t^k / (k!^2 I0(23)).
-// For 0 <= t <= 1 the tail past k=29 is <9e-11. Keeping the polynomial
+// Keep spread, gather and deconvolution on the same Kaiser-Bessel window.
+// With eight taps in each direction one warp processes exactly two cells
+// per lane. No cell needs a lane mask, including at a periodic boundary.
+constexpr int kWidth = 8;
+constexpr double kBeta = 18.7;
+constexpr double kI0Beta = 12282349.869762337;
+constexpr int kDegree = 26;
+
+// I0(beta sqrt(t)) / I0(beta) = sum_k (beta^2/4)^k t^k / (k!^2 I0(beta)).
+// For 0 <= t <= 1 the omitted tail is <9e-11. Keeping the polynomial
 // in t also gives a finite derivative at the ends of the stencil.
 __device__ constexpr float tap_coefficient(int k) {
-    double v = 1.0 / 815142122.5128924;
+    double v = 1.0 / kI0Beta;
+    constexpr double beta = kBeta;
     for (int j = 1; j <= k; ++j) {
-        v *= 132.25 / (j * j);
+        v *= (0.25 * beta * beta) / (j * j);
     }
     return static_cast<float>(v);
 }
@@ -72,19 +81,20 @@ __device__ __forceinline__ Tap window(double turns, Axis ax, int j) {
     // periodic in n. The half-bin carrier below retains its sign at x+n.
     const double u = (turns - floor(turns)) * ax.extent;
     const double base = floor(u);
-    const int delta = j - 4;
+    const int delta = j + 1 - kWidth / 2;
     // Keep nonfinite model coordinates from forming an invalid address.
     // The carrier still propagates nonfinite values to the numerical result.
     int index = (base >= 0.0 && base <= ax.extent ? __double2int_rz(base) : 0) + delta;
     if (index < 0) index += ax.extent;
     if (index >= ax.extent) index -= ax.extent;
     const float r = static_cast<float>(delta - (u - base));
-    const float t = fmaxf(0.0f, fmaf(-0.04f * r, r, 1.0f));
-    float v = tap_coefficient(29);
+    constexpr float scale = 4.0f / (kWidth * kWidth);
+    const float t = fmaxf(0.0f, fmaf(-scale * r, r, 1.0f));
+    float v = tap_coefficient(kDegree);
     float dv = 0.0f;
-    horner<28, Backward>(t, v, dv);
-    // r = j - z/(2 speed(n)), t = 1 - r^2/25.
-    return {index, v, dv * (0.08f * ax.half_inv_speed) * r};
+    horner<kDegree - 1, Backward>(t, v, dv);
+    // r = j - z/(2 speed(n)), t = 1 - 4r^2/kWidth^2.
+    return {index, v, dv * (2.0f * scale * ax.half_inv_speed) * r};
 }
 
 struct Carrier {
@@ -102,7 +112,7 @@ __device__ __forceinline__ Carrier carrier(
     const int b = (lane >> 2) & 1;
     const int c = (lane >> 1) & 1;
     const double xo = __shfl_sync(kAll, turns, 0);
-    const double xi = __shfl_sync(kAll, turns, 10);
+    const double xi = __shfl_sync(kAll, turns, kWidth);
     const double fo = (2 * b + 1) * (ao.extent / 4) + 0.5;
     const double fi = (2 * c + 1) * (ai.extent / 4) + 0.5;
     const double phase = fo * xo + ((lane & 1) ? -fi : fi) * xi;
@@ -112,11 +122,11 @@ __device__ __forceinline__ Carrier carrier(
     sincosf(angle, &sn, &cs);
     const float g = (lane & 1) ? cs - sn : cs + sn;
     const float go = __shfl_sync(kAll, g, b);
-    const float gi = __shfl_sync(kAll, g, 10 + c);
+    const float gi = __shfl_sync(kAll, g, kWidth + c);
     // d(cos ± sin)/dtheta = ±(cos ∓ sin). Avoid dividing by a
     // vanishing band gain or amplitude.
     const float dgo = __shfl_sync(kAll, g, 1 - b) * (b ? -1.0f : 1.0f);
-    const float dgi = __shfl_sync(kAll, g, 11 - c) * (c ? -1.0f : 1.0f);
+    const float dgi = __shfl_sync(kAll, g, kWidth + 1 - c) * (c ? -1.0f : 1.0f);
     return {re, im, go * gi, dgo * gi, go * dgi};
 }
 
@@ -144,24 +154,28 @@ __global__ __launch_bounds__(kThreads, 4) void stencil(
     const int lane = threadIdx.x & 31;
     const float* p = params + atom * 5;
     const float a = p[0];
-    const bool input = lane >= 10;
+    const bool input = lane >= kWidth;
     const Axis ax = input ? ai : ao;
     const double turns = static_cast<double>(p[input ? 3 : 1]) * ax.inv_n_speed;
     const Carrier z = carrier(lane, turns, p[input ? 4 : 2], ao, ai);
-    const Tap tap = window<Backward>(turns, ax, lane % 10);
+    const Tap tap = window<Backward>(turns, ax, lane % kWidth);
 
-    // Lanes 0..29 visit three full rows at a time. Lanes 0..9 handle the
-    // last row. All lanes participate in every shuffle, including 30/31.
-    const int col = 10 + (lane % 10);
+    // Map each group of eight lanes to consecutive complex cells in a row.
+    // For 8 taps the warp covers four rows in each of two passes. Every
+    // lane contributes, with no masked cells or unused columns.
+    constexpr int rows = 32 / kWidth;
+    constexpr int passes = kWidth / rows;
+    static_assert(passes * 32 == kWidth * kWidth);
+    const int col = kWidth + (lane % kWidth);
     const int v = __shfl_sync(kAll, tap.index, col);
     const float wi = __shfl_sync(kAll, tap.w, col);
     const float dwi = __shfl_sync(kAll, tap.dz, col);
     const int64_t plane = static_cast<int64_t>(ao.extent) * ai.extent;
-    int64_t offset[4];
-    float wo[4], dwo[4];
+    int64_t offset[passes];
+    float wo[passes], dwo[passes];
     #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int row = (j == 3) ? 9 : j * 3 + lane / 10;
+    for (int j = 0; j < passes; ++j) {
+        const int row = j * rows + lane / kWidth;
         const int u = __shfl_sync(kAll, tap.index, row);
         offset[j] = static_cast<int64_t>(u) * ai.extent + v;
         wo[j] = __shfl_sync(kAll, tap.w, row);
@@ -179,12 +193,10 @@ __global__ __launch_bounds__(kThreads, 4) void stencil(
             const float cr = __shfl_sync(kAll, re, h);
             const float ci = __shfl_sync(kAll, im, h);
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                if (lane < (j == 3 ? 10 : 30)) {
-                    float2* dest = grid + h * plane + offset[j];
-                    atomicAdd(&dest->x, wo[j] * cr);
-                    atomicAdd(&dest->y, wo[j] * ci);
-                }
+            for (int j = 0; j < passes; ++j) {
+                float2* dest = grid + h * plane + offset[j];
+                atomicAdd(&dest->x, wo[j] * cr);
+                atomicAdd(&dest->y, wo[j] * ci);
             }
         }
     } else {
@@ -196,14 +208,12 @@ __global__ __launch_bounds__(kThreads, 4) void stencil(
         for (int h = 0; h < 8; ++h) {
             float re = 0.0f, im = 0.0f, dre = 0.0f, dim = 0.0f;
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                if (lane < (j == 3 ? 10 : 30)) {
-                    const float2 q = grad_grid[h * plane + offset[j]];
-                    re = fmaf(wo[j], q.x, re);
-                    im = fmaf(wo[j], q.y, im);
-                    dre = fmaf(dwo[j], q.x, dre);
-                    dim = fmaf(dwo[j], q.y, dim);
-                }
+            for (int j = 0; j < passes; ++j) {
+                const float2 q = grad_grid[h * plane + offset[j]];
+                re = fmaf(wo[j], q.x, re);
+                im = fmaf(wo[j], q.y, im);
+                dre = fmaf(dwo[j], q.x, dre);
+                dim = fmaf(dwo[j], q.y, dim);
             }
             const float cr = __shfl_sync(kAll, z.re, h);
             const float ci = __shfl_sync(kAll, z.im, h);
@@ -218,7 +228,7 @@ __global__ __launch_bounds__(kThreads, 4) void stencil(
             dzo = fmaf(g, fmaf(rate_o, phase, fmaf(cr, dre, ci * dim)), dzo);
             dzi = fmaf(g * ((h & 1) ? -rate_i : rate_i), phase, dzi);
         }
-        // All four rows have the same input-side tap. Its derivative
+        // Each lane has the same input-side tap in all passes. Its derivative
         // multiplies the same dot product used in the amplitude gradient.
         const float g0 = sum_warp(wi * da);
         const float g1 = sum_warp(wi * dzo);
