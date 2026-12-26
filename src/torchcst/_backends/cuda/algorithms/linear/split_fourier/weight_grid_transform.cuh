@@ -41,11 +41,11 @@ __global__ void weight_grid_scales(float* scales, int no, int ni) {
 // of cos/sin. The 1/2 in the product identities cancels sqrt(2)*sqrt(2)
 // from the orthonormal half-bin basis. The adjoint writes each sampled
 // grid entry exactly once, with complex derivatives paired as real vectors.
-template <bool Adjoint, bool Compact>
+template <bool Adjoint, bool Compact, class T>
 __global__ void weight_grid_pairs(
     const float* __restrict__ scales,
     float2* __restrict__ spectrum,
-    float2* __restrict__ pairs,
+    T* __restrict__ pairs,
     int no,
     int ni) {
     // The pair matrix always has no rows and ni/2 float2 columns.
@@ -75,18 +75,39 @@ __global__ void weight_grid_pairs(
         const float scale = scales[ko] * si;
 
         if constexpr (Adjoint) {
-            const float2 cos_row = pairs[top];
-            const float2 sin_row = pairs[top + fi];
+            const float2 cos_row = detail::load_pair_as_float2(pairs, top);
+            const float2 sin_row = detail::load_pair_as_float2(pairs, top + fi);
             spectrum[base + ip] = make_float2(
                 (cos_row.x - sin_row.y) * scale, (sin_row.x + cos_row.y) * scale);
             spectrum[base + plane + im] = make_float2(
                 (cos_row.x + sin_row.y) * scale, (sin_row.x - cos_row.y) * scale);
+            if constexpr (Compact) {
+                // M=3L. Each active row owns its omitted columns. Only
+                // the first L rows also own an entire omitted row. For
+                // negative frequencies the column gap starts at L+1.
+                constexpr float2 zero{0.0f, 0.0f};
+                const int gap = ki + ni / 8;
+                if (ki < ni / 8) {
+                    spectrum[base + gap] = zero;
+                    spectrum[base + plane + gap + 1] = zero;
+                }
+                if (ko < no / 8) {
+                    const int64_t blank = (4 * b + 2 * c) * plane
+                        + static_cast<int64_t>(ko + no / 8) * mi;
+                    spectrum[blank + ip] = zero;
+                    spectrum[blank + plane + im] = zero;
+                    if (ki < ni / 8) {
+                        spectrum[blank + gap] = zero;
+                        spectrum[blank + plane + gap + 1] = zero;
+                    }
+                }
+            }
         } else {
             const float2 plus = spectrum[base + ip];
             const float2 minus = spectrum[base + plane + im];
-            pairs[top] = make_float2(
+            detail::store_pair_from_float2(pairs, top,
                 (plus.x + minus.x) * scale, (plus.y - minus.y) * scale);
-            pairs[top + fi] = make_float2(
+            detail::store_pair_from_float2(pairs, top + fi,
                 (plus.y + minus.y) * scale, (minus.x - plus.x) * scale);
         }
     }
@@ -97,16 +118,23 @@ inline void launch_weight_grid_pairs(
     at::Tensor& spectrum, at::Tensor& packed, int no, int ni, cudaStream_t stream) {
     constexpr int threads = 128;
     const int count = no / 4 + ni / 4;
-    auto scales = at::empty({count}, packed.options());
+    auto scales = at::empty({count}, packed.options().dtype(at::kFloat));
     weight_grid_scales<Compact><<<(count + threads - 1) / threads, threads, 0, stream>>>(
         scales.data_ptr<float>(), no, ni);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     const dim3 blocks((ni / 2 + threads - 1) / threads, std::min(no / 2, 65535));
+    auto* grid = reinterpret_cast<float2*>(spectrum.data_ptr<c10::complex<float>>());
+    if constexpr (Compact && !Adjoint) {
+        if (packed.scalar_type() == at::kBFloat16) {
+            weight_grid_pairs<false, true><<<blocks, threads, 0, stream>>>(
+                scales.data_ptr<float>(), grid, packed.data_ptr<at::BFloat16>(), no, ni);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            return;
+        }
+    }
     weight_grid_pairs<Adjoint, Compact><<<blocks, threads, 0, stream>>>(
-        scales.data_ptr<float>(),
-        reinterpret_cast<float2*>(spectrum.data_ptr<c10::complex<float>>()),
-        reinterpret_cast<float2*>(packed.data_ptr<float>()), no, ni);
+        scales.data_ptr<float>(), grid, packed.data_ptr<float>(), no, ni);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -127,13 +155,13 @@ inline at::Tensor synthesize_weight(
         grid, std::nullopt, {-2, -1}, c10::string_view("forward")).contiguous();
     grid.reset();
 
-    auto packed = at::empty({no, ni}, p.options());
+    auto packed = at::empty({no, ni}, spectral ? weight_options : p.options());
     launch_weight_grid_pairs<false, Compact>(spectrum, packed, no, ni, stream);
     spectrum.reset();
 
     // The spectral plan feeds the pair matrix directly to GEMM.
     // In both bases only the GEMM operand is rounded to the selected dtype.
-    if (spectral) return packed.to(dtype);
+    if (spectral) return packed;
     auto w = at::empty({no, ni}, weight_options);
     spectral_weight_to_spatial(packed, w, stream);
     return w;
@@ -155,7 +183,9 @@ inline at::Tensor differentiate_weight(
 
     const int mo = atom_detail::grid_extent<Compact>(no);
     const int mi = atom_detail::grid_extent<Compact>(ni);
-    auto spectrum = at::zeros({8, mo, mi}, p.options().dtype(at::kComplexFloat));
+    // Compact pair conversion has a unique writer for every grid entry.
+    auto spectrum = at::empty({8, mo, mi}, p.options().dtype(at::kComplexFloat));
+    if constexpr (!Compact) spectrum.zero_();
     launch_weight_grid_pairs<true, Compact>(spectrum, packed, no, ni, stream);
     packed.reset();
     // Both transforms are unnormalized, so the negative-sign FFT here is
