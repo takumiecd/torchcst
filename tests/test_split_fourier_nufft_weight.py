@@ -169,6 +169,68 @@ def test_ffn_uses_mode_matched_dense_reference_only():
     assert eager.speedup_vs_dense == 0.3
     assert compact.speedup_vs_dense == 0.4
     assert tf32.speedup_vs_dense is bf16.speedup_vs_dense is None
+    mixed = [row("dense_tf32_adam_eager", 3), row("dense_bf16_adam_graph", 4)]
+    bench._attach_speedups(rows + mixed)
+    assert tf32.speedup_vs_dense is bf16.speedup_vs_dense is None
+    mixed.extend((row("dense_tf32_adam_graph", 5), row("dense_bf16_adam_eager", 6)))
+    bench._attach_speedups(rows + mixed)
+    assert (tf32.speedup_vs_dense, bf16.speedup_vs_dense) == (5, 6)
+    mixed[-1].status = "error"
+    bench._attach_speedups(rows + mixed)
+    assert bf16.speedup_vs_dense is None
+    names = {r.arm for r in mixed}
+    cases = list(bench._moment_cases({"ffn_512x2048_112d"}, names))
+    assert {arm[0] for _, _, arm in cases} == names
+    for _, _, (name, backend, opt, graph) in cases:
+        assert name == f"{backend}_adam_{'graph' if graph else 'eager'}"
+        assert opt == "adam" and bench._select_moment_linear_plan(backend) is None
+
+
+def test_ffn_mixed_matmul_policy_restores_flags(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 9))
+    monkeypatch.delenv("NVIDIA_TF32_OVERRIDE", raising=False)
+    old = bench._matmul_flags()
+    with pytest.raises(InterruptedError), bench._matmul_policy("dense_tf32"):
+        assert bench._matmul_flags()[1] is True
+        with bench._matmul_policy("cuda_nufft_weight_packed_retain_tf32"):
+            assert bench._matmul_flags()[1] is False
+        assert bench._matmul_flags()[1] is True
+        if old[2] is not None:
+            with bench._matmul_policy("dense_bf16"):
+                assert bench._matmul_flags()[1:] == (False, False, old[3])
+        raise InterruptedError
+    assert bench._matmul_flags() == old
+    monkeypatch.setenv("NVIDIA_TF32_OVERRIDE", "0")
+    with (
+        pytest.raises(RuntimeError, match="NVIDIA_TF32_OVERRIDE"),
+        bench._matmul_policy("dense_tf32"),
+    ):
+        pytest.fail("TF32 was disabled")
+    monkeypatch.setattr(bench, "_matmul_flags", lambda: (*old[:2], None, None))
+    with pytest.raises(RuntimeError, match="BF16 reduction"), bench._matmul_policy("dense_bf16"):
+        pytest.fail("BF16 reduction precision was unavailable")
+
+
+def test_ffn_bf16_dense_uses_three_fp32_output_products(monkeypatch):
+    mm = torch.mm
+    calls = []
+
+    def emulate(a, b, *, out_dtype):
+        assert a.dtype == b.dtype == torch.bfloat16 and out_dtype == torch.float32
+        calls.append(a.shape)
+        return mm(a.float(), b.float())
+
+    monkeypatch.setattr(torch, "mm", emulate)
+    layer = bench._BF16Dense(16, 32, bias=False)
+    x = torch.randn(8, 16, requires_grad=True)
+    dy = torch.randn(8, 32)
+    y = layer(x)
+    dx, dw = torch.autograd.grad(y, (x, layer.weight), dy)
+    assert len(calls) == 3
+    xb, wb, gb = (v.bfloat16().float() for v in (x, layer.weight, dy))
+    torch.testing.assert_close(y, xb @ wb.T)
+    torch.testing.assert_close(dx, gb @ wb)
+    torch.testing.assert_close(dw, gb.T @ xb)
 
 
 @pytest.fixture

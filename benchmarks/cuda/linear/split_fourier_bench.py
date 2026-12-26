@@ -20,7 +20,7 @@ Suite 3 (moment_opt):
     Opt into full-token FFNs with --moment-shapes ffn_2048x512_112d,ffn_512x2048_112d.
     These shapes compare FP32 Adam and CSTAdam without weight decay, in both modes.
     Select compact or packed weight plans explicitly with --arms for D >= 512.
-    Only FP32 arms report speedups against the FP32 Dense reference.
+    Explicit TF32/BF16 Dense controls match precision and execution mode.
 
 Suite 4 (multilayer):
     12-layer Transformer multi-table benchmark (24 tables = Q/K, 48 tables = Q/K/V/O,
@@ -34,11 +34,14 @@ import argparse
 import gc
 import json
 import math
+import os
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import torch
 from torch import nn
+from torch.autograd.function import once_differentiable
 from torch.nn import functional as F
 
 from torchcst import (
@@ -602,10 +605,16 @@ FFN_REDUCED_ARMS = tuple(
     for backend in FFN_REDUCED_PLANS
     for mode in ("eager", "graph")
 )
-FFN_MIXED_PRECISION_ARMS = {
-    name for name, backend, *_ in FFN_REDUCED_ARMS
+FFN_MIXED_DENSE_ARMS = tuple(
+    (f"{backend}_adam_{mode}", backend, "adam", mode == "graph", "all")
+    for backend in ("dense_tf32", "dense_bf16")
+    for mode in ("eager", "graph")
+)
+FFN_MIXED_REFERENCES = {
+    name: f"dense_{FFN_REDUCED_PLANS[backend].recipe.precision}_adam_{'graph' if graph else 'eager'}"
+    for name, backend, _, graph, _ in FFN_REDUCED_ARMS
     if FFN_REDUCED_PLANS[backend].recipe.precision != "fp32_exact"
-}
+} | {name: name for name, *_ in FFN_MIXED_DENSE_ARMS}
 
 # (arm_name, backend_kind, opt_kind, use_graph, scope)
 # scope: "all", "non_wide", "mlp_only", "wide_only", "wide_4096"
@@ -649,6 +658,10 @@ def _moment_cases(shape_filter: set[str], arm_filter: set[str]):
     if unknown:
         raise ValueError(f"unknown full-token FFN shapes: {sorted(unknown)}")
     ffn_arms = FFN_ARMS
+    if arm_filter.intersection(arm[0] for arm in FFN_MIXED_DENSE_ARMS):
+        if not requested:
+            raise ValueError("mixed Dense controls require full-token FFN shapes")
+        ffn_arms += FFN_MIXED_DENSE_ARMS
     if arm_filter.intersection(arm[0] for arm in FFN_REDUCED_ARMS):
         if not requested or any(
             min(no, ni) < 512 for label, no, ni, _, _ in FFN_SHAPES if label in requested
@@ -678,7 +691,7 @@ def _moment_cases(shape_filter: set[str], arm_filter: set[str]):
 def _select_moment_linear_plan(backend_kind: str):
     if backend_kind in FFN_REDUCED_PLANS:
         return FFN_REDUCED_PLANS[backend_kind]
-    if backend_kind == "dense":
+    if backend_kind in ("dense", "dense_tf32", "dense_bf16"):
         return None
     if backend_kind == "torch":
         return TORCH_FACTORED_LINEAR
@@ -702,13 +715,81 @@ def _select_moment_linear_plan(backend_kind: str):
     raise ValueError(f"unknown moment_opt backend: {backend_kind}")
 
 
+def _matmul_flags():
+    mm = torch.backends.cuda.matmul
+    return (
+        torch.get_float32_matmul_precision(),
+        mm.allow_tf32,
+        getattr(mm, "allow_bf16_reduced_precision_reduction", None),
+        getattr(mm, "allow_bf16_reduced_precision_reduction_split_k", None),
+    )
+
+
+@contextmanager
+def _matmul_policy(backend=""):
+    # CST selects its own cuBLAS mode. Only native Dense TF32 needs global TF32.
+    tf32 = backend == "dense_tf32"
+    mixed = backend.endswith(("_tf32", "_bf16"))
+    if mixed and torch.cuda.get_device_capability() < (8, 0):
+        raise RuntimeError("mixed FFN precision requires Ampere or newer")
+    if backend.endswith("_tf32") and os.getenv("NVIDIA_TF32_OVERRIDE") == "0":
+        raise RuntimeError("NVIDIA_TF32_OVERRIDE=0 disables TF32")
+    mm = torch.backends.cuda.matmul
+    old = _matmul_flags()
+    precision, _, reduced, split = old
+    if backend.endswith("_bf16") and reduced is None:
+        raise RuntimeError("cannot verify BF16 reduction precision")
+    try:
+        torch.set_float32_matmul_precision("high" if tf32 else "highest")
+        if mixed and reduced:
+            mm.allow_bf16_reduced_precision_reduction = (
+                False if split is None else (False, split)
+            )
+        if mm.allow_tf32 != tf32 or (mixed and _matmul_flags()[2]):
+            raise RuntimeError(f"requested matmul policy was not applied for {backend}")
+        yield
+    finally:
+        torch.set_float32_matmul_precision(precision)
+        if mixed and reduced:
+            mm.allow_bf16_reduced_precision_reduction = (
+                True if split is None else (True, split)
+            )
+        if _matmul_flags() != old:
+            raise RuntimeError("failed to restore the original matmul settings")
+
+
+class _BF16LinearVJP(torch.autograd.Function):
+    """Round X, W, dY once each and require FP32 output from all three GEMMs."""
+
+    @staticmethod
+    def forward(ctx, x, w):
+        xb, wb = x.bfloat16(), w.bfloat16()
+        ctx.save_for_backward(xb, wb)
+        return torch.mm(xb, wb.t(), out_dtype=torch.float32)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dy):
+        xb, wb = ctx.saved_tensors
+        dyb = dy.bfloat16()
+        dx = torch.mm(dyb, wb, out_dtype=torch.float32)
+        dw = torch.mm(dyb.t(), xb, out_dtype=torch.float32)
+        return dx, dw
+
+
+class _BF16Dense(nn.Linear):
+    def forward(self, x):
+        return _BF16LinearVJP.apply(x, self.weight)
+
+
 def _build_moment_opt_arm(
     no: int, ni: int, atoms: int, backend_kind: str, opt_kind: str, use_graph: bool
 ):
     torch.manual_seed(137 + no * 5 + ni)
     plan = _select_moment_linear_plan(backend_kind)
     if plan is None:
-        layer = nn.Linear(ni, no, bias=False, device="cuda")
+        linear = _BF16Dense if backend_kind == "dense_bf16" else nn.Linear
+        layer = linear(ni, no, bias=False, dtype=torch.float32, device="cuda")
     else:
         layer = CSTLinear(
             chart_presets.regular_grid(no),
@@ -867,7 +948,8 @@ def _run_moment_opt_arm(
             )
             row.max_rel_l2_y, row.max_rel_l2_dx, row.max_rel_l2_dp = ey, edx, edp
 
-        with torch.cuda.stream(stream):
+        policy = _matmul_policy(backend_kind) if ffn else nullcontext()
+        with torch.cuda.stream(stream), policy:
             if ffn and check_graph and use_graph:
                 row.graph_parity_ok = _check_ffn_replay(
                     no, ni, atoms, batch, backend_kind, opt_kind, stream
@@ -1126,18 +1208,19 @@ def _run_multilayer_arm(
 def _attach_speedups(rows: list[BenchRow]) -> None:
     grouped: dict[tuple[str, int, int | None, int, int], list[BenchRow]] = {}
     for row in rows:
-        # The full-token FFN suite has only FP32 references.
-        if row.suite == "moment_opt" and row.arm in FFN_MIXED_PRECISION_ARMS:
-            continue
         key = (row.suite, row.width, row.in_width, row.batch, row.atoms)
         grouped.setdefault(key, []).append(row)
     for group in grouped.values():
         suite = group[0].suite
-        if suite == "moment_opt" and any(r.arm.startswith("dense_adam_") for r in group):
-            # Eager and graph FFN rows each use their own no-decay Dense reference.
+        if suite == "moment_opt" and any(
+            r.arm.startswith("dense_adam_") or r.arm in FFN_MIXED_REFERENCES for r in group
+        ):
+            # Match the no-decay Dense reference by both GEMM precision and mode.
             dense = {r.arm: r.ms for r in group if r.status == "ok" and r.ms}
             for row in group:
-                ref = dense.get("dense_adam_" + row.arm.rsplit("_", 1)[-1])
+                default = "dense_adam_" + row.arm.rsplit("_", 1)[-1]
+                ref = dense.get(FFN_MIXED_REFERENCES.get(row.arm, default))
+                row.speedup_vs_dense = None
                 if ref and row.status == "ok" and row.ms:
                     row.speedup_vs_dense = ref / row.ms
             continue
@@ -1294,7 +1377,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Optional comma-separated arm names. For full-token FFNs with D >= 512, "
             "explicitly select cuda_nufft_weight_{compact,packed}_retain_"
-            "{fp32,tf32,bf16}_cst_adam_{eager,graph}. Only FP32 has a Dense reference."
+            "{fp32,tf32,bf16}_cst_adam_{eager,graph}. Add dense_adam_{eager,graph} "
+            "for FP32 or dense_{tf32,bf16}_adam_{eager,graph} for matching controls."
         ),
     )
     parser.add_argument(
@@ -1316,7 +1400,11 @@ def main(argv: list[str] | None = None) -> int:
     if not torch.cuda.is_available():
         raise SystemExit("CUDA device is required to run split_fourier_bench.py")
 
-    torch.backends.cuda.matmul.allow_tf32 = False
+    with _matmul_policy():
+        return _run_suites(args)
+
+
+def _run_suites(args) -> int:
     cap = torch.cuda.get_device_capability()
     env = {
         "device": torch.cuda.get_device_name(),
