@@ -423,6 +423,209 @@ __global__ __launch_bounds__(kThreads, 4) void stencil_bwd_pair(
     }
 }
 
+struct AtomPrep {
+    int base_o;
+    int base_i;
+    float x_o;
+    float x_i;
+    float ph_o0;
+    float ph_o1;
+    float ph_i0;
+    float ph_i1;
+};
+static_assert(sizeof(AtomPrep) == 32);
+
+// One thread per atom executes the FP64 range reductions once, reducing FP64
+// warp instructions by 32x on SM 8.9 (Ada has 1/64 FP64:FP32 throughput).
+static __global__ __launch_bounds__(256) void prep_atoms_fp64_kernel(
+    const float* __restrict__ params,
+    int64_t atoms,
+    Axis ao,
+    Axis ai,
+    AtomPrep* __restrict__ out
+) {
+    const int64_t atom = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (atom >= atoms) return;
+    const float* p = params + atom * 5;
+    const double to = static_cast<double>(p[1]) * ao.inv_n_speed;
+    const double uo = (to - floor(to)) * ao.extent;
+    const double bo = floor(uo);
+    const double ti = static_cast<double>(p[3]) * ai.inv_n_speed;
+    const double ui = (ti - floor(ti)) * ai.extent;
+    const double bi = floor(ui);
+    const double po0 = (ao.band + 0.5) * to;
+    const double po1 = (3 * ao.band + 0.5) * to;
+    const double pi0 = (ai.band + 0.5) * ti;
+    const double pi1 = (3 * ai.band + 0.5) * ti;
+    AtomPrep r;
+    r.base_o = (bo >= 0.0 && bo <= ao.extent) ? __double2int_rz(bo) : 0;
+    r.base_i = (bi >= 0.0 && bi <= ai.extent) ? __double2int_rz(bi) : 0;
+    r.x_o = static_cast<float>(2.0 * (uo - bo) - 1.0);
+    r.x_i = static_cast<float>(2.0 * (ui - bi) - 1.0);
+    r.ph_o0 = static_cast<float>(kTwoPi * (po0 - rint(po0)));
+    r.ph_o1 = static_cast<float>(kTwoPi * (po1 - rint(po1)));
+    r.ph_i0 = static_cast<float>(kTwoPi * (pi0 - rint(pi0)));
+    r.ph_i1 = static_cast<float>(kTwoPi * (pi1 - rint(pi1)));
+    out[atom] = r;
+}
+
+inline at::Tensor make_atom_prep(
+    const at::Tensor& p, Axis ao, Axis ai, cudaStream_t stream
+) {
+    const int64_t atoms = p.size(0);
+    at::Tensor prep = at::empty({atoms * 8}, p.options().dtype(at::kFloat));
+    if (atoms > 0) {
+        const unsigned blocks = static_cast<unsigned>((atoms + 255) / 256);
+        prep_atoms_fp64_kernel<<<blocks, 256, 0, stream>>>(
+            p.data_ptr<float>(), atoms, ao, ai,
+            reinterpret_cast<AtomPrep*>(prep.data_ptr<float>()));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return prep;
+}
+
+template <bool Backward>
+__device__ __forceinline__ Tap compact_window_from_prep(
+    int base, float x_center, int j, Axis ax
+) {
+    const int delta = j + 1 - kWidth / 2;
+    int index = base + delta;
+    if (index < 0) index += ax.extent;
+    if (index >= ax.extent) index -= ax.extent;
+    const int segment = j < 4 ? 3 - j : j - 4;
+    const float sign = j < 4 ? 1.0f : -1.0f;
+    const float x = sign * x_center;
+    const float4 a = kCompactTaps[0][segment];
+    const float4 b = kCompactTaps[1][segment];
+    const float4 c = kCompactTaps[2][segment];
+    float v = c.w, dv = 0.0f;
+    eval_step<Backward>(x, c.z, v, dv);
+    eval_step<Backward>(x, c.y, v, dv);
+    eval_step<Backward>(x, c.x, v, dv);
+    eval_step<Backward>(x, b.w, v, dv);
+    eval_step<Backward>(x, b.z, v, dv);
+    eval_step<Backward>(x, b.y, v, dv);
+    eval_step<Backward>(x, b.x, v, dv);
+    eval_step<Backward>(x, a.w, v, dv);
+    eval_step<Backward>(x, a.z, v, dv);
+    eval_step<Backward>(x, a.y, v, dv);
+    eval_step<Backward>(x, a.x, v, dv);
+    return {index, v, dv * (2.0f * ax.grid_inv_speed) * sign};
+}
+
+template <bool Ordered = false>
+__global__ __launch_bounds__(kThreads, 4) void stencil_bwd_pair_compact_prep(
+    const float* __restrict__ params,
+    const AtomPrep* __restrict__ prep,
+    int64_t atoms,
+    Axis ao,
+    Axis ai,
+    const float2* __restrict__ grad_grid_pair,
+    float* __restrict__ grad_params,
+    const int* __restrict__ order,
+    int bc
+) {
+    const int64_t slot = static_cast<int64_t>(blockIdx.x) * (kThreads / 32)
+        + (threadIdx.x >> 5);
+    if (slot >= atoms) return;
+    const int64_t atom = Ordered ? order[slot] : slot;
+    const int lane = threadIdx.x & 31;
+    const float* p = params + atom * 5;
+    const float a = p[0];
+    const AtomPrep ap = prep[atom];
+    const bool input = lane >= kWidth;
+    const Tap tap = compact_window_from_prep<true>(
+        input ? ap.base_i : ap.base_o,
+        input ? ap.x_i : ap.x_o,
+        lane & 7,
+        input ? ai : ao);
+
+    constexpr int rows = 32 / kWidth;
+    constexpr int passes = kWidth / rows;
+    static_assert(passes * 32 == kWidth * kWidth);
+    const int col = kWidth + (lane % kWidth);
+    const int v = __shfl_sync(kAll, tap.index, col);
+    const float wi = __shfl_sync(kAll, tap.w, col);
+    const float dwi = __shfl_sync(kAll, tap.dz, col);
+    const int64_t plane = static_cast<int64_t>(ao.extent) * ai.extent;
+    int64_t offset[passes];
+    float wo[passes], dwo[passes];
+    #pragma unroll
+    for (int j = 0; j < passes; ++j) {
+        const int row = j * rows + lane / kWidth;
+        const int u = __shfl_sync(kAll, tap.index, row);
+        offset[j] = static_cast<int64_t>(u) * ai.extent + v;
+        wo[j] = __shfl_sync(kAll, tap.w, row);
+        dwo[j] = __shfl_sync(kAll, tap.dz, row);
+    }
+
+    const int b = bc >> 1;
+    const int c = bc & 1;
+    float so, co, si, ci;
+    sincosf(b ? ap.ph_o1 : ap.ph_o0, &so, &co);
+    sincosf(c ? ap.ph_i1 : ap.ph_i0, &si, &ci);
+    const float cr_pair[2] = {fmaf(-so, si, co * ci), fmaf(so, si, co * ci)};
+    const float ci_pair[2] = {fmaf(co, si, so * ci), fmaf(-co, si, so * ci)};
+    float sto, cto, sti, cti;
+    sincosf(p[2], &sto, &cto);
+    sincosf(p[4], &sti, &cti);
+    const float go0 = cto + sto, go1 = cto - sto;
+    const float gi0 = cti + sti, gi1 = cti - sti;
+    const float go = b ? go1 : go0;
+    const float dgo = b ? -go0 : go1;
+    const float gi = c ? gi1 : gi0;
+    const float dgi = c ? -gi0 : gi1;
+    const float g = go * gi;
+    const float d_out = dgo * gi;
+    const float d_in = go * dgi;
+    const float rate_o = b ? ao.high_rate : ao.low_rate;
+    const float rate_i = c ? ai.high_rate : ai.low_rate;
+
+    float da = 0.0f, dzo = 0.0f, dto = 0.0f, dzi = 0.0f, dti = 0.0f;
+    #pragma unroll
+    for (int local_h = 0; local_h < 2; ++local_h) {
+        float re = 0.0f, im = 0.0f, dre = 0.0f, dim = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < passes; ++j) {
+            const float2 q = grad_grid_pair[local_h * plane + offset[j]];
+            re = fmaf(wo[j], q.x, re);
+            im = fmaf(wo[j], q.y, im);
+            dre = fmaf(dwo[j], q.x, dre);
+            dim = fmaf(dwo[j], q.y, dim);
+        }
+        const float cr = cr_pair[local_h];
+        const float ci_v = ci_pair[local_h];
+        const float dot = fmaf(cr, re, ci_v * im);
+        const float phase = fmaf(cr, im, -ci_v * re);
+        da = fmaf(g, dot, da);
+        dto = fmaf(d_out, dot, dto);
+        dti = fmaf(d_in, dot, dti);
+        dzo = fmaf(g, fmaf(rate_o, phase, fmaf(cr, dre, ci_v * dim)), dzo);
+        dzi = fmaf(g * (local_h ? -rate_i : rate_i), phase, dzi);
+    }
+    const float g0 = sum_warp(wi * da);
+    const float g1 = sum_warp(wi * dzo);
+    const float g2 = sum_warp(wi * dto);
+    const float g3 = sum_warp(fmaf(wi, dzi, dwi * da));
+    const float g4 = sum_warp(wi * dti);
+    if (lane == 0) {
+        float* dp = grad_params + atom * 5;
+        if (bc == 0) {
+            dp[0] = g0;
+            dp[1] = a * g1;
+            dp[2] = a * g2;
+            dp[3] = a * g3;
+            dp[4] = a * g4;
+        } else {
+            dp[0] += g0;
+            dp[1] += a * g1;
+            dp[2] += a * g2;
+            dp[3] += a * g3;
+            dp[4] += a * g4;
+        }
+    }
+}
+
 inline unsigned block_count(int64_t atoms) {
     constexpr int per_block = kThreads / 32;
     return static_cast<unsigned>((atoms + per_block - 1) / per_block);

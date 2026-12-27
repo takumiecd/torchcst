@@ -376,7 +376,7 @@ __global__ void half_bin_fwd_subwarp_kernel(
 
 template <typename InT, typename OutT, int N, int LogM>
 __global__ void half_bin_inv_subwarp_kernel(
-    const InT* __restrict__ x_hat, OutT* __restrict__ y, int64_t B) {
+    const InT* x_hat, OutT* y, int64_t B) {
     constexpr int M = N / 2;
     constexpr int kRowsPerBlock = 128 / M;
     int tid = threadIdx.x;
@@ -492,7 +492,7 @@ __global__ void half_bin_fwd_warp_reg_kernel(
 
 template <typename InT, typename OutT, int N, int R, int LogR, int WarpsPerBlock = 4>
 __global__ void half_bin_inv_warp_reg_kernel(
-    const InT* __restrict__ x_hat, OutT* __restrict__ y, int64_t B) {
+    const InT* x_hat, OutT* y, int64_t B) {
     constexpr int M = N / 2;
     static_assert(M == R * 32 && (R == 2 || R == 4), "N must be 128 or 256");
     static_assert(WarpsPerBlock == 2 || WarpsPerBlock == 4, "WarpsPerBlock must be 2 or 4");
@@ -662,7 +662,7 @@ __global__ void half_bin_fwd_smem_kernel(
 
 template <typename InT, typename OutT, int N, int R, int LogR>
 __global__ void half_bin_inv_smem_kernel(
-    const InT* __restrict__ x_hat, OutT* __restrict__ y, int64_t B) {
+    const InT* x_hat, OutT* y, int64_t B) {
     constexpr int M = N / 2;
     constexpr int kThreads = 128;
     constexpr int kIter = R / 4;

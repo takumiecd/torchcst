@@ -302,6 +302,10 @@ inline MatrixLayout2D prepare_gemm_operand(const at::Tensor& t, c10::ScalarType 
         int ld = static_cast<int>(typed.size(1));
         return MatrixLayout2D{std::move(typed), false, ld};
     }
+    if (typed.stride(1) == 1 && typed.stride(0) >= typed.size(1)) {
+        int ld = static_cast<int>(typed.stride(0));
+        return MatrixLayout2D{std::move(typed), false, ld};
+    }
     if (typed.stride(0) == 1 && typed.stride(1) >= typed.size(0)) {
         int ld = static_cast<int>(typed.stride(1));
         return MatrixLayout2D{std::move(typed), true, ld};
@@ -874,9 +878,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> nufft_packed_fwd(
     auto x_hat = at::empty(x.sizes(), x.options().dtype(dtype));
     spatial_to_spectral(x, x_hat, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    auto y_hat = guarded_mm(x_hat, w_hat.t(), prec, at::kFloat);
-    auto y = at::empty_like(y_hat);
-    spectral_to_spatial(y_hat, y, stream);
+    auto y = guarded_mm(x_hat, w_hat.t(), prec, at::kFloat);
+    spectral_to_spatial(y, y, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return std::make_tuple(std::move(y), std::move(x_hat), std::move(w_hat));
 }
@@ -907,16 +910,49 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_packed_bw
     std::optional<at::Tensor> dx;
     std::optional<at::Tensor> dp;
     if (w_hat) {
-        auto dx_hat = guarded_mm(dy_hat, *w_hat, prec, at::kFloat);
-        dx = at::empty_like(dx_hat);
-        spectral_to_spatial(dx_hat, *dx, stream);
+        dx = guarded_mm(dy_hat, *w_hat, prec, at::kFloat);
+        spectral_to_spatial(*dx, *dx, stream);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     if (x_hat) {
-        auto dw_hat = guarded_mm(dy_hat.t(), *x_hat, prec, at::kFloat);
-        dy_hat.reset();
-        dp = weight_grid::differentiate_weight<true>(
-            p, std::move(dw_hat), no, ni, stream, /*spectral=*/true);
+        const int mo = weight_grid::atom_detail::grid_extent<true>(no);
+        const int mi = weight_grid::atom_detail::grid_extent<true>(ni);
+        if (p.size(0) > 0 &&
+            weight_grid::pruned::enabled(no, ni) &&
+            weight_grid::pruned_rows::enabled(ni) &&
+            weight_grid::stream_pairs_enabled(mo, mi)) {
+            at::Tensor grad_p = at::empty_like(p);
+            const auto cplx_opts = p.options().dtype(at::kComplexFloat);
+            auto g_st =
+                weight_grid::gather_order::prepare_gather_order<true>(p, grad_p, no, ni, stream);
+            at::Tensor d_mid_pair = at::empty({2, no / 4, mi}, cplx_opts);
+            at::Tensor grid_pair = at::empty({2, mo, mi}, cplx_opts);
+            at::Tensor h_roots = weight_grid::pruned_rows::make_roots(ni, cplx_opts, stream);
+            at::Tensor v_roots = weight_grid::pruned::make_roots(mo, cplx_opts, stream);
+            at::Tensor scales =
+                weight_grid::compute_weight_grid_scales<true>(no, ni, p.options(), stream);
+            for (int bc = 0; bc < 4; ++bc) {
+                const int b = bc >> 1;
+                const int c = bc & 1;
+                auto dy_q = dy_hat.narrow(1, b * (no / 2), no / 2);
+                auto x_q = x_hat->narrow(1, c * (ni / 2), ni / 2);
+                auto dw_q = guarded_mm(dy_q.t(), x_q, prec, at::kFloat);
+                if (bc == 3) dy_hat.reset();
+                weight_grid::pruned_rows::dispatch_bwd_pair(
+                    dw_q, scales, h_roots, d_mid_pair, no, ni, no / 4, true, bc, stream, true);
+                dw_q.reset();
+                weight_grid::pruned::transform_vertical_into<true>(
+                    d_mid_pair, grid_pair, v_roots, mo, mi, 2, stream);
+                weight_grid::gather_order::gather_pair_with_order<true>(
+                    p, grid_pair, grad_p, g_st, bc, stream);
+            }
+            dp = std::move(grad_p);
+        } else {
+            auto dw_hat = guarded_mm(dy_hat.t(), *x_hat, prec, at::kFloat);
+            dy_hat.reset();
+            dp = weight_grid::differentiate_weight<true>(
+                p, std::move(dw_hat), no, ni, stream, /*spectral=*/true);
+        }
     }
     return std::make_tuple(std::move(dx), std::move(dp));
 }

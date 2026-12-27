@@ -136,7 +136,9 @@ inline void gather_by_tile(
 
 struct GatherOrderState {
     at::Tensor storage;
+    at::Tensor prep;
     const int* order = nullptr;
+    const atom_detail::AtomPrep* prep_ptr = nullptr;
     Axis ao;
     Axis ai;
 };
@@ -148,6 +150,10 @@ inline GatherOrderState prepare_gather_order(
     GatherOrderState st;
     st.ao = atom_detail::axis<Compact>(no);
     st.ai = atom_detail::axis<Compact>(ni);
+    if constexpr (Compact) {
+        st.prep = atom_detail::make_atom_prep(p, st.ao, st.ai, stream);
+        st.prep_ptr = reinterpret_cast<const atom_detail::AtomPrep*>(st.prep.data_ptr<float>());
+    }
     constexpr int64_t min_cells = (80LL << 20) / (8 * sizeof(float2));
     const int64_t cells = static_cast<int64_t>(st.ao.extent) * st.ai.extent;
     if (cells < min_cells || p.size(0) < 16384 || p.size(0) > (1LL << 30)) {
@@ -186,16 +192,30 @@ inline void gather_pair_with_order(
     const GatherOrderState& st, int bc, cudaStream_t stream
 ) {
     const auto* gg = reinterpret_cast<const float2*>(grad_grid_pair.data_ptr<c10::complex<float>>());
-    if (st.order) {
-        atom_detail::stencil_bwd_pair<Compact, true>
-            <<<atom_detail::block_count(p.size(0)), atom_detail::kThreads, 0, stream>>>(
-                p.data_ptr<float>(), p.size(0), st.ao, st.ai, gg, grad_p.data_ptr<float>(),
-                st.order, bc);
+    if constexpr (Compact) {
+        if (st.order) {
+            atom_detail::stencil_bwd_pair_compact_prep<true>
+                <<<atom_detail::block_count(p.size(0)), atom_detail::kThreads, 0, stream>>>(
+                    p.data_ptr<float>(), st.prep_ptr, p.size(0), st.ao, st.ai, gg,
+                    grad_p.data_ptr<float>(), st.order, bc);
+        } else {
+            atom_detail::stencil_bwd_pair_compact_prep<false>
+                <<<atom_detail::block_count(p.size(0)), atom_detail::kThreads, 0, stream>>>(
+                    p.data_ptr<float>(), st.prep_ptr, p.size(0), st.ao, st.ai, gg,
+                    grad_p.data_ptr<float>(), nullptr, bc);
+        }
     } else {
-        atom_detail::stencil_bwd_pair<Compact, false>
-            <<<atom_detail::block_count(p.size(0)), atom_detail::kThreads, 0, stream>>>(
-                p.data_ptr<float>(), p.size(0), st.ao, st.ai, gg, grad_p.data_ptr<float>(),
-                nullptr, bc);
+        if (st.order) {
+            atom_detail::stencil_bwd_pair<Compact, true>
+                <<<atom_detail::block_count(p.size(0)), atom_detail::kThreads, 0, stream>>>(
+                    p.data_ptr<float>(), p.size(0), st.ao, st.ai, gg, grad_p.data_ptr<float>(),
+                    st.order, bc);
+        } else {
+            atom_detail::stencil_bwd_pair<Compact, false>
+                <<<atom_detail::block_count(p.size(0)), atom_detail::kThreads, 0, stream>>>(
+                    p.data_ptr<float>(), p.size(0), st.ao, st.ai, gg, grad_p.data_ptr<float>(),
+                    nullptr, bc);
+        }
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

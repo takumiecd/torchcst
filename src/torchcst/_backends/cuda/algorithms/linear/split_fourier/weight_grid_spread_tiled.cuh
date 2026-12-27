@@ -22,6 +22,71 @@ constexpr int kHot = 1024;
 constexpr int kTileValues = kWarp * 8;
 constexpr int kTileValuesPair = kWarp * 2;
 
+static __global__ __launch_bounds__(kThreads, 4) void bin_atoms_compact_prep(
+    const float* __restrict__ params, const atom_detail::AtomPrep* __restrict__ prep,
+    int atoms, Axis ao, Axis ai,
+    float* __restrict__ coeff, int* __restrict__ counts,
+    unsigned* __restrict__ bins, int* __restrict__ queued, unsigned* __restrict__ queue
+) {
+    const int atom = blockIdx.x * (kThreads / kWarp) + threadIdx.x / kWarp;
+    if (atom >= atoms) return;
+    const int lane = threadIdx.x & 31;
+    const float* p = params + atom * 5;
+    const atom_detail::AtomPrep ap = prep[atom];
+    const bool input = lane >= 8;
+    const auto tap = atom_detail::compact_window_from_prep<false>(
+        input ? ap.base_i : ap.base_o,
+        input ? ap.x_i : ap.x_o,
+        lane & 7,
+        input ? ai : ao);
+
+    float c_val = tap.w;
+    if (lane >= 16) {
+        const int h = lane & 7;
+        const int b = h >> 2;
+        const int c = (h >> 1) & 1;
+        const float ph = (b ? ap.ph_o1 : ap.ph_o0)
+            + ((h & 1) ? -(c ? ap.ph_i1 : ap.ph_i0) : (c ? ap.ph_i1 : ap.ph_i0));
+        float im, re;
+        sincosf(ph, &im, &re);
+        float sto, cto, sti, cti;
+        sincosf(p[2], &sto, &cto);
+        sincosf(p[4], &sti, &cti);
+        const float go = b ? (cto - sto) : (cto + sto);
+        const float gi = c ? (cti - sti) : (cti + sti);
+        const float amp_gain = p[0] * go * gi;
+        c_val = (lane & 8) ? (amp_gain * im) : (amp_gain * re);
+    }
+    coeff[atom * kWarp + lane] = c_val;
+    const int top = __shfl_sync(kAll, tap.index, 0);
+    const int left = __shfl_sync(kAll, tap.index, 8);
+    const int dr = (lane / 3) * 4 - (top & 3);
+    int dc = (lane % 3) * 8 - (left & 7);
+    if ((ai.extent & 7) && left + dc >= ai.extent) dc -= 4;
+    bool overflow = false;
+    if (lane < 9 && dr < 8 && dc < 8) {
+        int row = top + dr;
+        int col = left + dc;
+        if (row >= ao.extent) row -= ao.extent;
+        if (col >= ai.extent) col -= ai.extent;
+        const int tile = (row / 4) * ((ai.extent + 7) / 8) + col / 8;
+        const int slot = atomicAdd(counts + tile, 1);
+        if (slot < kCapacity) {
+            bins[tile * kCapacity + slot] = (static_cast<unsigned>(atom) << 8)
+                | ((dr + 7) << 4) | (dc + 7);
+        } else {
+            overflow = true;
+        }
+    }
+    const unsigned spilled = __ballot_sync(kAll, overflow);
+    if (spilled && lane == 0) {
+        const int slot = atomicAdd(queued, 1);
+        queue[2 * slot] = (static_cast<unsigned>(atom) << 8) | (spilled & 255u);
+        queue[2 * slot + 1] = (static_cast<unsigned>(top * ai.extent + left) << 1)
+            | (spilled >> 8);
+    }
+}
+
 template <bool Compact>
 static __global__ __launch_bounds__(kThreads, 4) void bin_atoms(
     const float* __restrict__ params, int atoms, Axis ao, Axis ai,
@@ -436,11 +501,22 @@ inline TiledSpreadPairState prepare_spread_tiled8_pair(
     if (st.slots) {
         C10_CUDA_CHECK(cudaMemsetAsync(st.hot_map, 0, st.tiles * sizeof(int), stream));
     }
-    tile8_detail::bin_atoms<Compact>
-        <<<atom_detail::block_count(atoms), atom_detail::kThreads, 0, stream>>>(
-            p.data_ptr<float>(), static_cast<int>(atoms), st.ao, st.ai,
-            st.coeff, st.counts, st.bins, st.queued, st.queue
-        );
+    if constexpr (Compact) {
+        at::Tensor prep = atom_detail::make_atom_prep(p, st.ao, st.ai, stream);
+        tile8_detail::bin_atoms_compact_prep
+            <<<atom_detail::block_count(atoms), atom_detail::kThreads, 0, stream>>>(
+                p.data_ptr<float>(),
+                reinterpret_cast<const atom_detail::AtomPrep*>(prep.data_ptr<float>()),
+                static_cast<int>(atoms), st.ao, st.ai,
+                st.coeff, st.counts, st.bins, st.queued, st.queue
+            );
+    } else {
+        tile8_detail::bin_atoms<Compact>
+            <<<atom_detail::block_count(atoms), atom_detail::kThreads, 0, stream>>>(
+                p.data_ptr<float>(), static_cast<int>(atoms), st.ao, st.ai,
+                st.coeff, st.counts, st.bins, st.queued, st.queue
+            );
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     st.valid = true;
     return st;

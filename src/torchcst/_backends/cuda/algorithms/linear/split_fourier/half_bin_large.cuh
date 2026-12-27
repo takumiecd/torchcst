@@ -124,8 +124,8 @@ static __global__ void hb_phases(Z* out, int m, int j, int r) {
 template <int R, int B, bool Forward, typename InT, typename OutT>
 __global__ void __launch_bounds__((B == 8 ? 128 : 256))
     half_bin_large_kernel(
-        const InT* __restrict__ in,
-        OutT* __restrict__ out,
+        const InT* in,
+        OutT* out,
         const Z* __restrict__ w,
         int64_t rows) {
     constexpr int M = R * B * B;
