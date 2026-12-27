@@ -164,7 +164,10 @@ def test_rectangular_projection_and_saved_basis(plan, req_x, req_p):
             pytest.param(plan, no, ni, marks=pytest.mark.slow, id=f"{name}-{no}x{ni}")
             for name, plan in (("compact-fp32", COMPACT[0]), ("packed-bf16", PACKED[2]))
             for no, ni in (
+                (2048, 512),
+                (512, 2048),
                 (4096, 1024),
+                (1024, 4096),
                 (6144, 1536),
                 (1536, 6144),
                 (8192, 2048),

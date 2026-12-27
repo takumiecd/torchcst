@@ -67,7 +67,9 @@ template <int S> __device__ __forceinline__ Z w16(Z v, int j) {
 }
 
 template <int N, int S> __device__ __forceinline__ void small(Z* x) {
-    if constexpr (N == 2) {
+    if constexpr (N == 1) {
+        return;
+    } else if constexpr (N == 2) {
         const Z a = x[0], b = x[1];
         x[0] = add(a, b);
         x[1] = sub(a, b);
@@ -102,7 +104,7 @@ template <int N, int S> __device__ __forceinline__ void small(Z* x) {
 // Shared storage is [a][j][lane]. A padding row per a avoids bank
 // conflicts at fixed (r,b) while traversing a in the last stage.
 template <int R, int B, bool Adj> struct Column {
-    static_assert((R == 6 || R == 9 || R == 12) && (B == 8 || B == 16));
+    static_assert((R == 3 || R == 6 || R == 9 || R == 12) && (B == 8 || B == 16));
     static constexpr int N = R * B * B, U = R / 3, J = R * B, K = B * B;
     static constexpr int Sign = Adj ? -1 : 1;
     static constexpr int In = Adj ? 2 * N / 3 : N, Out = Adj ? N : 2 * N / 3;
@@ -284,20 +286,25 @@ inline void launch(const at::Tensor& x, at::Tensor& y, int cols, cudaStream_t st
 // factorization and block resources used by the pruned kernels. All other
 // compact weights keep the generic, unnormalized 2-D cuFFT implementation.
 inline bool enabled(int no, int ni) {
-    const bool up = (ni == 1024 || ni == 1536 || ni == 2048) && no == 4 * ni;
-    const bool down = (no == 1536 || no == 2048) && ni == 4 * no;
+    const bool up =
+        (ni == 512 || ni == 1024 || ni == 1536 || ni == 2048) && no == 4 * ni;
+    const bool down =
+        (no == 512 || no == 1024 || no == 1536 || no == 2048) && ni == 4 * no;
     if (!(up || down) || current_sm_arch() != 890) return false;
     constexpr int largest = sizeof(Z) * Column<12, 16, false>::Size;
     return at::cuda::getCurrentDeviceProperties()->sharedMemPerBlockOptin >= largest;
 }
 
 template <bool Adj>
-inline at::Tensor transform(at::Tensor input, int rows, int cols, cudaStream_t stream) {
-    // Forward: restrict vertical outputs, then transform the retained rows.
-    // Adjoint: reverse that order. Both one-dimensional FFTs are unscaled.
-    if constexpr (Adj) input = at::fft_fft(input, std::nullopt, -1).contiguous();
+inline at::Tensor transform_vertical(at::Tensor input, int rows, int cols, cudaStream_t stream) {
     auto output = at::empty({8, Adj ? rows : 2 * rows / 3, cols}, input.options());
     switch (rows) {
+        case 192:
+            launch<3, 8, Adj>(input, output, cols, stream);
+            break;
+        case 384:
+            launch<6, 8, Adj>(input, output, cols, stream);
+            break;
         case 576:
             launch<9, 8, Adj>(input, output, cols, stream);
             break;
@@ -317,6 +324,15 @@ inline at::Tensor transform(at::Tensor input, int rows, int cols, cudaStream_t s
             TORCH_INTERNAL_ASSERT(false, "unsupported compact FFT column length");
     }
     input.reset();
+    return output;
+}
+
+template <bool Adj>
+inline at::Tensor transform(at::Tensor input, int rows, int cols, cudaStream_t stream) {
+    // Forward: restrict vertical outputs, then transform the retained rows.
+    // Adjoint: reverse that order. Both one-dimensional FFTs are unscaled.
+    if constexpr (Adj) input = at::fft_fft(input, std::nullopt, -1).contiguous();
+    auto output = transform_vertical<Adj>(std::move(input), rows, cols, stream);
     if constexpr (Adj) return output;
     return at::fft_ifft(output, std::nullopt, -1, c10::string_view("forward")).contiguous();
 }
