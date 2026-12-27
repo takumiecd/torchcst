@@ -58,6 +58,30 @@ def test_chunked_oracle_matches_direct_cosine_sum_and_all_gradients():
         torch.testing.assert_close(actual, expected, atol=1e-10, rtol=1e-10)
 
 
+def test_ffn_reference_reuses_only_identical_inputs_and_keeps_no_device_buffers():
+    gen = torch.Generator().manual_seed(205)
+    x = torch.randn(3, 16, generator=gen, requires_grad=True)
+    p = torch.randn(13, 5, generator=gen)
+    p[0, 0] = 0.0
+    ref = bench._FFNReference()
+    initial = ref.get(x, p, 32, 16)
+    expected = [t.clone() for t in initial]
+    initial[0].zero_()
+    repeated = ref.get(x.clone(), p.clone(), 32, 16)
+    for a, b in zip(repeated, expected, strict=True):
+        assert torch.equal(a, b)
+    assert (ref.builds, ref.hits) == (1, 1)
+    assert all(t.device.type == "cpu" and not t.requires_grad for t in ref.outputs)
+    p[0, 0] = -0.0
+    ref.get(x, p, 32, 16)
+    p[0, 2] += 1
+    ref.get(x, p, 32, 16)
+    changed = ref.get(x + 1, p, 32, 16)
+    assert not torch.equal(changed[0], expected[0])
+    ref.get(x + 1, p, 24, 16)
+    assert (ref.builds, ref.hits) == (5, 1)
+
+
 def test_ffn_oracle_does_not_mask_a_bad_coordinate():
     dp = torch.ones(32, 5)
     dp[:, 0] *= 1e6

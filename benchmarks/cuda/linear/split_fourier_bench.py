@@ -174,8 +174,41 @@ def _reference_linear_fp64(
     return y64, dx64, dp64, dy
 
 
+class _FFNReference:
+    """Keep one reference on the host. Never retain device buffers across timings."""
+
+    def __init__(self):
+        self.key = None
+        self.builds = self.hits = 0
+
+    def get(self, x, p, no, ni):
+        key = (no, ni, x.device, p.device, x.dtype, p.dtype, x.shape, p.shape)
+        # A shape alone cannot guarantee identical inputs across backends.
+        inputs = tuple(
+            t.detach().contiguous().view(torch.uint8).to("cpu", copy=True)
+            for t in (x, p)
+        )
+        if self.key == key and all(
+            torch.equal(a, b) for a, b in zip(self.inputs, inputs, strict=True)
+        ):
+            self.hits += 1
+            return tuple(t.to(x.device, copy=True) for t in self.outputs)
+        result = _reference_linear_fp64(x, p, no, ni)
+        self.outputs = tuple(t.detach().to("cpu", copy=True) for t in result)
+        self.key, self.inputs = key, inputs
+        self.builds += 1
+        return result
+
+
 def _check_linear_correctness(
-    no: int, batch: int, atoms: int, plan, ni: int | None = None, *, check_ffn: bool = False
+    no: int,
+    batch: int,
+    atoms: int,
+    plan,
+    ni: int | None = None,
+    *,
+    check_ffn: bool = False,
+    reference: _FFNReference | None = None,
 ) -> tuple[float, float, float]:
     """Check one Split Fourier CUDA/Torch linear plan against FP64 reference."""
     ni = no if ni is None else ni
@@ -199,7 +232,8 @@ def _check_linear_correctness(
         with torch.no_grad():
             layer.atoms.p[::2, 1:].add_(0.3 * torch.randn_like(layer.atoms.p[::2, 1:]))
             layer.atoms.p[::17, 0] = 0
-    y64, dx64, dp64, dy = _reference_linear_fp64(x, layer.atoms.p, no, ni)
+    oracle = reference.get if reference is not None else _reference_linear_fp64
+    y64, dx64, dp64, dy = oracle(x, layer.atoms.p, no, ni)
     y = layer(x)
     dx, dp = torch.autograd.grad(y, (x, layer.atoms.p), dy)
     res = (_rel_l2(y, y64), _rel_l2(dx, dx64), _rel_l2(dp, dp64))
@@ -931,13 +965,17 @@ def _check_mixed_dense(no, ni, batch, backend):
                 raise ValueError(f"Dense {name} must accumulate to an FP32 result")
             rel = _rel_l2(got, left @ right)
             if not 1e-6 < rel <= (0.006 if bf16 else 0.001):
-                raise ValueError(f"unexpected {backend} {name} deviation from FP32 ({rel})")
+                raise ValueError(
+                    f"unexpected {backend} {name} deviation from FP32 ({rel})"
+                )
             errors[name] = rel
             if bf16:
                 rounded = left.bfloat16().float() @ right.bfloat16().float()
                 residual = _rel_l2(got, rounded)
                 if not residual <= 2e-4:
-                    raise ValueError(f"BF16 {name} disagrees with rounded inputs ({residual})")
+                    raise ValueError(
+                        f"BF16 {name} disagrees with rounded inputs ({residual})"
+                    )
                 errors[name + "_rounded"] = residual
     return errors
 
@@ -958,6 +996,7 @@ def _run_moment_opt_arm(
     stream: torch.cuda.Stream,
     ffn: bool = False,
     check_graph: bool = True,
+    reference: _FFNReference | None = None,
 ) -> BenchRow:
     if steps < 1 or warmup < 0:
         raise ValueError("steps must be positive and warmup nonnegative")
@@ -981,7 +1020,13 @@ def _run_moment_opt_arm(
         )
         if check_correctness and plan_for_chk is not None and check_arm:
             ey, edx, edp = _check_linear_correctness(
-                no, min(batch, 64), atoms, plan_for_chk, ni=ni, check_ffn=ffn
+                no,
+                min(batch, 64),
+                atoms,
+                plan_for_chk,
+                ni=ni,
+                check_ffn=ffn,
+                reference=reference if ffn else None,
             )
             row.max_rel_l2_y, row.max_rel_l2_dx, row.max_rel_l2_dp = ey, edx, edp
 
@@ -1475,6 +1520,7 @@ def _run_suites(args) -> int:
 
     rows: list[BenchRow] = []
     failed_ffn = False
+    reference = _FFNReference()
 
     if args.suite in ("all", "qk"):
         for n in _parse_int_list(args.widths):
@@ -1525,6 +1571,7 @@ def _run_suites(args) -> int:
                 stream=stream,
                 ffn=ffn,
                 check_graph=not args.skip_graph_check,
+                reference=reference,
             )
             if ffn and row.status != "ok":
                 failed_ffn = True
@@ -1560,6 +1607,8 @@ def _run_suites(args) -> int:
     _attach_speedups(rows)
 
     payload = {"environment": env, "results": [asdict(r) for r in rows]}
+    if reference.builds:
+        payload["ffn_reference"] = {"builds": reference.builds, "hits": reference.hits}
     markdown = _render_markdown(env, rows)
 
     if args.output_json is not None:
