@@ -202,6 +202,10 @@ def test_rectangular_projection_and_saved_basis(plan, req_x, req_p):
                 (1536, 6144),
                 (8192, 2048),
                 (2048, 8192),
+                (512, 512),
+                (1024, 1024),
+                (1536, 1536),
+                (2048, 2048),
             )
         ),
     ],

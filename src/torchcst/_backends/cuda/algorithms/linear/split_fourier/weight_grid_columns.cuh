@@ -316,15 +316,16 @@ inline void launch(const at::Tensor& x, at::Tensor& y, int cols, cudaStream_t st
     launch_planes<R, B, Adj>(x, y, roots, cols, 8, stream);
 }
 
-// Only the measured Ada rectangles have the column count, mixed-radix
-// factorization and block resources used by the pruned kernels. All other
-// compact weights keep the generic, unnormalized 2-D cuFFT implementation.
+// Enable pruned vertical FFT on SM 8.9 for every (no, ni) pair whose axes have
+// compiled mixed-radix kernels (512..8192): covers 4D x D / D x 4D FFN shapes,
+// D x D Attention Q/K/V/O projections, and 3D x D fused QKV projections.
+inline bool supported_dim(int n) {
+    return n == 512 || n == 1024 || n == 1536 || n == 2048 ||
+           n == 4096 || n == 6144 || n == 8192;
+}
+
 inline bool enabled(int no, int ni) {
-    const bool up =
-        (ni == 512 || ni == 1024 || ni == 1536 || ni == 2048) && no == 4 * ni;
-    const bool down =
-        (no == 512 || no == 1024 || no == 1536 || no == 2048) && ni == 4 * no;
-    if (!(up || down) || current_sm_arch() != 890) return false;
+    if (!supported_dim(no) || !supported_dim(ni) || current_sm_arch() != 890) return false;
     constexpr int largest = sizeof(Z) * Column<12, 16, false>::Size;
     return at::cuda::getCurrentDeviceProperties()->sharedMemPerBlockOptin >= largest;
 }
