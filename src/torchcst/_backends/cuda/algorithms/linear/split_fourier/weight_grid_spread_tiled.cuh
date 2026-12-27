@@ -45,15 +45,14 @@ static __global__ __launch_bounds__(kThreads, 4) void bin_atoms_compact_prep(
         const int h = lane & 7;
         const int b = h >> 2;
         const int c = (h >> 1) & 1;
-        const float ph = (b ? ap.ph_o1 : ap.ph_o0)
-            + ((h & 1) ? -(c ? ap.ph_i1 : ap.ph_i0) : (c ? ap.ph_i1 : ap.ph_i0));
-        float im, re;
-        sincosf(ph, &im, &re);
-        float sto, cto, sti, cti;
-        sincosf(p[2], &sto, &cto);
-        sincosf(p[4], &sti, &cti);
-        const float go = b ? (cto - sto) : (cto + sto);
-        const float gi = c ? (cti - sti) : (cti + sti);
+        const float co = b ? ap.co1 : ap.co0;
+        const float so = b ? ap.so1 : ap.so0;
+        const float ci = c ? ap.ci1 : ap.ci0;
+        const float si = c ? ap.si1 : ap.si0;
+        const float re = (h & 1) ? fmaf(so, si, co * ci) : fmaf(-so, si, co * ci);
+        const float im = (h & 1) ? fmaf(-co, si, so * ci) : fmaf(co, si, so * ci);
+        const float go = b ? ap.go1 : ap.go0;
+        const float gi = c ? ap.gi1 : ap.gi0;
         const float amp_gain = p[0] * go * gi;
         c_val = (lane & 8) ? (amp_gain * im) : (amp_gain * re);
     }

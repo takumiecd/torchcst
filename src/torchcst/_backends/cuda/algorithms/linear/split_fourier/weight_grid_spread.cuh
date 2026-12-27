@@ -428,15 +428,23 @@ struct AtomPrep {
     int base_i;
     float x_o;
     float x_i;
-    float ph_o0;
-    float ph_o1;
-    float ph_i0;
-    float ph_i1;
+    float co0;
+    float so0;
+    float co1;
+    float so1;
+    float ci0;
+    float si0;
+    float ci1;
+    float si1;
+    float go0;
+    float go1;
+    float gi0;
+    float gi1;
 };
-static_assert(sizeof(AtomPrep) == 32);
+static_assert(sizeof(AtomPrep) == 64);
 
-// One thread per atom executes the FP64 range reductions once, reducing FP64
-// warp instructions by 32x on SM 8.9 (Ada has 1/64 FP64:FP32 throughput).
+// One thread per atom executes ALL FP64 range reductions AND ALL SFU sincosf
+// calls once per atom, reducing FP64 and SFU warp instructions by 32x on SM 8.9.
 static __global__ __launch_bounds__(256) void prep_atoms_fp64_kernel(
     const float* __restrict__ params,
     int64_t atoms,
@@ -462,10 +470,17 @@ static __global__ __launch_bounds__(256) void prep_atoms_fp64_kernel(
     r.base_i = (bi >= 0.0 && bi <= ai.extent) ? __double2int_rz(bi) : 0;
     r.x_o = static_cast<float>(2.0 * (uo - bo) - 1.0);
     r.x_i = static_cast<float>(2.0 * (ui - bi) - 1.0);
-    r.ph_o0 = static_cast<float>(kTwoPi * (po0 - rint(po0)));
-    r.ph_o1 = static_cast<float>(kTwoPi * (po1 - rint(po1)));
-    r.ph_i0 = static_cast<float>(kTwoPi * (pi0 - rint(pi0)));
-    r.ph_i1 = static_cast<float>(kTwoPi * (pi1 - rint(pi1)));
+    sincosf(static_cast<float>(kTwoPi * (po0 - rint(po0))), &r.so0, &r.co0);
+    sincosf(static_cast<float>(kTwoPi * (po1 - rint(po1))), &r.so1, &r.co1);
+    sincosf(static_cast<float>(kTwoPi * (pi0 - rint(pi0))), &r.si0, &r.ci0);
+    sincosf(static_cast<float>(kTwoPi * (pi1 - rint(pi1))), &r.si1, &r.ci1);
+    float sto, cto, sti, cti;
+    sincosf(p[2], &sto, &cto);
+    sincosf(p[4], &sti, &cti);
+    r.go0 = cto + sto;
+    r.go1 = cto - sto;
+    r.gi0 = cti + sti;
+    r.gi1 = cti - sti;
     out[atom] = r;
 }
 
@@ -473,7 +488,7 @@ inline at::Tensor make_atom_prep(
     const at::Tensor& p, Axis ao, Axis ai, cudaStream_t stream
 ) {
     const int64_t atoms = p.size(0);
-    at::Tensor prep = at::empty({atoms * 8}, p.options().dtype(at::kFloat));
+    at::Tensor prep = at::empty({atoms * 16}, p.options().dtype(at::kFloat));
     if (atoms > 0) {
         const unsigned blocks = static_cast<unsigned>((atoms + 255) / 256);
         prep_atoms_fp64_kernel<<<blocks, 256, 0, stream>>>(
@@ -561,20 +576,16 @@ __global__ __launch_bounds__(kThreads, 4) void stencil_bwd_pair_compact_prep(
 
     const int b = bc >> 1;
     const int c = bc & 1;
-    float so, co, si, ci;
-    sincosf(b ? ap.ph_o1 : ap.ph_o0, &so, &co);
-    sincosf(c ? ap.ph_i1 : ap.ph_i0, &si, &ci);
+    const float co = b ? ap.co1 : ap.co0;
+    const float so = b ? ap.so1 : ap.so0;
+    const float ci = c ? ap.ci1 : ap.ci0;
+    const float si = c ? ap.si1 : ap.si0;
     const float cr_pair[2] = {fmaf(-so, si, co * ci), fmaf(so, si, co * ci)};
     const float ci_pair[2] = {fmaf(co, si, so * ci), fmaf(-co, si, so * ci)};
-    float sto, cto, sti, cti;
-    sincosf(p[2], &sto, &cto);
-    sincosf(p[4], &sti, &cti);
-    const float go0 = cto + sto, go1 = cto - sto;
-    const float gi0 = cti + sti, gi1 = cti - sti;
-    const float go = b ? go1 : go0;
-    const float dgo = b ? -go0 : go1;
-    const float gi = c ? gi1 : gi0;
-    const float dgi = c ? -gi0 : gi1;
+    const float go = b ? ap.go1 : ap.go0;
+    const float dgo = b ? -ap.go0 : ap.go1;
+    const float gi = c ? ap.gi1 : ap.gi0;
+    const float dgi = c ? -ap.gi0 : ap.gi1;
     const float g = go * gi;
     const float d_out = dgo * gi;
     const float d_in = go * dgi;
