@@ -68,6 +68,8 @@ from torchcst._backends.cuda.algorithms.linear.split_fourier import (
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_BF16,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_FP32,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_TF32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_BF16,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_TF32,
     SPLIT_FOURIER_CUDA_SPATIAL_DIRECT_BF16,
     SPLIT_FOURIER_CUDA_SPATIAL_DIRECT_FP32,
     SPLIT_FOURIER_CUDA_SPECTRAL_WEIGHT_BF16,
@@ -615,6 +617,7 @@ FFN_SHAPES = tuple(
         ("56d", 56 * d),
         ("90d", 90 * d),
         ("112d", 112 * d),
+        ("160d", 160 * d),
     )
 )
 FFN_ARMS = tuple(
@@ -636,9 +639,14 @@ FFN_REDUCED_PLANS = {
     "cuda_nufft_weight_packed_retain_tf32": SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_TF32,
     "cuda_nufft_weight_packed_retain_bf16": SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_BF16,
 }
-FFN_REDUCED_ARMS = tuple(
+FFN_EXPLICIT_PLANS = {
+    "cuda_nufft_weight_retain_tf32": SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_TF32,
+    "cuda_nufft_weight_retain_bf16": SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_BF16,
+    **FFN_REDUCED_PLANS,
+}
+FFN_EXPLICIT_ARMS = tuple(
     (f"{backend}_cst_adam_{mode}", backend, "cst_adam", mode == "graph", "all")
-    for backend in FFN_REDUCED_PLANS
+    for backend in FFN_EXPLICIT_PLANS
     for mode in ("eager", "graph")
 )
 FFN_MIXED_DENSE_ARMS = tuple(
@@ -647,9 +655,9 @@ FFN_MIXED_DENSE_ARMS = tuple(
     for mode in ("eager", "graph")
 )
 FFN_MIXED_REFERENCES = {
-    name: f"dense_{FFN_REDUCED_PLANS[backend].recipe.precision}_adam_{'graph' if graph else 'eager'}"
-    for name, backend, _, graph, _ in FFN_REDUCED_ARMS
-    if FFN_REDUCED_PLANS[backend].recipe.precision != "fp32_exact"
+    name: f"dense_{FFN_EXPLICIT_PLANS[backend].recipe.precision}_adam_{'graph' if graph else 'eager'}"
+    for name, backend, _, graph, _ in FFN_EXPLICIT_ARMS
+    if FFN_EXPLICIT_PLANS[backend].recipe.precision != "fp32_exact"
 } | {name: name for name, *_ in FFN_MIXED_DENSE_ARMS}
 
 # (arm_name, backend_kind, opt_kind, use_graph, scope)
@@ -698,12 +706,22 @@ def _moment_cases(shape_filter: set[str], arm_filter: set[str]):
         if not requested:
             raise ValueError("mixed Dense controls require full-token FFN shapes")
         ffn_arms += FFN_MIXED_DENSE_ARMS
-    if arm_filter.intersection(arm[0] for arm in FFN_REDUCED_ARMS):
-        if not requested or any(
-            min(no, ni) < 512 for label, no, ni, _, _ in FFN_SHAPES if label in requested
-        ):
-            raise ValueError("compact and packed arms require full-token FFNs with D >= 512")
-        ffn_arms += FFN_REDUCED_ARMS
+    explicit = tuple(arm for arm in FFN_EXPLICIT_ARMS if arm[0] in arm_filter)
+    reduced = any(arm[1] in FFN_REDUCED_PLANS for arm in explicit)
+    if reduced and (
+        not requested
+        or any(
+            min(no, ni) < 512
+            for label, no, ni, _, _ in FFN_SHAPES
+            if label in requested
+        )
+    ):
+        raise ValueError(
+            "compact and packed arms require full-token FFNs with D >= 512"
+        )
+    if explicit and not requested:
+        raise ValueError("mixed full-grid arms require full-token FFN shapes")
+    ffn_arms += explicit
     if requested and arm_filter:
         names = {arm[0] for arm in ffn_arms}
         if not names.intersection(arm_filter):
@@ -725,8 +743,8 @@ def _moment_cases(shape_filter: set[str], arm_filter: set[str]):
 
 
 def _select_moment_linear_plan(backend_kind: str):
-    if backend_kind in FFN_REDUCED_PLANS:
-        return FFN_REDUCED_PLANS[backend_kind]
+    if backend_kind in FFN_EXPLICIT_PLANS:
+        return FFN_EXPLICIT_PLANS[backend_kind]
     if backend_kind in ("dense", "dense_tf32", "dense_bf16"):
         return None
     if backend_kind == "torch":
@@ -1446,7 +1464,7 @@ def build_parser() -> argparse.ArgumentParser:
             f"also supports {','.join(s[0] for s in MULTILAYER_CONFIGS)}). "
             "Opt-in moment_opt FFNs use ffn_<out>x<in>_<count>, e.g. ffn_2048x512_112d. "
             "Use 4:1 or 1:4 with D=128/256/512/768/1024/1536/2048, "
-            "count=4096/28d/56d/90d/112d, batch=1536."
+            "count=4096/28d/56d/90d/112d/160d, batch=1536."
         ),
     )
     parser.add_argument(
@@ -1461,7 +1479,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--arms",
         default="",
         help=(
-            "Optional comma-separated arm names. For full-token FFNs with D >= 512, "
+            "Optional comma-separated arm names. Full-grid mixed FFNs use "
+            "cuda_nufft_weight_retain_{tf32,bf16}_cst_adam_{eager,graph}. At D >= 512 "
             "explicitly select cuda_nufft_weight_{compact,packed}_retain_"
             "{fp32,tf32,bf16}_cst_adam_{eager,graph}. Add dense_adam_{eager,graph} "
             "for FP32 or dense_{tf32,bf16}_adam_{eager,graph} for matching controls."

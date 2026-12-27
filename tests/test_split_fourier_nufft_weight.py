@@ -174,6 +174,43 @@ def test_reduced_grid_ffns_require_explicit_eligible_shapes_and_arms():
             list(bench._moment_cases(unsupported, arms))
 
 
+@pytest.mark.parametrize("precision", ("tf32", "bf16"))
+@pytest.mark.parametrize("mode", ("eager", "graph"))
+def test_explicit_full_grid_mixed_ffn_controls(precision, mode):
+    backend = f"cuda_nufft_weight_retain_{precision}"
+    arm = f"{backend}_cst_adam_{mode}"
+    dense = f"dense_{precision}_adam_{mode}"
+    labels = {"ffn_1024x256_160d", "ffn_8192x2048_160d"}
+    cases = list(bench._moment_cases(labels, {arm, dense}))
+    assert len(cases) == 4
+    for ffn, (no, ni, count, tokens), (name, kind, opt, graph) in cases:
+        assert ffn and graph == (mode == "graph")
+        assert count == 160 * min(no, ni) and tokens == 1536
+        assert name in {arm, dense}
+        if name == arm:
+            assert opt == "cst_adam" and kind == backend
+            plan = bench._select_moment_linear_plan(kind)
+            REGISTRY.validate_plan(plan)
+            assert plan.recipe.mode == "nufft_weight" and plan.recipe.retain_weight
+            assert plan.recipe.precision == precision
+        else:
+            assert opt == "adam" and kind == f"dense_{precision}"
+    with pytest.raises(ValueError, match="full-token FFN"):
+        list(bench._moment_cases(set(), {arm}))
+    assert arm not in {item[0] for _, _, item in bench._moment_cases(labels, set())}
+
+    def row(label, ms):
+        return bench.BenchRow(
+            "moment_opt", 256, 1536, 40960, label, in_width=1024, ms=ms
+        )
+
+    result = row(arm, 4)
+    bench._attach_speedups([result, row(f"dense_adam_{mode}", 1)])
+    assert result.speedup_vs_dense is None
+    bench._attach_speedups([result, row(dense, 2)])
+    assert result.speedup_vs_dense == 0.5
+
+
 def test_ffn_uses_mode_matched_dense_reference_only():
     def row(name, ms):
         return bench.BenchRow(
