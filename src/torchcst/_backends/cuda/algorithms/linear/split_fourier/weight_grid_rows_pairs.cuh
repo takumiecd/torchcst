@@ -168,6 +168,24 @@ __global__ void __launch_bounds__(C::Threads)
     }
 }
 
+__device__ __forceinline__ Z load_bwd_freq(
+    const float* cos_row,
+    const float* sin_row,
+    int i_off,
+    int ki,
+    float so,
+    const float* si,
+    int plane) {
+    const float sc = so * si[ki];
+    const float2 cr = detail::load_pair_as_float2<float>(cos_row, i_off + ki);
+    const float2 sr = detail::load_pair_as_float2<float>(sin_row, i_off + ki);
+    if (plane == 0) {
+        return {(cr.x - sr.y) * sc, (sr.x + cr.y) * sc};
+    }
+    // conj(d_minus)
+    return {(cr.x + sr.y) * sc, (cr.y - sr.x) * sc};
+}
+
 // Fused adjoint pair unpacking + deconvolution scaling + pruned horizontal -sign DFT.
 // Only two __syncthreads() per CTA; writes contiguous [8, rows, mi] directly.
 template <class C>
@@ -207,23 +225,12 @@ __global__ void __launch_bounds__(C::Threads)
         const float* sin_row = packed + static_cast<int64_t>(2 * o + 1) * ni;
         const Z* wt = w + C::N + C::J;
 
-        auto load_freq = [&](int ki) -> Z {
-            const float sc = so * si[ki];
-            const float2 cr = detail::load_pair_as_float2<float>(cos_row, i_off + ki);
-            const float2 sr = detail::load_pair_as_float2<float>(sin_row, i_off + ki);
-            if (plane == 0) {
-                return {(cr.x - sr.y) * sc, (sr.x + cr.y) * sc};
-            }
-            // conj(d_minus)
-            return {(cr.x + sr.y) * sc, (cr.y - sr.x) * sc};
-        };
-
         Z x[3][C::U];
 #pragma unroll
         for (int f = 0; f < C::U; ++f) {
             const int k = t + C::K * f;
-            const Z high = load_freq(k);
-            const Z low = load_freq(k + C::N / 3);
+            const Z high = load_bwd_freq(cos_row, sin_row, i_off, k, so, si, plane);
+            const Z low = load_bwd_freq(cos_row, sin_row, i_off, k + C::N / 3, so, si, plane);
             x[0][f] = pruned::add(low, high);
             const Z u = {fmaf(-0.5f, high.x, low.x), fmaf(-0.5f, high.y, low.y)};
             const Z v = pruned::rotate<1>(high);

@@ -134,7 +134,7 @@ template <bool Adjoint, bool Compact>
 inline void launch_weight_grid_pairs(
     at::Tensor& spectrum, at::Tensor& packed, int no, int ni, cudaStream_t stream) {
     constexpr int threads = 128;
-    auto scales = compute_weight_grid_scales<Compact>(no, ni, packed.options(), stream);
+    at::Tensor scales = compute_weight_grid_scales<Compact>(no, ni, packed.options(), stream);
 
     const dim3 blocks((ni / 2 + threads - 1) / threads, std::min(no / 2, 65535));
     auto* grid = reinterpret_cast<float2*>(spectrum.data_ptr<c10::complex<float>>());
@@ -174,7 +174,7 @@ inline at::Tensor synthesize_weight(
                 ? pruned::transform_vertical<false>(std::move(grid), mo, mi, stream)
                 : at::fft_ifft(grid, std::nullopt, -2, c10::string_view("forward")).contiguous();
             grid.reset();
-            auto scales = compute_weight_grid_scales<true>(no, ni, p.options(), stream);
+            at::Tensor scales = compute_weight_grid_scales<true>(no, ni, p.options(), stream);
             const int rows = vert_pruned ? no / 4 : mo;
             if (packed.scalar_type() == at::kBFloat16) {
                 pruned_rows::dispatch_fwd<at::BFloat16>(
@@ -229,7 +229,7 @@ inline at::Tensor differentiate_weight(
     if constexpr (Compact) {
         const bool vert_pruned = pruned::enabled(no, ni);
         if (pruned_rows::enabled(ni)) {
-            auto scales = compute_weight_grid_scales<true>(no, ni, p.options(), stream);
+            at::Tensor scales = compute_weight_grid_scales<true>(no, ni, p.options(), stream);
             const int rows = vert_pruned ? no / 4 : mo;
             auto d_mid = vert_pruned
                 ? at::empty({8, rows, mi}, p.options().dtype(at::kComplexFloat))
