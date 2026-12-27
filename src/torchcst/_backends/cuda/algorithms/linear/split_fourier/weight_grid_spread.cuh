@@ -337,7 +337,7 @@ __global__ __launch_bounds__(kThreads, 4) void stencil_bwd_pair(
     int64_t atoms,
     Axis ao,
     Axis ai,
-    const float2* __restrict__ grad_grid_pair,
+    const float4* __restrict__ grad_grid_pair4,
     float* __restrict__ grad_params,
     const int* __restrict__ order,
     int bc
@@ -357,12 +357,11 @@ __global__ __launch_bounds__(kThreads, 4) void stencil_bwd_pair(
 
     constexpr int rows = 32 / kWidth;
     constexpr int passes = kWidth / rows;
-    static_assert(passes * 32 == kWidth * kWidth);
+    static_assert(passes == 2 && passes * 32 == kWidth * kWidth);
     const int col = kWidth + (lane % kWidth);
     const int v = __shfl_sync(kAll, tap.index, col);
     const float wi = __shfl_sync(kAll, tap.w, col);
     const float dwi = __shfl_sync(kAll, tap.dz, col);
-    const int64_t plane = static_cast<int64_t>(ao.extent) * ai.extent;
     int64_t offset[passes];
     float wo[passes], dwo[passes];
     #pragma unroll
@@ -374,19 +373,18 @@ __global__ __launch_bounds__(kThreads, 4) void stencil_bwd_pair(
         dwo[j] = __shfl_sync(kAll, tap.dz, row);
     }
 
+    const float4 q0 = __ldg(grad_grid_pair4 + offset[0]);
+    const float4 q1 = __ldg(grad_grid_pair4 + offset[1]);
     float da = 0.0f, dzo = 0.0f, dto = 0.0f, dzi = 0.0f, dti = 0.0f;
     #pragma unroll
     for (int local_h = 0; local_h < 2; ++local_h) {
         const int h = 2 * bc + local_h;
-        float re = 0.0f, im = 0.0f, dre = 0.0f, dim = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < passes; ++j) {
-            const float2 q = grad_grid_pair[local_h * plane + offset[j]];
-            re = fmaf(wo[j], q.x, re);
-            im = fmaf(wo[j], q.y, im);
-            dre = fmaf(dwo[j], q.x, dre);
-            dim = fmaf(dwo[j], q.y, dim);
-        }
+        const float2 p0 = local_h == 0 ? make_float2(q0.x, q0.y) : make_float2(q0.z, q0.w);
+        const float2 p1 = local_h == 0 ? make_float2(q1.x, q1.y) : make_float2(q1.z, q1.w);
+        const float re = fmaf(wo[1], p1.x, wo[0] * p0.x);
+        const float im = fmaf(wo[1], p1.y, wo[0] * p0.y);
+        const float dre = fmaf(dwo[1], p1.x, dwo[0] * p0.x);
+        const float dim = fmaf(dwo[1], p1.y, dwo[0] * p0.y);
         const float cr = __shfl_sync(kAll, z.re, h);
         const float ci = __shfl_sync(kAll, z.im, h);
         const float g = __shfl_sync(kAll, z.gain, h);
@@ -541,7 +539,7 @@ __global__ __launch_bounds__(kThreads, 8) void stencil_bwd_pair_compact_prep(
     int64_t atoms,
     Axis ao,
     Axis ai,
-    const float2* __restrict__ grad_grid_pair,
+    const float4* __restrict__ grad_grid_pair4,
     float* __restrict__ grad_params,
     const int* __restrict__ order,
     int bc
@@ -570,7 +568,6 @@ __global__ __launch_bounds__(kThreads, 8) void stencil_bwd_pair_compact_prep(
     const int v = __shfl_sync(kAll, tap.index, col);
     const float wi = __shfl_sync(kAll, tap.w, col);
     const float dwi = __shfl_sync(kAll, tap.dz, col);
-    const int64_t plane = static_cast<int64_t>(ao.extent) * ai.extent;
     const int row0 = lane / kWidth;
     const int row1 = rows + row0;
     const int64_t off0 = static_cast<int64_t>(__shfl_sync(kAll, tap.index, row0)) * ai.extent + v;
@@ -580,11 +577,10 @@ __global__ __launch_bounds__(kThreads, 8) void stencil_bwd_pair_compact_prep(
     const float wo1 = __shfl_sync(kAll, tap.w, row1);
     const float dwo1 = __shfl_sync(kAll, tap.dz, row1);
 
-    // Issue all four grid loads back-to-back to overlap memory latency with carrier prep.
-    const float2 q00 = __ldg(grad_grid_pair + off0);
-    const float2 q01 = __ldg(grad_grid_pair + off1);
-    const float2 q10 = __ldg(grad_grid_pair + plane + off0);
-    const float2 q11 = __ldg(grad_grid_pair + plane + off1);
+    // Both planes are interleaved as float4 (p0.x, p0.y, p1.x, p1.y): two LDG.128
+    // loads fetch all 64 cells across both planes from half the L1/L2 cache lines.
+    const float4 q0 = __ldg(grad_grid_pair4 + off0);
+    const float4 q1 = __ldg(grad_grid_pair4 + off1);
 
     const float4 v1 = __ldg(src + 1);
     const float4 v2 = __ldg(src + 2);
@@ -601,14 +597,14 @@ __global__ __launch_bounds__(kThreads, 8) void stencil_bwd_pair_compact_prep(
     const float rate_o = b ? ao.high_rate : ao.low_rate;
     const float rate_i = c ? ai.high_rate : ai.low_rate;
 
-    const float re0 = fmaf(wo1, q01.x, wo0 * q00.x);
-    const float im0 = fmaf(wo1, q01.y, wo0 * q00.y);
-    const float dre0 = fmaf(dwo1, q01.x, dwo0 * q00.x);
-    const float dim0 = fmaf(dwo1, q01.y, dwo0 * q00.y);
-    const float re1 = fmaf(wo1, q11.x, wo0 * q10.x);
-    const float im1 = fmaf(wo1, q11.y, wo0 * q10.y);
-    const float dre1 = fmaf(dwo1, q11.x, dwo0 * q10.x);
-    const float dim1 = fmaf(dwo1, q11.y, dwo0 * q10.y);
+    const float re0 = fmaf(wo1, q1.x, wo0 * q0.x);
+    const float im0 = fmaf(wo1, q1.y, wo0 * q0.y);
+    const float dre0 = fmaf(dwo1, q1.x, dwo0 * q0.x);
+    const float dim0 = fmaf(dwo1, q1.y, dwo0 * q0.y);
+    const float re1 = fmaf(wo1, q1.z, wo0 * q0.z);
+    const float im1 = fmaf(wo1, q1.w, wo0 * q0.w);
+    const float dre1 = fmaf(dwo1, q1.z, dwo0 * q0.z);
+    const float dim1 = fmaf(dwo1, q1.w, dwo0 * q0.w);
 
     const float dot_sum = fmaf(cr0, re0, ci0 * im0) + fmaf(cr1, re1, ci1 * im1);
     const float phase0 = fmaf(cr0, im0, -ci0 * re0);

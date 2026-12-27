@@ -226,29 +226,29 @@ inline void gather_pair_with_order(
     const at::Tensor& p, const at::Tensor& grad_grid_pair, at::Tensor& grad_p,
     const GatherOrderState& st, int bc, cudaStream_t stream
 ) {
-    const auto* gg = reinterpret_cast<const float2*>(grad_grid_pair.data_ptr<c10::complex<float>>());
+    const auto* gg4 = reinterpret_cast<const float4*>(grad_grid_pair.data_ptr<c10::complex<float>>());
     if constexpr (Compact) {
         if (st.order) {
             atom_detail::stencil_bwd_pair_compact_prep<true>
                 <<<atom_detail::block_count(p.size(0)), atom_detail::kThreads, 0, stream>>>(
-                    p.data_ptr<float>(), st.prep_ptr, p.size(0), st.ao, st.ai, gg,
+                    p.data_ptr<float>(), st.prep_ptr, p.size(0), st.ao, st.ai, gg4,
                     grad_p.data_ptr<float>(), st.order, bc);
         } else {
             atom_detail::stencil_bwd_pair_compact_prep<false>
                 <<<atom_detail::block_count(p.size(0)), atom_detail::kThreads, 0, stream>>>(
-                    p.data_ptr<float>(), st.prep_ptr, p.size(0), st.ao, st.ai, gg,
+                    p.data_ptr<float>(), st.prep_ptr, p.size(0), st.ao, st.ai, gg4,
                     grad_p.data_ptr<float>(), nullptr, bc);
         }
     } else {
         if (st.order) {
             atom_detail::stencil_bwd_pair<Compact, true>
                 <<<atom_detail::block_count(p.size(0)), atom_detail::kThreads, 0, stream>>>(
-                    p.data_ptr<float>(), p.size(0), st.ao, st.ai, gg, grad_p.data_ptr<float>(),
+                    p.data_ptr<float>(), p.size(0), st.ao, st.ai, gg4, grad_p.data_ptr<float>(),
                     st.order, bc);
         } else {
             atom_detail::stencil_bwd_pair<Compact, false>
                 <<<atom_detail::block_count(p.size(0)), atom_detail::kThreads, 0, stream>>>(
-                    p.data_ptr<float>(), p.size(0), st.ao, st.ai, gg, grad_p.data_ptr<float>(),
+                    p.data_ptr<float>(), p.size(0), st.ao, st.ai, gg4, grad_p.data_ptr<float>(),
                     nullptr, bc);
         }
     }

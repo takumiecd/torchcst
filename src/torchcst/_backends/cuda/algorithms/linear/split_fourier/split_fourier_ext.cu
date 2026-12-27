@@ -958,17 +958,22 @@ std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>> nufft_packed_fwd(
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     const auto dtype = nufft_weight_dtype(prec);
 
-    if (return_weight) {
+    if (return_weight || dtype == at::kBFloat16) {
+        // In BF16 mode, transient [no, ni] BF16 W_hat (2 B/elem) lets spread/FFT
+        // scratch free before Y is allocated (lowering peak VRAM vs live Y + w_quad)
+        // and runs ONE full contiguous cuBLAS BF16 GEMM while keeping saved_weights == 0.
         auto w_hat = weight_grid::synthesize_weight<true>(
             p, no, ni, stream, dtype, /*spectral=*/true);
         auto x_hat = at::empty(x.sizes(), x.options().dtype(dtype));
         spatial_to_spectral(x, x_hat, stream);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         auto y = guarded_mm(x_hat, w_hat.t(), prec, at::kFloat);
+        if (!return_weight) w_hat.reset();
         spectral_to_spatial(y, y, stream);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
-        return std::make_tuple(
-            std::move(y), std::move(x_hat), std::optional<at::Tensor>(std::move(w_hat)));
+        std::optional<at::Tensor> saved;
+        if (return_weight) saved = std::move(w_hat);
+        return std::make_tuple(std::move(y), std::move(x_hat), std::move(saved));
     }
 
     auto x_hat = at::empty(x.sizes(), x.options().dtype(dtype));
@@ -987,8 +992,8 @@ std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>> nufft_packed_fwd(
         auto spread_st = weight_grid::prepare_spread_tiled8_pair<true>(p, no, ni, stream);
         if (spread_st.valid) {
             const auto cplx_opts = p.options().dtype(at::kComplexFloat);
-            at::Tensor grid_pair = at::empty({2, mo, mi}, cplx_opts);
-            at::Tensor mid_pair = at::empty({2, no / 4, mi}, cplx_opts);
+            at::Tensor grid_pair = at::empty({mo, mi, 2}, cplx_opts);
+            at::Tensor mid_pair = at::empty({no / 4, mi, 2}, cplx_opts);
             at::Tensor v_roots = weight_grid::pruned::make_roots(mo, cplx_opts, stream);
             at::Tensor h_roots = weight_grid::pruned_rows::make_roots(ni, cplx_opts, stream);
             at::Tensor scales =
@@ -1001,16 +1006,10 @@ std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>> nufft_packed_fwd(
                 weight_grid::emit_spread_tiled8_pair(spread_st, grid_pair, bc, stream);
                 if (bc == 3) spread_st.scratch.reset();
                 weight_grid::pruned::transform_vertical_into<false>(
-                    grid_pair, mid_pair, v_roots, mo, mi, 2, stream);
-                if (dtype == at::kBFloat16) {
-                    weight_grid::pruned_rows::dispatch_fwd_pair<at::BFloat16>(
-                        mid_pair, scales, h_roots, w_quad, no, ni, no / 4, true, bc, stream,
-                        /*packed_is_quad=*/true);
-                } else {
-                    weight_grid::pruned_rows::dispatch_fwd_pair<float>(
-                        mid_pair, scales, h_roots, w_quad, no, ni, no / 4, true, bc, stream,
-                        /*packed_is_quad=*/true);
-                }
+                    grid_pair, mid_pair, v_roots, mo, 2 * mi, 1, stream);
+                weight_grid::pruned_rows::dispatch_fwd_pair<float>(
+                    mid_pair, scales, h_roots, w_quad, no, ni, no / 4, true, bc, stream,
+                    /*packed_is_quad=*/true);
                 auto x_q = x_hat.narrow(1, c * (ni / 2), ni / 2);
                 auto y_q = y.narrow(1, b * (no / 2), no / 2);
                 guarded_mm_into(x_q, w_quad.t(), y_q, prec, c ? 1.0f : 0.0f);
@@ -1092,39 +1091,58 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_packed_bw
         at::Tensor h_roots;
         at::Tensor scales;
         if (spread_st.valid) {
-            grid_pair = at::empty({2, mo, mi}, cplx_opts);
-            mid_pair = at::empty({2, no / 4, mi}, cplx_opts);
+            grid_pair = at::empty({mo, mi, 2}, cplx_opts);
+            mid_pair = at::empty({no / 4, mi, 2}, cplx_opts);
             v_roots = weight_grid::pruned::make_roots(mo, cplx_opts, stream);
             h_roots = weight_grid::pruned_rows::make_roots(ni, cplx_opts, stream);
             scales = weight_grid::compute_weight_grid_scales<true>(no, ni, p.options(), stream);
-            at::Tensor w_quad = at::empty({no / 2, ni / 2}, p.options().dtype(dtype));
-            at::Tensor dx_buf = at::empty({dy.size(0), ni}, dy.options());
-            for (int bc = 0; bc < 4; ++bc) {
-                const int b = bc >> 1;
-                const int c = bc & 1;
-                weight_grid::emit_spread_tiled8_pair(spread_st, grid_pair, bc, stream);
-                if (bc == 3) spread_st.scratch.reset();
-                weight_grid::pruned::transform_vertical_into<false>(
-                    grid_pair, mid_pair, v_roots, mo, mi, 2, stream);
-                if (dtype == at::kBFloat16) {
+            at::Tensor dx_buf;
+            if (dtype == at::kBFloat16) {
+                // Transient [no, ni] BF16 W_hat avoids strided 4-quadrant CUTLASS 64x64
+                // fallback in dX = dY_hat @ W_hat (~155-165 us faster) and is freed
+                // immediately before dP while sharing AtomPrep/roots/grid_pair/mid_pair.
+                at::Tensor w_tmp = at::empty({no, ni}, p.options().dtype(at::kBFloat16));
+                for (int bc = 0; bc < 4; ++bc) {
+                    weight_grid::emit_spread_tiled8_pair(spread_st, grid_pair, bc, stream);
+                    if (bc == 3) spread_st.scratch.reset();
+                    weight_grid::pruned::transform_vertical_into<false>(
+                        grid_pair, mid_pair, v_roots, mo, 2 * mi, 1, stream);
                     weight_grid::pruned_rows::dispatch_fwd_pair<at::BFloat16>(
-                        mid_pair, scales, h_roots, w_quad, no, ni, no / 4, true, bc, stream,
-                        /*packed_is_quad=*/true);
-                } else {
+                        mid_pair, scales, h_roots, w_tmp, no, ni, no / 4, true, bc, stream,
+                        /*packed_is_quad=*/false);
+                }
+                if (!need_dp) {
+                    grid_pair.reset();
+                    mid_pair.reset();
+                    shared_prep.reset();
+                }
+                dx_buf = guarded_mm(dy_hat, w_tmp, prec, at::kFloat);
+                w_tmp.reset();
+                if (!need_dp) dy_hat.reset();
+            } else {
+                at::Tensor w_quad = at::empty({no / 2, ni / 2}, p.options().dtype(dtype));
+                dx_buf = at::empty({dy.size(0), ni}, dy.options());
+                for (int bc = 0; bc < 4; ++bc) {
+                    const int b = bc >> 1;
+                    const int c = bc & 1;
+                    weight_grid::emit_spread_tiled8_pair(spread_st, grid_pair, bc, stream);
+                    if (bc == 3) spread_st.scratch.reset();
+                    weight_grid::pruned::transform_vertical_into<false>(
+                        grid_pair, mid_pair, v_roots, mo, 2 * mi, 1, stream);
                     weight_grid::pruned_rows::dispatch_fwd_pair<float>(
                         mid_pair, scales, h_roots, w_quad, no, ni, no / 4, true, bc, stream,
                         /*packed_is_quad=*/true);
+                    auto dy_q = dy_hat.narrow(1, b * (no / 2), no / 2);
+                    auto dx_q = dx_buf.narrow(1, c * (ni / 2), ni / 2);
+                    guarded_mm_into(dy_q, w_quad, dx_q, prec, b ? 1.0f : 0.0f);
                 }
-                auto dy_q = dy_hat.narrow(1, b * (no / 2), no / 2);
-                auto dx_q = dx_buf.narrow(1, c * (ni / 2), ni / 2);
-                guarded_mm_into(dy_q, w_quad, dx_q, prec, b ? 1.0f : 0.0f);
-            }
-            w_quad.reset();
-            if (!need_dp) {
-                dy_hat.reset();
-                grid_pair.reset();
-                mid_pair.reset();
-                shared_prep.reset();
+                w_quad.reset();
+                if (!need_dp) {
+                    dy_hat.reset();
+                    grid_pair.reset();
+                    mid_pair.reset();
+                    shared_prep.reset();
+                }
             }
             spectral_to_spatial(dx_buf, dx_buf, stream);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1143,8 +1161,8 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_packed_bw
             auto g_st = weight_grid::gather_order::prepare_gather_order_with_prep<true>(
                 p, &shared_prep, grad_p, no, ni, stream);
             if (!grid_pair.defined()) {
-                grid_pair = at::empty({2, mo, mi}, cplx_opts);
-                mid_pair = at::empty({2, no / 4, mi}, cplx_opts);
+                grid_pair = at::empty({mo, mi, 2}, cplx_opts);
+                mid_pair = at::empty({no / 4, mi, 2}, cplx_opts);
                 v_roots = weight_grid::pruned::make_roots(mo, cplx_opts, stream);
                 h_roots = weight_grid::pruned_rows::make_roots(ni, cplx_opts, stream);
                 scales = weight_grid::compute_weight_grid_scales<true>(no, ni, p.options(), stream);
@@ -1160,7 +1178,7 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_packed_bw
                     dw_q, scales, h_roots, mid_pair, no, ni, no / 4, true, bc, stream, true);
                 dw_q.reset();
                 weight_grid::pruned::transform_vertical_into<true>(
-                    mid_pair, grid_pair, v_roots, mo, mi, 2, stream);
+                    mid_pair, grid_pair, v_roots, mo, 2 * mi, 1, stream);
                 weight_grid::gather_order::gather_pair_with_order<true>(
                     p, grid_pair, grad_p, g_st, bc, stream);
             }
@@ -1188,8 +1206,8 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_packed_bw
             const auto cplx_opts = p.options().dtype(at::kComplexFloat);
             auto g_st =
                 weight_grid::gather_order::prepare_gather_order<true>(p, grad_p, no, ni, stream);
-            at::Tensor d_mid_pair = at::empty({2, no / 4, mi}, cplx_opts);
-            at::Tensor grid_pair = at::empty({2, mo, mi}, cplx_opts);
+            at::Tensor d_mid_pair = at::empty({no / 4, mi, 2}, cplx_opts);
+            at::Tensor grid_pair = at::empty({mo, mi, 2}, cplx_opts);
             at::Tensor h_roots = weight_grid::pruned_rows::make_roots(ni, cplx_opts, stream);
             at::Tensor v_roots = weight_grid::pruned::make_roots(mo, cplx_opts, stream);
             at::Tensor scales =
@@ -1205,7 +1223,7 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_packed_bw
                     dw_q, scales, h_roots, d_mid_pair, no, ni, no / 4, true, bc, stream, true);
                 dw_q.reset();
                 weight_grid::pruned::transform_vertical_into<true>(
-                    d_mid_pair, grid_pair, v_roots, mo, mi, 2, stream);
+                    d_mid_pair, grid_pair, v_roots, mo, 2 * mi, 1, stream);
                 weight_grid::gather_order::gather_pair_with_order<true>(
                     p, grid_pair, grad_p, g_st, bc, stream);
             }

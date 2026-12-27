@@ -25,7 +25,9 @@ struct RowPair {
     static constexpr int Out = 2 * N / 3;
     static constexpr int Sign = Adj ? -1 : 1;
     static constexpr int Stride = J + 1;
-    static constexpr int PlaneSize = B * Stride;
+    // Pad PlaneSize so PlaneSize % 16 == 8 float2s, keeping plane 0 and plane 1
+    // in disjoint 8-byte SMEM bank halves when interleaved half-warps access both.
+    static constexpr int PlaneSize = B * Stride + ((B * Stride) % 16 == 0 ? 8 : 0);
     static constexpr int TotalSmem = 2 * PlaneSize;
     static constexpr int RawHalf = J > K ? J : K;
     static constexpr int THalf = ((RawHalf + 31) / 32) * 32;
@@ -55,6 +57,37 @@ struct RowPair {
                 Z v = x[i];
                 if (is_minus) v.y = -v.y;
                 dst[j + i * J] = v;
+            } else {
+                sm_p[i * Stride + j] = (i == 0 ? x[i] : pruned::tw<1>(x[i], w[i * J + j]));
+            }
+        }
+    }
+
+    __device__ __forceinline__ static void outer_interleaved(
+        const Z* row_src, Z* row_dst, const Z* w, Z* sm, int t_flat) {
+        if (t_flat >= 2 * J) return;
+        const int j = t_flat >> 1;
+        const int pl = t_flat & 1;
+        Z* sm_p = sm + pl * PlaneSize;
+        Z x[B];
+#pragma unroll
+        for (int i = 0; i < B; ++i) {
+            if constexpr (Adj) {
+                const Z z = sm_p[i * Stride + j];
+                x[i] = (i == 0 ? z : pruned::tw<-1>(z, w[i * J + j]));
+            } else {
+                Z v = row_src[2 * (j + i * J) + pl];
+                if (pl == 1) v.y = -v.y;
+                x[i] = v;
+            }
+        }
+        pruned::small<B, Sign>(x);
+#pragma unroll
+        for (int i = 0; i < B; ++i) {
+            if constexpr (Adj) {
+                Z v = x[i];
+                if (pl == 1) v.y = -v.y;
+                row_dst[2 * (j + i * J) + pl] = v;
             } else {
                 sm_p[i * Stride + j] = (i == 0 ? x[i] : pruned::tw<1>(x[i], w[i * J + j]));
             }
@@ -106,12 +139,18 @@ __global__ void __launch_bounds__(C::Threads)
     const int row = cropped ? ko : (qo < 0 ? qo + rows : qo);
     const int plane = threadIdx.x / C::THalf;
     const int t = threadIdx.x - plane * C::THalf;
-    const int p_idx = bc_offset >= 0 ? plane : (2 * static_cast<int>(blockIdx.y) + plane);
-    const int64_t plane_elems = static_cast<int64_t>(rows) * C::N;
-    const Z* src = mid + p_idx * plane_elems + static_cast<int64_t>(row) * C::N;
     Z* sm_p = sm + plane * C::PlaneSize;
 
-    C::outer(src, nullptr, w, sm_p, plane == 1, t);
+    if (bc_offset >= 0) {
+        // Streaming 2-plane mode: mid is interleaved [rows, N, 2] complex64.
+        const Z* row_src = mid + static_cast<int64_t>(row) * (2 * C::N);
+        C::outer_interleaved(row_src, nullptr, w, sm, threadIdx.x);
+    } else {
+        const int p_idx = 2 * static_cast<int>(blockIdx.y) + plane;
+        const int64_t plane_elems = static_cast<int64_t>(rows) * C::N;
+        const Z* src = mid + p_idx * plane_elems + static_cast<int64_t>(row) * C::N;
+        C::outer(src, nullptr, w, sm_p, plane == 1, t);
+    }
     __syncthreads();
     C::middle(w, sm_p, t);
     __syncthreads();
@@ -217,9 +256,6 @@ __global__ void __launch_bounds__(C::Threads)
     const int row = cropped ? ko : (qo < 0 ? qo + rows : qo);
     const int plane = threadIdx.x / C::THalf;
     const int t = threadIdx.x - plane * C::THalf;
-    const int p_idx = bc_offset >= 0 ? plane : (2 * static_cast<int>(blockIdx.y) + plane);
-    const int64_t plane_elems = static_cast<int64_t>(rows) * C::N;
-    Z* dst = d_mid + p_idx * plane_elems + static_cast<int64_t>(row) * C::N;
     Z* sm_p = sm + plane * C::PlaneSize;
 
     if (t < C::K) {
@@ -261,7 +297,16 @@ __global__ void __launch_bounds__(C::Threads)
     __syncthreads();
     C::middle(w, sm_p, t);
     __syncthreads();
-    C::outer(nullptr, dst, w, sm_p, plane == 1, t);
+    if (bc_offset >= 0) {
+        // Streaming 2-plane mode: write interleaved [rows, N, 2] complex64 coalesced.
+        Z* row_dst = d_mid + static_cast<int64_t>(row) * (2 * C::N);
+        C::outer_interleaved(nullptr, row_dst, w, sm, threadIdx.x);
+    } else {
+        const int p_idx = 2 * static_cast<int>(blockIdx.y) + plane;
+        const int64_t plane_elems = static_cast<int64_t>(rows) * C::N;
+        Z* dst = d_mid + p_idx * plane_elems + static_cast<int64_t>(row) * C::N;
+        C::outer(nullptr, dst, w, sm_p, plane == 1, t);
+    }
 }
 
 inline at::Tensor make_roots(

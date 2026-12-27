@@ -316,18 +316,33 @@ inline void launch(const at::Tensor& x, at::Tensor& y, int cols, cudaStream_t st
     launch_planes<R, B, Adj>(x, y, roots, cols, 8, stream);
 }
 
-// Enable pruned vertical FFT on SM 8.9 for every (no, ni) pair whose axes have
-// compiled mixed-radix kernels (512..8192): covers 4D x D / D x 4D FFN shapes,
-// D x D Attention Q/K/V/O projections, and 3D x D fused QKV projections.
+// Enable pruned vertical FFT on SM >= 8.0 (Ampere, Ada, Hopper, Blackwell B200/B300,
+// RTX PRO 6000 SM120a) for every (no, ni) pair whose axes have compiled mixed-radix
+// kernels (512..8192): covers 4D x D / D x 4D FFN shapes, D x D Attention Q/K/V/O
+// projections, and 3D x D fused QKV projections.
 inline bool supported_dim(int n) {
     return n == 512 || n == 1024 || n == 1536 || n == 2048 ||
            n == 4096 || n == 6144 || n == 8192;
 }
 
+inline int required_smem_bytes(int no) {
+    switch (no) {
+        case 512:  return sizeof(Z) * Column<3, 8, false>::Size;
+        case 1024: return sizeof(Z) * Column<6, 8, false>::Size;
+        case 1536: return sizeof(Z) * Column<9, 8, false>::Size;
+        case 2048: return sizeof(Z) * Column<12, 8, false>::Size;
+        case 4096: return sizeof(Z) * Column<6, 16, false>::Size;
+        case 6144: return sizeof(Z) * Column<9, 16, false>::Size;
+        case 8192: return sizeof(Z) * Column<12, 16, false>::Size;
+        default:   return 0;
+    }
+}
+
 inline bool enabled(int no, int ni) {
-    if (!supported_dim(no) || !supported_dim(ni) || current_sm_arch() != 890) return false;
-    constexpr int largest = sizeof(Z) * Column<12, 16, false>::Size;
-    return at::cuda::getCurrentDeviceProperties()->sharedMemPerBlockOptin >= largest;
+    if (!supported_dim(no) || !supported_dim(ni) || current_sm_arch() < 800) return false;
+    const int bytes = required_smem_bytes(no);
+    if (bytes == 0) return false;
+    return at::cuda::getCurrentDeviceProperties()->sharedMemPerBlockOptin >= bytes;
 }
 
 template <bool Adj>

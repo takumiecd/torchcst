@@ -182,8 +182,10 @@ inline at::Tensor synthesize_weight(
                 prepare_spread_tiled8_pair<true>(p, no, ni, stream);
             if (spread_st.valid) {
                 const auto cplx_opts = p.options().dtype(at::kComplexFloat);
-                at::Tensor grid_pair = at::empty({2, mo, mi}, cplx_opts);
-                at::Tensor mid_pair = at::empty({2, no / 4, mi}, cplx_opts);
+                // Interleave the 2 active planes per cell as [rows, mi, 2] complex64
+                // (= [rows, mi] float4) for 128-bit STG/LDG and half the L1/L2 lines.
+                at::Tensor grid_pair = at::empty({mo, mi, 2}, cplx_opts);
+                at::Tensor mid_pair = at::empty({no / 4, mi, 2}, cplx_opts);
                 at::Tensor v_roots = pruned::make_roots(mo, cplx_opts, stream);
                 at::Tensor h_roots = pruned_rows::make_roots(ni, cplx_opts, stream);
                 at::Tensor scales =
@@ -192,7 +194,7 @@ inline at::Tensor synthesize_weight(
                     emit_spread_tiled8_pair(spread_st, grid_pair, bc, stream);
                     if (bc == 3) spread_st.scratch.reset();
                     pruned::transform_vertical_into<false>(
-                        grid_pair, mid_pair, v_roots, mo, mi, 2, stream);
+                        grid_pair, mid_pair, v_roots, mo, 2 * mi, 1, stream);
                     if (packed.scalar_type() == at::kBFloat16) {
                         pruned_rows::dispatch_fwd_pair<at::BFloat16>(
                             mid_pair, scales, h_roots, packed, no, ni, no / 4, true, bc, stream);
@@ -281,8 +283,8 @@ inline at::Tensor differentiate_weight(
             const auto cplx_opts = p.options().dtype(at::kComplexFloat);
             gather_order::GatherOrderState g_st =
                 gather_order::prepare_gather_order<true>(p, grad_p, no, ni, stream);
-            at::Tensor d_mid_pair = at::empty({2, no / 4, mi}, cplx_opts);
-            at::Tensor grid_pair = at::empty({2, mo, mi}, cplx_opts);
+            at::Tensor d_mid_pair = at::empty({no / 4, mi, 2}, cplx_opts);
+            at::Tensor grid_pair = at::empty({mo, mi, 2}, cplx_opts);
             at::Tensor h_roots = pruned_rows::make_roots(ni, cplx_opts, stream);
             at::Tensor v_roots = pruned::make_roots(mo, cplx_opts, stream);
             at::Tensor scales =
@@ -291,7 +293,7 @@ inline at::Tensor differentiate_weight(
                 pruned_rows::dispatch_bwd_pair(
                     packed, scales, h_roots, d_mid_pair, no, ni, no / 4, true, bc, stream);
                 pruned::transform_vertical_into<true>(
-                    d_mid_pair, grid_pair, v_roots, mo, mi, 2, stream);
+                    d_mid_pair, grid_pair, v_roots, mo, 2 * mi, 1, stream);
                 gather_order::gather_pair_with_order<true>(
                     p, grid_pair, grad_p, g_st, bc, stream);
             }

@@ -35,9 +35,11 @@ class SplitFourierNufftRecipe:
 
     For 2-D weight synthesis, precision selects the GEMMs. Inputs, outputs,
     parameter gradients and grid transforms remain FP32. The reduced-grid
-    modes require retention and multiply in the spatial (nufft_weight_compact)
-    or spectral (nufft_weight_packed) basis. In nufft_weight, BF16 rounds the
-    spatial weight on its final write and retains that tensor when requested.
+    modes multiply in the spatial (nufft_weight_compact) or spectral
+    (nufft_weight_packed) basis and support both retained weights
+    (retain_weight=True) and zero-retained-weight recomputation
+    (retain_weight=False). In nufft_weight, BF16 rounds the spatial weight
+    on its final write and retains that tensor when requested.
     """
 
     mode: str = "nufft"  # Per input row by default. Weight synthesis is opt-in.
