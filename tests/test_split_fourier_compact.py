@@ -154,12 +154,28 @@ def test_rectangular_projection_and_saved_basis(plan, req_x, req_p):
 
 
 @pytest.mark.parametrize(
-    "plan", (COMPACT[1], PACKED[2]), ids=("compact-tf32", "packed-bf16")
+    "plan,no,ni",
+    [
+        pytest.param(COMPACT[1], 576, 640, id="compact-tf32"),
+        pytest.param(PACKED[2], 576, 640, id="packed-bf16"),
+        # All five cropped-column factorizations on Ada. These exercise the
+        # generic 2-D transform on other devices, against the same FP64 oracle.
+        *(
+            pytest.param(plan, no, ni, marks=pytest.mark.slow, id=f"{name}-{no}x{ni}")
+            for name, plan in (("compact-fp32", COMPACT[0]), ("packed-bf16", PACKED[2]))
+            for no, ni in (
+                (4096, 1024),
+                (6144, 1536),
+                (1536, 6144),
+                (8192, 2048),
+                (2048, 8192),
+            )
+        ),
+    ],
 )
-def test_graph_replay_updates_input_atoms_and_cotangent(plan):
+def test_graph_replay_updates_input_atoms_and_cotangent(plan, no, ni):
     # Move 80 atoms into a 64-slot tile. Keep independent sites too, so a
     # single nearly vanishing dot product cannot dominate a column's error.
-    no, ni = 576, 640
     tol, grad_tol = TOLERANCES[plan.recipe.precision]
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())

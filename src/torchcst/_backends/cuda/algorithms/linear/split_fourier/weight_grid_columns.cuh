@@ -1,0 +1,324 @@
+#pragma once
+
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <ATen/ops/fft_fft.h>
+#include <ATen/ops/fft_ifft.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+
+#include <optional>
+
+#include "arch_traits.cuh"
+
+namespace torchcst::split_fourier::weight_grid_detail::pruned {
+
+// The positive-sign FFT of the M=3n/8 output axis only needs frequencies
+// [-M/3,M/3). Store them in this order so that pair row k reads row k.
+// Backward is the conjugate transpose of exactly this restriction.
+// The grid is complex without Hermitian symmetry. All eight planes remain.
+//
+// With N=R*B^2 and W(n)=exp(2*pi*i/n), factor n=j+RB*u, j=r+R*v and
+// q=a+B*b+B^2*c. The three butterfly stages compute
+//   X[a,j]   = W(N)^(a*j)  sum_u x[j+RB*u] W(B)^(a*u)
+//   Z[a,b,r] = W(RB)^(b*r) sum_v X[a,r+R*v] W(B)^(b*v)
+//   y[q]     =             sum_r Z[a,b,r] W(R)^(c*r).
+// In the last stage c=f+R*g/3. Pruning the g=1 output avoids both its
+// writes and all horizontal FFTs for that omitted third of the rows.
+using Z = float2;
+__device__ __forceinline__ Z add(Z a, Z b) {
+    return {a.x + b.x, a.y + b.y};
+}
+__device__ __forceinline__ Z sub(Z a, Z b) {
+    return {a.x - b.x, a.y - b.y};
+}
+__device__ __forceinline__ Z mul(Z a, Z b) {
+    return {fmaf(-a.y, b.y, a.x * b.x), fmaf(a.y, b.x, a.x * b.y)};
+}
+template <int Sign> __device__ __forceinline__ Z rotate(Z a) {
+    return {-Sign * a.y, Sign * a.x};
+}
+template <int Sign> __device__ __forceinline__ Z tw(Z a, Z w) {
+    return mul(a, {w.x, Sign * w.y});
+}
+
+// W16^j, j=0..7. The branch index is known after unrolling.
+template <int S> __device__ __forceinline__ Z w16(Z v, int j) {
+    constexpr float h = 0.7071067811865475244f;
+    constexpr float c = 0.9238795325112867561f, s = 0.3826834323650897717f;
+    switch (j) {
+        case 0:
+            return v;
+        case 1:
+            return mul(v, {c, S * s});
+        case 2:
+            return {h * (v.x - S * v.y), h * (S * v.x + v.y)};
+        case 3:
+            return mul(v, {s, S * c});
+        case 4:
+            return rotate<S>(v);
+        case 5:
+            return mul(v, {-s, S * c});
+        case 6:
+            return {-h * (v.x + S * v.y), h * (S * v.x - v.y)};
+        default:
+            return mul(v, {-c, S * s});
+    }
+}
+
+template <int N, int S> __device__ __forceinline__ void small(Z* x) {
+    if constexpr (N == 2) {
+        const Z a = x[0], b = x[1];
+        x[0] = add(a, b);
+        x[1] = sub(a, b);
+    } else if constexpr (N == 3) {
+        constexpr float h = 0.8660254037844386468f;
+        const Z u = add(x[1], x[2]), v = rotate<S>(sub(x[1], x[2]));
+        const Z a = {fmaf(-0.5f, u.x, x[0].x), fmaf(-0.5f, u.y, x[0].y)};
+        x[0] = add(x[0], u);
+        x[1] = {fmaf(h, v.x, a.x), fmaf(h, v.y, a.y)};
+        x[2] = {fmaf(-h, v.x, a.x), fmaf(-h, v.y, a.y)};
+    } else {
+        static_assert(N == 4 || N == 8 || N == 16);
+        Z e[N / 2], o[N / 2];
+#pragma unroll
+        for (int j = 0; j < N / 2; ++j) {
+            e[j] = x[2 * j];
+            o[j] = x[2 * j + 1];
+        }
+        small<N / 2, S>(e);
+        small<N / 2, S>(o);
+#pragma unroll
+        for (int j = 0; j < N / 2; ++j) {
+            const Z y = w16<S>(o[j], j * (16 / N));
+            x[j] = add(e[j], y);
+            x[j + N / 2] = sub(e[j], y);
+        }
+    }
+}
+
+// N = R*B*B. Input row n=j+RB*u, j=r+R*v. Output row q=a+B*b+B²*c.
+// 4 columns per CTA give a full 32-byte sector at every visited row.
+// Shared storage is [a][j][lane]. A padding row per a avoids bank
+// conflicts at fixed (r,b) while traversing a in the last stage.
+template <int R, int B, bool Adj> struct Column {
+    static_assert((R == 6 || R == 9 || R == 12) && (B == 8 || B == 16));
+    static constexpr int N = R * B * B, U = R / 3, J = R * B, K = B * B;
+    static constexpr int Sign = Adj ? -1 : 1;
+    static constexpr int In = Adj ? 2 * N / 3 : N, Out = Adj ? N : 2 * N / 3;
+    static constexpr int Size = 4 * (J + 1) * B;
+    static constexpr int Torig = 4 * J, Tcrop = 4 * K;
+    static constexpr int Threads =
+        B == 8 ? (Torig > Tcrop ? Torig : Tcrop) : (Torig > Tcrop / 2 ? Torig : Tcrop / 2);
+    static_assert(Threads % 32 == 0 && Threads <= 768 && Threads * 2 >= Tcrop);
+
+    __device__ __forceinline__ static void outer(const Z* src, Z* dst, const Z* w, Z* sm,
+                                                 int stride, int t) {
+        if (t >= Torig) return;
+        const int lane = t % 4, j = t / 4;
+        Z x[B];
+#pragma unroll
+        for (int i = 0; i < B; ++i) {
+            if constexpr (Adj) {
+                const Z z = sm[i * (J + 1) * 4 + t];
+                x[i] = (i == 0 ? z : tw<-1>(z, w[i * J + j]));
+            } else {
+                x[i] = src[(j + i * J) * stride + lane];
+            }
+        }
+        small<B, Sign>(x);
+#pragma unroll
+        for (int i = 0; i < B; ++i) {
+            if constexpr (Adj)
+                dst[(j + i * J) * stride + lane] = x[i];
+            else
+                sm[i * (J + 1) * 4 + t] = (i == 0 ? x[i] : tw<1>(x[i], w[i * J + j]));
+        }
+    }
+
+    __device__ __forceinline__ static void middle(const Z* w, Z* sm, int t) {
+        if (t >= Torig) return;
+        const int r = (t / 4) % R, a = t / (4 * R);
+        Z* base = sm + (a * (J + 1) + r) * 4 + t % 4;
+        Z x[B];
+// Each thread reads and writes only its own B entries here.
+#pragma unroll
+        for (int i = 0; i < B; ++i) {
+            const Z z = base[i * 4 * R];
+            x[i] = (Adj && i != 0 ? tw<-1>(z, w[N + i * R + r]) : z);
+        }
+        small<B, Sign>(x);
+#pragma unroll
+        for (int i = 0; i < B; ++i)
+            base[i * 4 * R] = (!Adj && i != 0 ? tw<1>(x[i], w[N + i * R + r]) : x[i]);
+    }
+
+    // R=3U, r=3p+s, c=f+gU. Only g=0 and g=2 survive. Combine
+    // their exact two radix-3 outputs, or apply that 2x3 map's
+    // conjugate transpose in the reverse pass. No gap initialization.
+    __device__ __forceinline__ static void edge(const Z* src, Z* dst, const Z* w, Z* sm, int stride,
+                                                int t) {
+        if (t >= Tcrop) return;
+        const int lane = t % 4, ab = t / 4, a = ab % B, b = ab / B;
+        Z* base = sm + (a * (J + 1) + b * R) * 4 + lane;
+        constexpr float h = 0.8660254037844386468f;
+        Z x[3][U];
+        const Z* wt = w + N + J;
+        if constexpr (Adj) {
+#pragma unroll
+            for (int f = 0; f < U; ++f) {
+                const int k = ab + K * f;
+                const Z high = src[k * stride + lane], low = src[(k + N / 3) * stride + lane];
+                x[0][f] = add(low, high);
+                const Z u = {fmaf(-0.5f, high.x, low.x), fmaf(-0.5f, high.y, low.y)};
+                const Z v = rotate<1>(high);
+                const Z a1 = {fmaf(h, v.x, u.x), fmaf(h, v.y, u.y)};
+                const Z a2 = {fmaf(-h, v.x, u.x), fmaf(-h, v.y, u.y)};
+                x[1][f] = f == 0 ? a1 : tw<-1>(a1, wt[f]);
+                x[2][f] = f == 0 ? a2 : tw<-1>(a2, wt[U + f]);
+            }
+        } else {
+#pragma unroll
+            for (int s = 0; s < 3; ++s) {
+#pragma unroll
+                for (int p = 0; p < U; ++p)
+                    x[s][p] = base[(3 * p + s) * 4];
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < 3; ++s)
+            small<U, Sign>(x[s]);
+        if constexpr (Adj) {
+#pragma unroll
+            for (int s = 0; s < 3; ++s) {
+#pragma unroll
+                for (int p = 0; p < U; ++p)
+                    base[(3 * p + s) * 4] = x[s][p];
+            }
+        } else {
+#pragma unroll
+            for (int f = 0; f < U; ++f) {
+                const Z z0 = x[0][f];
+                const Z z1 = f == 0 ? x[1][f] : tw<1>(x[1][f], wt[f]);
+                const Z z2 = f == 0 ? x[2][f] : tw<1>(x[2][f], wt[U + f]);
+                const Z u = add(z1, z2), v = rotate<-1>(sub(z1, z2));
+                const Z a0 = {fmaf(-0.5f, u.x, z0.x), fmaf(-0.5f, u.y, z0.y)};
+                const Z high = {fmaf(h, v.x, a0.x), fmaf(h, v.y, a0.y)};
+                const int k = ab + K * f;
+                dst[k * stride + lane] = high;
+                dst[(k + N / 3) * stride + lane] = add(z0, u);
+            }
+        }
+    }
+};
+
+template <class C, bool Adj>
+__global__ void __launch_bounds__(C::Threads)
+    columns(const Z* __restrict__ src, Z* __restrict__ dst, const Z* __restrict__ w, int cols) {
+    extern __shared__ float2 sm[];
+    const Z* in = src + blockIdx.y * C::In * cols + 4 * blockIdx.x;
+    Z* out = dst + blockIdx.y * C::Out * cols + 4 * blockIdx.x;
+    const int t = threadIdx.x;
+    if constexpr (Adj) {
+        C::edge(in, out, w, sm, cols, t);
+        if constexpr (C::Threads < C::Tcrop) C::edge(in, out, w, sm, cols, t + C::Threads);
+    } else
+        C::outer(in, out, w, sm, cols, t);
+    __syncthreads();
+    C::middle(w, sm, t);
+    __syncthreads();
+    if constexpr (Adj)
+        C::outer(in, out, w, sm, cols, t);
+    else {
+        C::edge(in, out, w, sm, cols, t);
+        if constexpr (C::Threads < C::Tcrop) C::edge(in, out, w, sm, cols, t + C::Threads);
+    }
+}
+
+// Regenerate N + RB + 2R/3 roots on the current stream. This small table
+// belongs to the invocation, including when it is captured in a CUDA graph.
+static __global__ void phases(Z* out, int n, int j, int r) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int u = r / 3;
+    if (i >= n + j + 2 * u) return;
+    // Three row-major outer products of integer ranges, skipping the
+    // all-ones row in the third. Conjugation is folded into tw<Sign>.
+    const int k = i < n ? i : (i < n + j ? i - n : i - n - j + u);
+    const int stride = i < n ? j : (i < n + j ? r : u);
+    const int length = i < n ? n : (i < n + j ? j : r);
+    const double phase =
+        6.283185307179586476925286766559 * double((k / stride) * (k % stride)) / length;
+    double s, c;
+    sincos(phase, &s, &c);
+    out[i] = {static_cast<float>(c), static_cast<float>(s)};
+}
+
+template <int R, int B, bool Adj>
+inline void launch(const at::Tensor& x, at::Tensor& y, int cols, cudaStream_t stream) {
+    using C = Column<R, B, Adj>;
+    constexpr int length = C::N + C::J + 2 * C::U;
+    constexpr int bytes = sizeof(Z) * C::Size;
+    static_assert(bytes <= 99 * 1024);
+    if constexpr (bytes > 48 * 1024) {
+        // A function specialization has one fixed workspace size. Inspect
+        // the active device's function attributes, not a process-global flag.
+        cudaFuncAttributes attrs{};
+        C10_CUDA_CHECK(cudaFuncGetAttributes(&attrs, columns<C, Adj>));
+        if (attrs.maxDynamicSharedSizeBytes < bytes) {
+            C10_CUDA_CHECK(cudaFuncSetAttribute(
+                columns<C, Adj>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+        }
+    }
+    auto roots = at::empty({length}, x.options());
+    auto* w = reinterpret_cast<Z*>(roots.data_ptr<c10::complex<float>>());
+    phases<<<(length + 127) / 128, 128, 0, stream>>>(w, C::N, C::J, R);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    const auto* src = reinterpret_cast<const Z*>(x.data_ptr<c10::complex<float>>());
+    auto* dst = reinterpret_cast<Z*>(y.data_ptr<c10::complex<float>>());
+    const dim3 blocks(cols / 4, 8);
+    columns<C, Adj><<<blocks, C::Threads, bytes, stream>>>(src, dst, w, cols);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// Only the measured Ada rectangles have the column count, mixed-radix
+// factorization and block resources used by the pruned kernels. All other
+// compact weights keep the generic, unnormalized 2-D cuFFT implementation.
+inline bool enabled(int no, int ni) {
+    const bool up = (ni == 1024 || ni == 1536 || ni == 2048) && no == 4 * ni;
+    const bool down = (no == 1536 || no == 2048) && ni == 4 * no;
+    if (!(up || down) || current_sm_arch() != 890) return false;
+    constexpr int largest = sizeof(Z) * Column<12, 16, false>::Size;
+    return at::cuda::getCurrentDeviceProperties()->sharedMemPerBlockOptin >= largest;
+}
+
+template <bool Adj>
+inline at::Tensor transform(at::Tensor input, int rows, int cols, cudaStream_t stream) {
+    // Forward: restrict vertical outputs, then transform the retained rows.
+    // Adjoint: reverse that order. Both one-dimensional FFTs are unscaled.
+    if constexpr (Adj) input = at::fft_fft(input, std::nullopt, -1).contiguous();
+    auto output = at::empty({8, Adj ? rows : 2 * rows / 3, cols}, input.options());
+    switch (rows) {
+        case 576:
+            launch<9, 8, Adj>(input, output, cols, stream);
+            break;
+        case 768:
+            launch<12, 8, Adj>(input, output, cols, stream);
+            break;
+        case 1536:
+            launch<6, 16, Adj>(input, output, cols, stream);
+            break;
+        case 2304:
+            launch<9, 16, Adj>(input, output, cols, stream);
+            break;
+        case 3072:
+            launch<12, 16, Adj>(input, output, cols, stream);
+            break;
+        default:
+            TORCH_INTERNAL_ASSERT(false, "unsupported compact FFT column length");
+    }
+    input.reset();
+    if constexpr (Adj) return output;
+    return at::fft_ifft(output, std::nullopt, -1, c10::string_view("forward")).contiguous();
+}
+
+} // namespace torchcst::split_fourier::weight_grid_detail::pruned

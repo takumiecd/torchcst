@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "half_bin_transform.cuh"
+#include "weight_grid_columns.cuh"
 #include "weight_grid_gather.cuh"
 #include "weight_grid_spread_tiled.cuh"
 
@@ -48,12 +49,13 @@ __global__ void weight_grid_pairs(
     float2* __restrict__ spectrum,
     T* __restrict__ pairs,
     int no,
-    int ni) {
+    int ni,
+    bool cropped) {
     // The pair matrix always has no rows and ni/2 float2 columns.
     // The FFT planes alone use the reduced lattice extents.
     const int fo = no / 2;
     const int fi = ni / 2;
-    const int mo = atom_detail::grid_extent<Compact>(no);
+    const int mo = Compact && cropped ? no / 4 : atom_detail::grid_extent<Compact>(no);
     const int mi = atom_detail::grid_extent<Compact>(ni);
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= fi) return;
@@ -70,7 +72,8 @@ __global__ void weight_grid_pairs(
         const int b = o >= no / 4;
         const int ko = o - b * (no / 4);
         const int qo = ko - no / 8;
-        const int row = qo < 0 ? qo + mo : qo;
+        // Pruned rows are already ordered from -no/8 through no/8 - 1.
+        const int row = Compact && cropped ? ko : (qo < 0 ? qo + mo : qo);
         const int64_t base = (4 * b + 2 * c) * plane + static_cast<int64_t>(row) * mi;
         const int64_t top = static_cast<int64_t>(2 * o) * fi + i;
         const float scale = scales[ko] * si;
@@ -92,7 +95,7 @@ __global__ void weight_grid_pairs(
                     spectrum[base + gap] = zero;
                     spectrum[base + plane + gap + 1] = zero;
                 }
-                if (ko < no / 8) {
+                if (!cropped && ko < no / 8) {
                     const int64_t blank = (4 * b + 2 * c) * plane
                         + static_cast<int64_t>(ko + no / 8) * mi;
                     spectrum[blank + ip] = zero;
@@ -126,16 +129,17 @@ inline void launch_weight_grid_pairs(
 
     const dim3 blocks((ni / 2 + threads - 1) / threads, std::min(no / 2, 65535));
     auto* grid = reinterpret_cast<float2*>(spectrum.data_ptr<c10::complex<float>>());
+    const bool cropped = Compact && spectrum.size(1) == no / 4;
     if constexpr (Compact && !Adjoint) {
         if (packed.scalar_type() == at::kBFloat16) {
             weight_grid_pairs<false, true><<<blocks, threads, 0, stream>>>(
-                scales.data_ptr<float>(), grid, packed.data_ptr<at::BFloat16>(), no, ni);
+                scales.data_ptr<float>(), grid, packed.data_ptr<at::BFloat16>(), no, ni, cropped);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
     }
     weight_grid_pairs<Adjoint, Compact><<<blocks, threads, 0, stream>>>(
-        scales.data_ptr<float>(), grid, packed.data_ptr<float>(), no, ni);
+        scales.data_ptr<float>(), grid, packed.data_ptr<float>(), no, ni, cropped);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -152,8 +156,9 @@ inline at::Tensor synthesize_weight(
     auto grid = at::empty({8, mo, mi}, p.options().dtype(at::kComplexFloat));
     spread_tiled8<Compact>(p, grid, no, ni, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    auto spectrum = at::fft_ifft2(
-        grid, std::nullopt, {-2, -1}, c10::string_view("forward")).contiguous();
+    auto spectrum = Compact && pruned::enabled(no, ni)
+        ? pruned::transform<false>(std::move(grid), mo, mi, stream)
+        : at::fft_ifft2(grid, std::nullopt, {-2, -1}, c10::string_view("forward")).contiguous();
     grid.reset();
 
     auto packed = at::empty({no, ni}, spectral ? weight_options : p.options());
@@ -185,13 +190,16 @@ inline at::Tensor differentiate_weight(
     const int mo = atom_detail::grid_extent<Compact>(no);
     const int mi = atom_detail::grid_extent<Compact>(ni);
     // Compact pair conversion has a unique writer for every grid entry.
-    auto spectrum = at::empty({8, mo, mi}, p.options().dtype(at::kComplexFloat));
+    const bool cropped = Compact && pruned::enabled(no, ni);
+    auto spectrum = at::empty({8, cropped ? no / 4 : mo, mi}, p.options().dtype(at::kComplexFloat));
     if constexpr (!Compact) spectrum.zero_();
     launch_weight_grid_pairs<true, Compact>(spectrum, packed, no, ni, stream);
     packed.reset();
     // Both transforms are unnormalized, so the negative-sign FFT here is
     // the real-inner-product adjoint of the positive-sign FFT in forward.
-    auto grid = at::fft_fft2(spectrum, std::nullopt, {-2, -1}).contiguous();
+    auto grid = cropped
+        ? pruned::transform<true>(std::move(spectrum), mo, mi, stream)
+        : at::fft_fft2(spectrum, std::nullopt, {-2, -1}).contiguous();
     spectrum.reset();
 
     auto grad_p = at::empty_like(p);
