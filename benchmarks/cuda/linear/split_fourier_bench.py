@@ -21,6 +21,7 @@ Suite 3 (moment_opt):
     These shapes compare FP32 Adam and CSTAdam without weight decay, in both modes.
     Select compact or packed weight plans explicitly with --arms for D >= 512.
     Explicit TF32/BF16 Dense controls match precision and execution mode.
+    Mixed Dense controls check Y/dX/dW against full-shape FP32 products.
 
 Suite 4 (multilayer):
     12-layer Transformer multi-table benchmark (24 tables = Q/K, 48 tables = Q/K/V/O,
@@ -95,6 +96,7 @@ class BenchRow:
     max_rel_l2_dx: float | None = None
     max_rel_l2_dp: float | None = None
     graph_parity_ok: bool | None = None
+    dense_mixed_rel_l2: dict[str, float] | None = None
     finite_ok: bool | None = None
     loss: float | None = None
     note: str = ""
@@ -907,6 +909,39 @@ def _check_ffn_replay(no, ni, atoms, batch, backend_kind, opt_kind, stream):
     )
 
 
+def _check_mixed_dense(no, ni, batch, backend):
+    """Probe Y, dX, dW under the active mixed policy before any timing."""
+    torch.manual_seed(137 + no * 5 + ni)
+    bf16 = backend == "dense_bf16"
+    kind = _BF16Dense if bf16 else nn.Linear
+    layer = kind(ni, no, bias=False, dtype=torch.float32, device="cuda")
+    x = torch.randn(batch, ni, device="cuda", requires_grad=True)
+    dy = torch.randn(batch, no, device="cuda")
+    w = layer.weight
+    y = layer(x)
+    dx, dw = torch.autograd.grad(y, (x, w), dy)
+    errors = {}
+    with torch.no_grad(), _matmul_policy():
+        for name, got, left, right in (
+            ("y", y, x, w.t()),
+            ("dx", dx, dy, w),
+            ("dw", dw, dy.t(), x),
+        ):
+            if got.dtype != torch.float32:
+                raise ValueError(f"Dense {name} must accumulate to an FP32 result")
+            rel = _rel_l2(got, left @ right)
+            if not 1e-6 < rel <= (0.006 if bf16 else 0.001):
+                raise ValueError(f"unexpected {backend} {name} deviation from FP32 ({rel})")
+            errors[name] = rel
+            if bf16:
+                rounded = left.bfloat16().float() @ right.bfloat16().float()
+                residual = _rel_l2(got, rounded)
+                if not residual <= 2e-4:
+                    raise ValueError(f"BF16 {name} disagrees with rounded inputs ({residual})")
+                errors[name + "_rounded"] = residual
+    return errors
+
+
 def _run_moment_opt_arm(
     no: int,
     ni: int,
@@ -924,6 +959,8 @@ def _run_moment_opt_arm(
     ffn: bool = False,
     check_graph: bool = True,
 ) -> BenchRow:
+    if steps < 1 or warmup < 0:
+        raise ValueError("steps must be positive and warmup nonnegative")
     is_wide = max(no, ni) >= 4096
     row = BenchRow(
         suite="moment_opt",
@@ -950,6 +987,8 @@ def _run_moment_opt_arm(
 
         policy = _matmul_policy(backend_kind) if ffn else nullcontext()
         with torch.cuda.stream(stream), policy:
+            if check_correctness and ffn and backend_kind in ("dense_tf32", "dense_bf16"):
+                row.dense_mixed_rel_l2 = _check_mixed_dense(no, ni, batch, backend_kind)
             if ffn and check_graph and use_graph:
                 row.graph_parity_ok = _check_ffn_replay(
                     no, ni, atoms, batch, backend_kind, opt_kind, stream
@@ -1004,6 +1043,8 @@ def _run_moment_opt_arm(
                 return row
 
             row.ms = begin.elapsed_time(end) / eff_steps
+            if not 0.0 < row.ms < math.inf:
+                raise ValueError("invalid timing sample")
             row.peak_allocated_mib = torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
             row.peak_reserved_mib = torch.cuda.max_memory_reserved() / (1024.0 * 1024.0)
             row.loss = float(loss.item())
@@ -1396,7 +1437,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.steps < 1 or args.warmup < 0:
+        parser.error("--steps must be positive and --warmup nonnegative")
     if not torch.cuda.is_available():
         raise SystemExit("CUDA device is required to run split_fourier_bench.py")
 

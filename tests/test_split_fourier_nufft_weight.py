@@ -186,6 +186,14 @@ def test_ffn_uses_mode_matched_dense_reference_only():
         assert opt == "adam" and bench._select_moment_linear_plan(backend) is None
 
 
+def test_cli_rejects_nonsensical_timing_lengths_before_loading_cuda(capsys):
+    for args in (["--steps", "0"], ["--steps", "-2"], ["--warmup", "-1"]):
+        with pytest.raises(SystemExit) as e:
+            bench.main(args)
+        assert e.value.code == 2
+        assert "--steps must be positive" in capsys.readouterr().err
+
+
 def test_ffn_mixed_matmul_policy_restores_flags(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 9))
     monkeypatch.delenv("NVIDIA_TF32_OVERRIDE", raising=False)
@@ -246,6 +254,32 @@ def cuda_ampere():
         yield
     finally:
         torch.backends.cuda.matmul.allow_tf32 = previous
+
+
+@pytest.mark.gpu
+def test_dense_probe_detects_disabled_tf32_and_rounded_bf16(cuda_ampere):
+    import os
+
+    with bench._matmul_policy(), pytest.raises(ValueError, match="deviation from FP32"):
+        bench._check_mixed_dense(512, 2048, 256, "dense_tf32")
+    if os.getenv("NVIDIA_TF32_OVERRIDE") == "0":
+        pytest.skip("TF32 disabled by the environment")
+    with bench._matmul_policy("dense_tf32"):
+        tf = bench._check_mixed_dense(512, 2048, 256, "dense_tf32")
+        assert torch.backends.cuda.matmul.allow_tf32
+    probe = torch.ones(16, 16, device="cuda", dtype=torch.bfloat16)
+    try:
+        torch.mm(probe, probe, out_dtype=torch.float32)
+    except TypeError as exc:
+        if "out_dtype" not in str(exc):
+            raise
+        pytest.skip("mixed Dense control requires torch.mm with out_dtype")
+    with bench._matmul_policy("dense_bf16"):
+        bf = bench._check_mixed_dense(2048, 512, 256, "dense_bf16")
+    for key in ("y", "dx", "dw"):
+        assert 1e-6 < tf[key] <= 1e-3
+        assert 1e-6 < bf[key] <= 6e-3
+        assert bf[key + "_rounded"] <= 2e-4
 
 
 def _layer(plan, no, ni, atoms):
