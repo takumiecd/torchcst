@@ -82,7 +82,8 @@ struct RowPair {
 
 // Fused pruned horizontal +sign DFT + plus/minus pair combination + deconvolution scaling.
 // Eliminates the full [8, rows, mi] spectrum tensor and weight_grid_pairs launch.
-// Grid: (no / 4, 4), where blockIdx.x = ko in [0, no/4) and blockIdx.y = 2*b + c.
+// Grid: (no / 4, 4) when bc_offset < 0 (all 8 planes), or (no / 4, 1) when bc_offset >= 0
+// (2 planes for a single (b, c) quadrant).
 template <class C, class OutT>
 __global__ void __launch_bounds__(C::Threads)
     fused_rows_pairs_fwd(
@@ -93,16 +94,18 @@ __global__ void __launch_bounds__(C::Threads)
         int no,
         int ni,
         int rows,
-        bool cropped) {
+        bool cropped,
+        int bc_offset) {
     extern __shared__ float2 sm[];
     const int ko = blockIdx.x;
-    const int b = blockIdx.y >> 1;
-    const int c = blockIdx.y & 1;
+    const int bc = bc_offset >= 0 ? bc_offset : static_cast<int>(blockIdx.y);
+    const int b = bc >> 1;
+    const int c = bc & 1;
     const int qo = ko - no / 8;
     const int row = cropped ? ko : (qo < 0 ? qo + rows : qo);
     const int plane = threadIdx.x / C::THalf;
     const int t = threadIdx.x - plane * C::THalf;
-    const int p_idx = 2 * blockIdx.y + plane;
+    const int p_idx = bc_offset >= 0 ? plane : (2 * static_cast<int>(blockIdx.y) + plane);
     const int64_t plane_elems = static_cast<int64_t>(rows) * C::N;
     const Z* src = mid + p_idx * plane_elems + static_cast<int64_t>(row) * C::N;
     Z* sm_p = sm + plane * C::PlaneSize;
@@ -187,7 +190,8 @@ __device__ __forceinline__ Z load_bwd_freq(
 }
 
 // Fused adjoint pair unpacking + deconvolution scaling + pruned horizontal -sign DFT.
-// Only two __syncthreads() per CTA; writes contiguous [8, rows, mi] directly.
+// Only two __syncthreads() per CTA; writes contiguous [8, rows, mi] (bc_offset < 0)
+// or [2, rows, mi] (bc_offset >= 0) directly.
 template <class C>
 __global__ void __launch_bounds__(C::Threads)
     fused_rows_pairs_bwd(
@@ -198,16 +202,18 @@ __global__ void __launch_bounds__(C::Threads)
         int no,
         int ni,
         int rows,
-        bool cropped) {
+        bool cropped,
+        int bc_offset) {
     extern __shared__ float2 sm[];
     const int ko = blockIdx.x;
-    const int b = blockIdx.y >> 1;
-    const int c = blockIdx.y & 1;
+    const int bc = bc_offset >= 0 ? bc_offset : static_cast<int>(blockIdx.y);
+    const int b = bc >> 1;
+    const int c = bc & 1;
     const int qo = ko - no / 8;
     const int row = cropped ? ko : (qo < 0 ? qo + rows : qo);
     const int plane = threadIdx.x / C::THalf;
     const int t = threadIdx.x - plane * C::THalf;
-    const int p_idx = 2 * blockIdx.y + plane;
+    const int p_idx = bc_offset >= 0 ? plane : (2 * static_cast<int>(blockIdx.y) + plane);
     const int64_t plane_elems = static_cast<int64_t>(rows) * C::N;
     Z* dst = d_mid + p_idx * plane_elems + static_cast<int64_t>(row) * C::N;
     Z* sm_p = sm + plane * C::PlaneSize;
@@ -253,18 +259,24 @@ __global__ void __launch_bounds__(C::Threads)
     C::outer(nullptr, dst, w, sm_p, plane == 1, t);
 }
 
+inline at::Tensor make_roots(
+    int ni, const at::TensorOptions& options, cudaStream_t stream) {
+    return pruned::make_roots(3 * ni / 8, options, stream);
+}
+
 template <int R, int B, class OutT>
-inline void launch_fwd(
+inline void launch_fwd_with_roots(
     const at::Tensor& mid,
     const at::Tensor& scales,
+    const at::Tensor& roots,
     at::Tensor& packed,
     int no,
     int ni,
     int rows,
     bool cropped,
+    int bc_offset,
     cudaStream_t stream) {
     using C = RowPair<R, B, false>;
-    constexpr int length = C::N + C::J + 2 * C::U;
     constexpr int bytes = sizeof(Z) * C::TotalSmem;
     static_assert(bytes <= 50 * 1024);
     if constexpr (bytes > 48 * 1024) {
@@ -277,11 +289,8 @@ inline void launch_fwd(
                 bytes));
         }
     }
-    auto roots = at::empty({length}, mid.options());
-    auto* w = reinterpret_cast<Z*>(roots.data_ptr<c10::complex<float>>());
-    pruned::phases<<<(length + 127) / 128, 128, 0, stream>>>(w, C::N, C::J, R);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    const dim3 blocks(no / 4, 4);
+    const auto* w = reinterpret_cast<const Z*>(roots.data_ptr<c10::complex<float>>());
+    const dim3 blocks(no / 4, bc_offset >= 0 ? 1 : 4);
     fused_rows_pairs_fwd<C, OutT><<<blocks, C::Threads, bytes, stream>>>(
         reinterpret_cast<const Z*>(mid.data_ptr<c10::complex<float>>()),
         scales.data_ptr<float>(),
@@ -290,7 +299,63 @@ inline void launch_fwd(
         no,
         ni,
         rows,
-        cropped);
+        cropped,
+        bc_offset);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <int R, int B, class OutT>
+inline void launch_fwd(
+    const at::Tensor& mid,
+    const at::Tensor& scales,
+    at::Tensor& packed,
+    int no,
+    int ni,
+    int rows,
+    bool cropped,
+    cudaStream_t stream) {
+    at::Tensor roots = make_roots(ni, mid.options(), stream);
+    launch_fwd_with_roots<R, B, OutT>(
+        mid, scales, roots, packed, no, ni, rows, cropped, -1, stream);
+}
+
+template <int R, int B>
+inline void launch_bwd_with_roots(
+    const at::Tensor& packed,
+    const at::Tensor& scales,
+    const at::Tensor& roots,
+    at::Tensor& d_mid,
+    int no,
+    int ni,
+    int rows,
+    bool cropped,
+    int bc_offset,
+    cudaStream_t stream) {
+    using C = RowPair<R, B, true>;
+    constexpr int bytes = sizeof(Z) * C::TotalSmem;
+    static_assert(bytes <= 50 * 1024);
+    if constexpr (bytes > 48 * 1024) {
+        cudaFuncAttributes attrs{};
+        C10_CUDA_CHECK(cudaFuncGetAttributes(&attrs, fused_rows_pairs_bwd<C>));
+        if (attrs.maxDynamicSharedSizeBytes < bytes) {
+            C10_CUDA_CHECK(cudaFuncSetAttribute(
+                fused_rows_pairs_bwd<C>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                bytes));
+        }
+    }
+    const auto* w = reinterpret_cast<const Z*>(roots.data_ptr<c10::complex<float>>());
+    const dim3 blocks(no / 4, bc_offset >= 0 ? 1 : 4);
+    fused_rows_pairs_bwd<C><<<blocks, C::Threads, bytes, stream>>>(
+        packed.data_ptr<float>(),
+        scales.data_ptr<float>(),
+        w,
+        reinterpret_cast<Z*>(d_mid.data_ptr<c10::complex<float>>()),
+        no,
+        ni,
+        rows,
+        cropped,
+        bc_offset);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -304,35 +369,9 @@ inline void launch_bwd(
     int rows,
     bool cropped,
     cudaStream_t stream) {
-    using C = RowPair<R, B, true>;
-    constexpr int length = C::N + C::J + 2 * C::U;
-    constexpr int bytes = sizeof(Z) * C::TotalSmem;
-    static_assert(bytes <= 50 * 1024);
-    if constexpr (bytes > 48 * 1024) {
-        cudaFuncAttributes attrs{};
-        C10_CUDA_CHECK(cudaFuncGetAttributes(&attrs, fused_rows_pairs_bwd<C>));
-        if (attrs.maxDynamicSharedSizeBytes < bytes) {
-            C10_CUDA_CHECK(cudaFuncSetAttribute(
-                fused_rows_pairs_bwd<C>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                bytes));
-        }
-    }
-    auto roots = at::empty({length}, d_mid.options());
-    auto* w = reinterpret_cast<Z*>(roots.data_ptr<c10::complex<float>>());
-    pruned::phases<<<(length + 127) / 128, 128, 0, stream>>>(w, C::N, C::J, R);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    const dim3 blocks(no / 4, 4);
-    fused_rows_pairs_bwd<C><<<blocks, C::Threads, bytes, stream>>>(
-        packed.data_ptr<float>(),
-        scales.data_ptr<float>(),
-        w,
-        reinterpret_cast<Z*>(d_mid.data_ptr<c10::complex<float>>()),
-        no,
-        ni,
-        rows,
-        cropped);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    at::Tensor roots = make_roots(ni, d_mid.options(), stream);
+    launch_bwd_with_roots<R, B>(
+        packed, scales, roots, d_mid, no, ni, rows, cropped, -1, stream);
 }
 
 inline int required_smem_bytes(int ni) {
@@ -352,6 +391,53 @@ inline bool enabled(int ni) {
     const int bytes = required_smem_bytes(ni);
     if (bytes == 0) return false;
     return at::cuda::getCurrentDeviceProperties()->sharedMemPerBlockOptin >= bytes;
+}
+
+template <class OutT>
+inline void dispatch_fwd_pair(
+    const at::Tensor& mid,
+    const at::Tensor& scales,
+    const at::Tensor& roots,
+    at::Tensor& packed,
+    int no,
+    int ni,
+    int rows,
+    bool cropped,
+    int bc,
+    cudaStream_t stream) {
+    switch (ni) {
+        case 512:  launch_fwd_with_roots<3, 8, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream); break;
+        case 1024: launch_fwd_with_roots<6, 8, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream); break;
+        case 1536: launch_fwd_with_roots<9, 8, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream); break;
+        case 2048: launch_fwd_with_roots<12, 8, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream); break;
+        case 4096: launch_fwd_with_roots<6, 16, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream); break;
+        case 6144: launch_fwd_with_roots<9, 16, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream); break;
+        case 8192: launch_fwd_with_roots<12, 16, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream); break;
+        default: TORCH_INTERNAL_ASSERT(false, "unsupported fused row width");
+    }
+}
+
+inline void dispatch_bwd_pair(
+    const at::Tensor& packed,
+    const at::Tensor& scales,
+    const at::Tensor& roots,
+    at::Tensor& d_mid,
+    int no,
+    int ni,
+    int rows,
+    bool cropped,
+    int bc,
+    cudaStream_t stream) {
+    switch (ni) {
+        case 512:  launch_bwd_with_roots<3, 8>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream); break;
+        case 1024: launch_bwd_with_roots<6, 8>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream); break;
+        case 1536: launch_bwd_with_roots<9, 8>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream); break;
+        case 2048: launch_bwd_with_roots<12, 8>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream); break;
+        case 4096: launch_bwd_with_roots<6, 16>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream); break;
+        case 6144: launch_bwd_with_roots<9, 16>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream); break;
+        case 8192: launch_bwd_with_roots<12, 16>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream); break;
+        default: TORCH_INTERNAL_ASSERT(false, "unsupported fused row width");
+    }
 }
 
 template <class OutT>

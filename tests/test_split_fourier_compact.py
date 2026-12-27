@@ -208,3 +208,35 @@ def test_graph_replay_updates_input_atoms_and_cotangent(plan, no, ni):
             assert dp.shape == p.shape and dp.dtype == torch.float32
             _check_dp(dp, dp64 * scale, grad_tol)
     stream.synchronize()
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "plan",
+    [
+        pytest.param(COMPACT[0], id="compact-fp32"),
+        pytest.param(PACKED[2], id="packed-bf16"),
+    ],
+)
+def test_streaming_hot_tile_and_ordered_gather(plan):
+    # Exercise 2-plane streaming with >=1024 atoms clustered in one tile
+    # (hot_map / add_spills_pair / finish_hot_pair) and >=16384 atoms on
+    # a >=80 MiB grid (prepare_gather_order + Ordered=true stencil_bwd_pair).
+    torch.manual_seed(8191)
+    tol, grad_tol = TOLERANCES[plan.recipe.precision]
+    no, ni, atoms = 6144, 1536, 16384
+    layer = _layer(plan, no, ni, atoms)
+    p = layer.atoms.p
+    with torch.no_grad():
+        p[:1152, 0].uniform_(0.1, 0.3)
+        p[:1152, 1].normal_(std=0.02)
+        p[:1152, 3].normal_(std=0.02)
+    x = torch.randn(4, ni, device="cuda", requires_grad=True)
+    y64, dx64, dp64, dy = bench._reference_linear_fp64(x, p, no, ni)
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=plan.recipe.precision == "bf16"):
+        y = layer(x)
+    y.backward(dy)
+    _check(y, y64, tol)
+    _check(x.grad, dx64, tol)
+    assert p.grad.shape == p.shape and p.grad.dtype == torch.float32
+    _check_dp(p.grad, dp64, grad_tol)

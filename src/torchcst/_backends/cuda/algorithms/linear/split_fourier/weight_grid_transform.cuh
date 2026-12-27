@@ -152,6 +152,15 @@ inline void launch_weight_grid_pairs(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// Stream one (b, c) pair (2 of the 8 complex planes) at a time on large
+// pruned grids (>= 512K cells, i.e. D >= 1024 FFN projections). This cuts
+// grid + mid transient memory by 4x (240 MiB -> 60 MiB at D=2048) so both
+// active pair buffers fit inside Ada's 96 MiB L2 cache while preserving
+// full SM occupancy.
+inline bool stream_pairs_enabled(int mo, int mi) {
+    return static_cast<int64_t>(mo) * mi >= 512LL * 1024;
+}
+
 // The caller binds the current device and stream. ATen owns the cuFFT
 // plans and workspace. Neither complex grid survives a weight evaluation.
 template <bool Compact>
@@ -162,43 +171,82 @@ inline at::Tensor synthesize_weight(
     if (p.size(0) == 0) return at::zeros({no, ni}, weight_options);
     const int mo = atom_detail::grid_extent<Compact>(no);
     const int mi = atom_detail::grid_extent<Compact>(ni);
-    auto grid = at::empty({8, mo, mi}, p.options().dtype(at::kComplexFloat));
-    spread_tiled8<Compact>(p, grid, no, ni, stream);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     auto packed = at::empty({no, ni}, spectral ? weight_options : p.options());
+    bool streamed = false;
     if constexpr (Compact) {
         const bool vert_pruned = pruned::enabled(no, ni);
-        if (pruned_rows::enabled(ni)) {
-            auto mid = vert_pruned
-                ? pruned::transform_vertical<false>(std::move(grid), mo, mi, stream)
-                : at::fft_ifft(grid, std::nullopt, -2, c10::string_view("forward")).contiguous();
-            grid.reset();
-            at::Tensor scales = compute_weight_grid_scales<true>(no, ni, p.options(), stream);
-            const int rows = vert_pruned ? no / 4 : mo;
-            if (packed.scalar_type() == at::kBFloat16) {
-                pruned_rows::dispatch_fwd<at::BFloat16>(
-                    mid, scales, packed, no, ni, rows, vert_pruned, stream);
-            } else {
-                pruned_rows::dispatch_fwd<float>(
-                    mid, scales, packed, no, ni, rows, vert_pruned, stream);
+        const bool horiz_pruned = pruned_rows::enabled(ni);
+        if (vert_pruned && horiz_pruned && stream_pairs_enabled(mo, mi)) {
+            TiledSpreadPairState spread_st =
+                prepare_spread_tiled8_pair<true>(p, no, ni, stream);
+            if (spread_st.valid) {
+                const auto cplx_opts = p.options().dtype(at::kComplexFloat);
+                at::Tensor grid_pair = at::empty({2, mo, mi}, cplx_opts);
+                at::Tensor mid_pair = at::empty({2, no / 4, mi}, cplx_opts);
+                at::Tensor v_roots = pruned::make_roots(mo, cplx_opts, stream);
+                at::Tensor h_roots = pruned_rows::make_roots(ni, cplx_opts, stream);
+                at::Tensor scales =
+                    compute_weight_grid_scales<true>(no, ni, p.options(), stream);
+                for (int bc = 0; bc < 4; ++bc) {
+                    emit_spread_tiled8_pair(spread_st, grid_pair, bc, stream);
+                    if (bc == 3) spread_st.scratch.reset();
+                    pruned::transform_vertical_into<false>(
+                        grid_pair, mid_pair, v_roots, mo, mi, 2, stream);
+                    if (packed.scalar_type() == at::kBFloat16) {
+                        pruned_rows::dispatch_fwd_pair<at::BFloat16>(
+                            mid_pair, scales, h_roots, packed, no, ni, no / 4, true, bc, stream);
+                    } else {
+                        pruned_rows::dispatch_fwd_pair<float>(
+                            mid_pair, scales, h_roots, packed, no, ni, no / 4, true, bc, stream);
+                    }
+                }
+                streamed = true;
             }
-            mid.reset();
+        }
+    }
+
+    if (!streamed) {
+        auto grid = at::empty({8, mo, mi}, p.options().dtype(at::kComplexFloat));
+        spread_tiled8<Compact>(p, grid, no, ni, stream);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        if constexpr (Compact) {
+            const bool vert_pruned = pruned::enabled(no, ni);
+            if (pruned_rows::enabled(ni)) {
+                auto mid = vert_pruned
+                    ? pruned::transform_vertical<false>(std::move(grid), mo, mi, stream)
+                    : at::fft_ifft(grid, std::nullopt, -2, c10::string_view("forward"))
+                          .contiguous();
+                grid.reset();
+                at::Tensor scales =
+                    compute_weight_grid_scales<true>(no, ni, p.options(), stream);
+                const int rows = vert_pruned ? no / 4 : mo;
+                if (packed.scalar_type() == at::kBFloat16) {
+                    pruned_rows::dispatch_fwd<at::BFloat16>(
+                        mid, scales, packed, no, ni, rows, vert_pruned, stream);
+                } else {
+                    pruned_rows::dispatch_fwd<float>(
+                        mid, scales, packed, no, ni, rows, vert_pruned, stream);
+                }
+                mid.reset();
+            } else {
+                auto spectrum = vert_pruned
+                    ? pruned::transform<false>(std::move(grid), mo, mi, stream)
+                    : at::fft_ifft2(grid, std::nullopt, {-2, -1}, c10::string_view("forward"))
+                          .contiguous();
+                grid.reset();
+                launch_weight_grid_pairs<false, true>(spectrum, packed, no, ni, stream);
+                spectrum.reset();
+            }
         } else {
-            auto spectrum = vert_pruned
-                ? pruned::transform<false>(std::move(grid), mo, mi, stream)
-                : at::fft_ifft2(grid, std::nullopt, {-2, -1}, c10::string_view("forward"))
-                      .contiguous();
+            auto spectrum =
+                at::fft_ifft2(grid, std::nullopt, {-2, -1}, c10::string_view("forward"))
+                    .contiguous();
             grid.reset();
-            launch_weight_grid_pairs<false, true>(spectrum, packed, no, ni, stream);
+            launch_weight_grid_pairs<false, false>(spectrum, packed, no, ni, stream);
             spectrum.reset();
         }
-    } else {
-        auto spectrum =
-            at::fft_ifft2(grid, std::nullopt, {-2, -1}, c10::string_view("forward")).contiguous();
-        grid.reset();
-        launch_weight_grid_pairs<false, false>(spectrum, packed, no, ni, stream);
-        spectrum.reset();
     }
 
     // The spectral plan feeds the pair matrix directly to GEMM.
@@ -225,6 +273,32 @@ inline at::Tensor differentiate_weight(
 
     const int mo = atom_detail::grid_extent<Compact>(no);
     const int mi = atom_detail::grid_extent<Compact>(ni);
+    if constexpr (Compact) {
+        const bool vert_pruned = pruned::enabled(no, ni);
+        const bool horiz_pruned = pruned_rows::enabled(ni);
+        if (vert_pruned && horiz_pruned && stream_pairs_enabled(mo, mi)) {
+            at::Tensor grad_p = at::empty_like(p);
+            const auto cplx_opts = p.options().dtype(at::kComplexFloat);
+            gather_order::GatherOrderState g_st =
+                gather_order::prepare_gather_order<true>(p, grad_p, no, ni, stream);
+            at::Tensor d_mid_pair = at::empty({2, no / 4, mi}, cplx_opts);
+            at::Tensor grid_pair = at::empty({2, mo, mi}, cplx_opts);
+            at::Tensor h_roots = pruned_rows::make_roots(ni, cplx_opts, stream);
+            at::Tensor v_roots = pruned::make_roots(mo, cplx_opts, stream);
+            at::Tensor scales =
+                compute_weight_grid_scales<true>(no, ni, p.options(), stream);
+            for (int bc = 0; bc < 4; ++bc) {
+                pruned_rows::dispatch_bwd_pair(
+                    packed, scales, h_roots, d_mid_pair, no, ni, no / 4, true, bc, stream);
+                pruned::transform_vertical_into<true>(
+                    d_mid_pair, grid_pair, v_roots, mo, mi, 2, stream);
+                gather_order::gather_pair_with_order<true>(
+                    p, grid_pair, grad_p, g_st, bc, stream);
+            }
+            return grad_p;
+        }
+    }
+
     at::Tensor grid;
     if constexpr (Compact) {
         const bool vert_pruned = pruned::enabled(no, ni);

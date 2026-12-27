@@ -331,6 +331,98 @@ __global__ __launch_bounds__(kThreads, 4) void stencil(
     }
 }
 
+template <bool Compact, bool Ordered = false>
+__global__ __launch_bounds__(kThreads, 4) void stencil_bwd_pair(
+    const float* __restrict__ params,
+    int64_t atoms,
+    Axis ao,
+    Axis ai,
+    const float2* __restrict__ grad_grid_pair,
+    float* __restrict__ grad_params,
+    const int* __restrict__ order,
+    int bc
+) {
+    const int64_t slot = static_cast<int64_t>(blockIdx.x) * (kThreads / 32)
+        + (threadIdx.x >> 5);
+    if (slot >= atoms) return;
+    const int64_t atom = Ordered ? order[slot] : slot;
+    const int lane = threadIdx.x & 31;
+    const float* p = params + atom * 5;
+    const float a = p[0];
+    const bool input = lane >= kWidth;
+    const Axis ax = input ? ai : ao;
+    const double turns = static_cast<double>(p[input ? 3 : 1]) * ax.inv_n_speed;
+    const Carrier z = carrier(lane, turns, p[input ? 4 : 2], ao, ai);
+    const Tap tap = window<true, Compact>(turns, ax, lane % kWidth);
+
+    constexpr int rows = 32 / kWidth;
+    constexpr int passes = kWidth / rows;
+    static_assert(passes * 32 == kWidth * kWidth);
+    const int col = kWidth + (lane % kWidth);
+    const int v = __shfl_sync(kAll, tap.index, col);
+    const float wi = __shfl_sync(kAll, tap.w, col);
+    const float dwi = __shfl_sync(kAll, tap.dz, col);
+    const int64_t plane = static_cast<int64_t>(ao.extent) * ai.extent;
+    int64_t offset[passes];
+    float wo[passes], dwo[passes];
+    #pragma unroll
+    for (int j = 0; j < passes; ++j) {
+        const int row = j * rows + lane / kWidth;
+        const int u = __shfl_sync(kAll, tap.index, row);
+        offset[j] = static_cast<int64_t>(u) * ai.extent + v;
+        wo[j] = __shfl_sync(kAll, tap.w, row);
+        dwo[j] = __shfl_sync(kAll, tap.dz, row);
+    }
+
+    float da = 0.0f, dzo = 0.0f, dto = 0.0f, dzi = 0.0f, dti = 0.0f;
+    #pragma unroll
+    for (int local_h = 0; local_h < 2; ++local_h) {
+        const int h = 2 * bc + local_h;
+        float re = 0.0f, im = 0.0f, dre = 0.0f, dim = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < passes; ++j) {
+            const float2 q = grad_grid_pair[local_h * plane + offset[j]];
+            re = fmaf(wo[j], q.x, re);
+            im = fmaf(wo[j], q.y, im);
+            dre = fmaf(dwo[j], q.x, dre);
+            dim = fmaf(dwo[j], q.y, dim);
+        }
+        const float cr = __shfl_sync(kAll, z.re, h);
+        const float ci = __shfl_sync(kAll, z.im, h);
+        const float g = __shfl_sync(kAll, z.gain, h);
+        const float rate_o = (h & 4) ? ao.high_rate : ao.low_rate;
+        const float rate_i = (h & 2) ? ai.high_rate : ai.low_rate;
+        const float dot = fmaf(cr, re, ci * im);
+        const float phase = fmaf(cr, im, -ci * re);
+        da = fmaf(g, dot, da);
+        dto = fmaf(__shfl_sync(kAll, z.d_out, h), dot, dto);
+        dti = fmaf(__shfl_sync(kAll, z.d_in, h), dot, dti);
+        dzo = fmaf(g, fmaf(rate_o, phase, fmaf(cr, dre, ci * dim)), dzo);
+        dzi = fmaf(g * ((h & 1) ? -rate_i : rate_i), phase, dzi);
+    }
+    const float g0 = sum_warp(wi * da);
+    const float g1 = sum_warp(wi * dzo);
+    const float g2 = sum_warp(wi * dto);
+    const float g3 = sum_warp(fmaf(wi, dzi, dwi * da));
+    const float g4 = sum_warp(wi * dti);
+    if (lane == 0) {
+        float* dp = grad_params + atom * 5;
+        if (bc == 0) {
+            dp[0] = g0;
+            dp[1] = a * g1;
+            dp[2] = a * g2;
+            dp[3] = a * g3;
+            dp[4] = a * g4;
+        } else {
+            dp[0] += g0;
+            dp[1] += a * g1;
+            dp[2] += a * g2;
+            dp[3] += a * g3;
+            dp[4] += a * g4;
+        }
+    }
+}
+
 inline unsigned block_count(int64_t atoms) {
     constexpr int per_block = kThreads / 32;
     return static_cast<unsigned>((atoms + per_block - 1) / per_block);

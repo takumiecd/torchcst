@@ -255,10 +255,40 @@ static __global__ void phases(Z* out, int n, int j, int r) {
     out[i] = {static_cast<float>(c), static_cast<float>(s)};
 }
 
+inline at::Tensor make_roots(
+    int rows, const at::TensorOptions& options, cudaStream_t stream) {
+    int r = 0, b = 0;
+    switch (rows) {
+        case 192:  r = 3;  b = 8;  break;
+        case 384:  r = 6;  b = 8;  break;
+        case 576:  r = 9;  b = 8;  break;
+        case 768:  r = 12; b = 8;  break;
+        case 1536: r = 6;  b = 16; break;
+        case 2304: r = 9;  b = 16; break;
+        case 3072: r = 12; b = 16; break;
+        default:
+            TORCH_INTERNAL_ASSERT(false, "unsupported compact FFT column length");
+    }
+    const int n = r * b * b;
+    const int j = r * b;
+    const int u = r / 3;
+    const int length = n + j + 2 * u;
+    at::Tensor roots = at::empty({length}, options.dtype(at::kComplexFloat));
+    auto* w = reinterpret_cast<Z*>(roots.data_ptr<c10::complex<float>>());
+    phases<<<(length + 127) / 128, 128, 0, stream>>>(w, n, j, r);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return roots;
+}
+
 template <int R, int B, bool Adj>
-inline void launch(const at::Tensor& x, at::Tensor& y, int cols, cudaStream_t stream) {
+inline void launch_planes(
+    const at::Tensor& x,
+    at::Tensor& y,
+    const at::Tensor& roots,
+    int cols,
+    int num_planes,
+    cudaStream_t stream) {
     using C = Column<R, B, Adj>;
-    constexpr int length = C::N + C::J + 2 * C::U;
     constexpr int bytes = sizeof(Z) * C::Size;
     static_assert(bytes <= 99 * 1024);
     if constexpr (bytes > 48 * 1024) {
@@ -271,15 +301,19 @@ inline void launch(const at::Tensor& x, at::Tensor& y, int cols, cudaStream_t st
                 columns<C, Adj>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
         }
     }
-    auto roots = at::empty({length}, x.options());
-    auto* w = reinterpret_cast<Z*>(roots.data_ptr<c10::complex<float>>());
-    phases<<<(length + 127) / 128, 128, 0, stream>>>(w, C::N, C::J, R);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    const auto* w = reinterpret_cast<const Z*>(roots.data_ptr<c10::complex<float>>());
     const auto* src = reinterpret_cast<const Z*>(x.data_ptr<c10::complex<float>>());
     auto* dst = reinterpret_cast<Z*>(y.data_ptr<c10::complex<float>>());
-    const dim3 blocks(cols / 4, 8);
+    const dim3 blocks(cols / 4, num_planes);
     columns<C, Adj><<<blocks, C::Threads, bytes, stream>>>(src, dst, w, cols);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <int R, int B, bool Adj>
+inline void launch(const at::Tensor& x, at::Tensor& y, int cols, cudaStream_t stream) {
+    using C = Column<R, B, Adj>;
+    at::Tensor roots = make_roots(C::N, x.options(), stream);
+    launch_planes<R, B, Adj>(x, y, roots, cols, 8, stream);
 }
 
 // Only the measured Ada rectangles have the column count, mixed-radix
@@ -296,33 +330,46 @@ inline bool enabled(int no, int ni) {
 }
 
 template <bool Adj>
-inline at::Tensor transform_vertical(at::Tensor input, int rows, int cols, cudaStream_t stream) {
-    auto output = at::empty({8, Adj ? rows : 2 * rows / 3, cols}, input.options());
+inline void transform_vertical_into(
+    const at::Tensor& input,
+    at::Tensor& output,
+    const at::Tensor& roots,
+    int rows,
+    int cols,
+    int num_planes,
+    cudaStream_t stream) {
     switch (rows) {
         case 192:
-            launch<3, 8, Adj>(input, output, cols, stream);
+            launch_planes<3, 8, Adj>(input, output, roots, cols, num_planes, stream);
             break;
         case 384:
-            launch<6, 8, Adj>(input, output, cols, stream);
+            launch_planes<6, 8, Adj>(input, output, roots, cols, num_planes, stream);
             break;
         case 576:
-            launch<9, 8, Adj>(input, output, cols, stream);
+            launch_planes<9, 8, Adj>(input, output, roots, cols, num_planes, stream);
             break;
         case 768:
-            launch<12, 8, Adj>(input, output, cols, stream);
+            launch_planes<12, 8, Adj>(input, output, roots, cols, num_planes, stream);
             break;
         case 1536:
-            launch<6, 16, Adj>(input, output, cols, stream);
+            launch_planes<6, 16, Adj>(input, output, roots, cols, num_planes, stream);
             break;
         case 2304:
-            launch<9, 16, Adj>(input, output, cols, stream);
+            launch_planes<9, 16, Adj>(input, output, roots, cols, num_planes, stream);
             break;
         case 3072:
-            launch<12, 16, Adj>(input, output, cols, stream);
+            launch_planes<12, 16, Adj>(input, output, roots, cols, num_planes, stream);
             break;
         default:
             TORCH_INTERNAL_ASSERT(false, "unsupported compact FFT column length");
     }
+}
+
+template <bool Adj>
+inline at::Tensor transform_vertical(at::Tensor input, int rows, int cols, cudaStream_t stream) {
+    auto output = at::empty({8, Adj ? rows : 2 * rows / 3, cols}, input.options());
+    at::Tensor roots = make_roots(rows, input.options(), stream);
+    transform_vertical_into<Adj>(input, output, roots, rows, cols, 8, stream);
     input.reset();
     return output;
 }

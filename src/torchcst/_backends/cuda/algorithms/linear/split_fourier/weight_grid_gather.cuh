@@ -134,6 +134,72 @@ inline void gather_by_tile(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+struct GatherOrderState {
+    at::Tensor storage;
+    const int* order = nullptr;
+    Axis ao;
+    Axis ai;
+};
+
+template <bool Compact>
+inline GatherOrderState prepare_gather_order(
+    const at::Tensor& p, at::Tensor& grad_p, int no, int ni, cudaStream_t stream
+) {
+    GatherOrderState st;
+    st.ao = atom_detail::axis<Compact>(no);
+    st.ai = atom_detail::axis<Compact>(ni);
+    constexpr int64_t min_cells = (80LL << 20) / (8 * sizeof(float2));
+    const int64_t cells = static_cast<int64_t>(st.ao.extent) * st.ai.extent;
+    if (cells < min_cells || p.size(0) < 16384 || p.size(0) > (1LL << 30)) {
+        return st;
+    }
+    const auto bucket_count = [](int extent, int bits) { return 1 + ((extent - 1) >> bits); };
+    const int64_t fine = 1LL * bucket_count(st.ao.extent, 3) * bucket_count(st.ai.extent, 3);
+    const int bits = fine <= kMaxBuckets && p.size(0) >= 4 * fine ? 3 : 4;
+    const int cols = bucket_count(st.ai.extent, bits);
+    const int64_t buckets = 1LL * bucket_count(st.ao.extent, bits) * cols;
+    if (buckets > kMaxBuckets) {
+        return st;
+    }
+    const int n = static_cast<int>(buckets);
+    const int atoms = static_cast<int>(p.size(0));
+    const int blocks = (atoms + kMapThreads - 1) / kMapThreads;
+    st.storage = at::empty({buckets + atoms}, p.options().dtype(at::kInt));
+    int* counts = st.storage.data_ptr<int>();
+    int* order = counts + n;
+    float* dp = grad_p.data_ptr<float>();
+    C10_CUDA_CHECK(cudaMemsetAsync(counts, 0, n * sizeof(int), stream));
+    histogram<<<blocks, kMapThreads, 0, stream>>>(
+        p.data_ptr<float>(), atoms, st.ao, st.ai, bits, cols, counts, dp);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    prefix<kScanThreads><<<1, kScanThreads, 0, stream>>>(counts, n);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    scatter<<<blocks, kMapThreads, 0, stream>>>(dp, atoms, counts, order);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    st.order = order;
+    return st;
+}
+
+template <bool Compact>
+inline void gather_pair_with_order(
+    const at::Tensor& p, const at::Tensor& grad_grid_pair, at::Tensor& grad_p,
+    const GatherOrderState& st, int bc, cudaStream_t stream
+) {
+    const auto* gg = reinterpret_cast<const float2*>(grad_grid_pair.data_ptr<c10::complex<float>>());
+    if (st.order) {
+        atom_detail::stencil_bwd_pair<Compact, true>
+            <<<atom_detail::block_count(p.size(0)), atom_detail::kThreads, 0, stream>>>(
+                p.data_ptr<float>(), p.size(0), st.ao, st.ai, gg, grad_p.data_ptr<float>(),
+                st.order, bc);
+    } else {
+        atom_detail::stencil_bwd_pair<Compact, false>
+            <<<atom_detail::block_count(p.size(0)), atom_detail::kThreads, 0, stream>>>(
+                p.data_ptr<float>(), p.size(0), st.ao, st.ai, gg, grad_p.data_ptr<float>(),
+                nullptr, bc);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace gather_order
 
 }  // namespace torchcst::split_fourier::weight_grid_detail
