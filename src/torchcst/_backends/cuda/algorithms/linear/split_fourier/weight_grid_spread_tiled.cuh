@@ -22,7 +22,7 @@ constexpr int kHot = 1024;
 constexpr int kTileValues = kWarp * 8;
 constexpr int kTileValuesPair = kWarp * 2;
 
-static __global__ __launch_bounds__(kThreads, 4) void bin_atoms_compact_prep(
+static __global__ __launch_bounds__(kThreads, 8) void bin_atoms_compact_prep(
     const float* __restrict__ params, const atom_detail::AtomPrep* __restrict__ prep,
     int atoms, Axis ao, Axis ai,
     float* __restrict__ coeff, int* __restrict__ counts,
@@ -31,29 +31,34 @@ static __global__ __launch_bounds__(kThreads, 4) void bin_atoms_compact_prep(
     const int atom = blockIdx.x * (kThreads / kWarp) + threadIdx.x / kWarp;
     if (atom >= atoms) return;
     const int lane = threadIdx.x & 31;
-    const float* p = params + atom * 5;
-    const atom_detail::AtomPrep ap = prep[atom];
-    const bool input = lane >= 8;
-    const auto tap = atom_detail::compact_window_from_prep<false>(
-        input ? ap.base_i : ap.base_o,
-        input ? ap.x_i : ap.x_o,
-        lane & 7,
-        input ? ai : ao);
-
-    float c_val = tap.w;
-    if (lane >= 16) {
+    const float4* src = reinterpret_cast<const float4*>(prep) + 4 * atom;
+    const float4 v0 = __ldg(src);
+    atom_detail::Tap tap{0, 0.0f, 0.0f};
+    float c_val = 0.0f;
+    if (lane < 16) {
+        const bool input = lane >= 8;
+        tap = atom_detail::compact_window_from_prep<false>(
+            input ? __float_as_int(v0.y) : __float_as_int(v0.x),
+            input ? v0.w : v0.z,
+            lane & 7,
+            input ? ai : ao);
+        c_val = tap.w;
+    } else {
+        const float4 v1 = __ldg(src + 1);
+        const float4 v2 = __ldg(src + 2);
+        const float4 v3 = __ldg(src + 3);
         const int h = lane & 7;
         const int b = h >> 2;
         const int c = (h >> 1) & 1;
-        const float co = b ? ap.co1 : ap.co0;
-        const float so = b ? ap.so1 : ap.so0;
-        const float ci = c ? ap.ci1 : ap.ci0;
-        const float si = c ? ap.si1 : ap.si0;
+        const float co = b ? v1.z : v1.x;
+        const float so = b ? v1.w : v1.y;
+        const float ci = c ? v2.z : v2.x;
+        const float si = c ? v2.w : v2.y;
         const float re = (h & 1) ? fmaf(so, si, co * ci) : fmaf(-so, si, co * ci);
         const float im = (h & 1) ? fmaf(-co, si, so * ci) : fmaf(co, si, so * ci);
-        const float go = b ? ap.go1 : ap.go0;
-        const float gi = c ? ap.gi1 : ap.gi0;
-        const float amp_gain = p[0] * go * gi;
+        const float go = b ? v3.y : v3.x;
+        const float gi = c ? v3.w : v3.z;
+        const float amp_gain = params[atom * 5] * go * gi;
         c_val = (lane & 8) ? (amp_gain * im) : (amp_gain * re);
     }
     coeff[atom * kWarp + lane] = c_val;
@@ -295,7 +300,7 @@ static __global__ void finish_hot(
     }
 }
 
-static __global__ __launch_bounds__(kThreads, 6) void sum_tiles_pair(
+static __global__ __launch_bounds__(kThreads, 8) void sum_tiles_pair(
     const float* __restrict__ coeff, const int* __restrict__ counts,
     const unsigned* __restrict__ bins, float2* __restrict__ grid_pair,
     int tiles, int columns, int64_t plane, int* __restrict__ hot_count,
@@ -308,8 +313,8 @@ static __global__ __launch_bounds__(kThreads, 6) void sum_tiles_pair(
     const int total = counts[tile];
     const int n = total > kCapacity ? kCapacity : total;
     const unsigned* list = bins + tile * kCapacity;
-    const unsigned lo = lane < n ? list[lane] : 0u;
-    const unsigned hi = lane + 32 < n ? list[lane + 32] : 0u;
+    const unsigned lo = lane < n ? __ldg(list + lane) : 0u;
+    const unsigned hi = (n > 32 && lane + 32 < n) ? __ldg(list + lane + 32) : 0u;
     float2 sum[2] = {};
     constexpr int batch = 4;
     for (int base = 0; base < n; base += batch) {
@@ -318,7 +323,7 @@ static __global__ __launch_bounds__(kThreads, 6) void sum_tiles_pair(
         #pragma unroll
         for (int j = 0; j < batch; ++j) {
             ids[j] = __shfl_sync(kAll, base < 32 ? lo : hi, (base & 31) + j);
-            part[j] = coeff[(ids[j] >> 8) * kWarp + lane];
+            part[j] = (base + j < n) ? __ldg(coeff + (ids[j] >> 8) * kWarp + lane) : 0.0f;
         }
         #pragma unroll
         for (int j = 0; j < batch; ++j) {
@@ -467,8 +472,8 @@ struct TiledSpreadPairState {
 };
 
 template <bool Compact>
-inline TiledSpreadPairState prepare_spread_tiled8_pair(
-    const at::Tensor& p, int no, int ni, cudaStream_t stream
+inline TiledSpreadPairState prepare_spread_tiled8_pair_with_prep(
+    const at::Tensor& p, const at::Tensor* shared_prep, int no, int ni, cudaStream_t stream
 ) {
     TiledSpreadPairState st;
     const auto atoms = p.size(0);
@@ -501,11 +506,16 @@ inline TiledSpreadPairState prepare_spread_tiled8_pair(
         C10_CUDA_CHECK(cudaMemsetAsync(st.hot_map, 0, st.tiles * sizeof(int), stream));
     }
     if constexpr (Compact) {
-        at::Tensor prep = atom_detail::make_atom_prep(p, st.ao, st.ai, stream);
+        at::Tensor owned_prep;
+        const at::Tensor* prep_ref = shared_prep;
+        if (!prep_ref) {
+            owned_prep = atom_detail::make_atom_prep(p, st.ao, st.ai, stream);
+            prep_ref = &owned_prep;
+        }
         tile8_detail::bin_atoms_compact_prep
             <<<atom_detail::block_count(atoms), atom_detail::kThreads, 0, stream>>>(
                 p.data_ptr<float>(),
-                reinterpret_cast<const atom_detail::AtomPrep*>(prep.data_ptr<float>()),
+                reinterpret_cast<const atom_detail::AtomPrep*>(prep_ref->data_ptr<float>()),
                 static_cast<int>(atoms), st.ao, st.ai,
                 st.coeff, st.counts, st.bins, st.queued, st.queue
             );
@@ -519,6 +529,13 @@ inline TiledSpreadPairState prepare_spread_tiled8_pair(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     st.valid = true;
     return st;
+}
+
+template <bool Compact>
+inline TiledSpreadPairState prepare_spread_tiled8_pair(
+    const at::Tensor& p, int no, int ni, cudaStream_t stream
+) {
+    return prepare_spread_tiled8_pair_with_prep<Compact>(p, nullptr, no, ni, stream);
 }
 
 inline void emit_spread_tiled8_pair(

@@ -22,6 +22,16 @@ PACKED = (
     sf.SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_TF32,
     sf.SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_BF16,
 )
+COMPACT_NO_RETAIN = (
+    sf.SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_FP32,
+    sf.SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_TF32,
+    sf.SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_BF16,
+)
+PACKED_NO_RETAIN = (
+    sf.SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_FP32,
+    sf.SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_TF32,
+    sf.SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_BF16,
+)
 # Match the original nufft_weight tolerances for Y/dX and each dP column.
 TOLERANCES = {
     "fp32_exact": (1e-4, 2e-4),
@@ -76,15 +86,29 @@ def _check_dp(actual, expected, tol):
             )
             for plan in (*COMPACT, *PACKED)
         ),
+        *(
+            pytest.param(
+                plan,
+                True,
+                True,
+                id=f"{plan.recipe.mode}-noretain-{plan.recipe.precision}",
+            )
+            for plan in (*COMPACT_NO_RETAIN, *PACKED_NO_RETAIN)
+        ),
         pytest.param(COMPACT[2], True, False, id="compact-dx"),
         pytest.param(PACKED[2], True, False, id="packed-dx"),
         pytest.param(COMPACT[2], False, True, id="compact-dp"),
         pytest.param(PACKED[2], False, True, id="packed-dp"),
+        pytest.param(COMPACT_NO_RETAIN[2], True, False, id="compact-noretain-dx"),
+        pytest.param(PACKED_NO_RETAIN[2], True, False, id="packed-noretain-dx"),
+        pytest.param(COMPACT_NO_RETAIN[2], False, True, id="compact-noretain-dp"),
+        pytest.param(PACKED_NO_RETAIN[2], False, True, id="packed-noretain-dp"),
     ],
 )
 def test_rectangular_projection_and_saved_basis(plan, req_x, req_p):
     torch.manual_seed(6449)
     packed = plan.recipe.mode == "nufft_weight_packed"
+    retain = plan.recipe.retain_weight
     bf16 = plan.recipe.precision == "bf16"
     tol, grad_tol = TOLERANCES[plan.recipe.precision]
     no, ni = (512, 2048) if packed else (2048, 512)
@@ -123,12 +147,12 @@ def test_rectangular_projection_and_saved_basis(plan, req_x, req_p):
         y = layer(x)
     _check(y, y64.reshape(2, 8, no), tol)
     operand_dtype = torch.bfloat16 if bf16 else torch.float32
-    assert len(saved_weights) == int(req_x)
-    if req_x:
+    assert len(saved_weights) == int(req_x and retain)
+    if req_x and retain:
         assert saved_weights[0].dtype == operand_dtype
     if packed:
         assert saved_inputs == ([operand_dtype] if req_p else [])
-    if not req_p:
+    if not req_p and retain:
         # An impulse at both origins must be one-hot in the spatial basis,
         # but occupies every cosine/cosine bin in the packed half-bin basis.
         expected = torch.zeros(no, ni, dtype=torch.float64, device="cuda")
@@ -158,11 +182,17 @@ def test_rectangular_projection_and_saved_basis(plan, req_x, req_p):
     [
         pytest.param(COMPACT[1], 576, 640, id="compact-tf32"),
         pytest.param(PACKED[2], 576, 640, id="packed-bf16"),
+        pytest.param(PACKED_NO_RETAIN[2], 576, 640, id="packed-noretain-bf16"),
         # All five cropped-column factorizations on Ada. These exercise the
         # generic 2-D transform on other devices, against the same FP64 oracle.
         *(
             pytest.param(plan, no, ni, marks=pytest.mark.slow, id=f"{name}-{no}x{ni}")
-            for name, plan in (("compact-fp32", COMPACT[0]), ("packed-bf16", PACKED[2]))
+            for name, plan in (
+                ("compact-fp32", COMPACT[0]),
+                ("packed-bf16", PACKED[2]),
+                ("packed-noretain-fp32", PACKED_NO_RETAIN[0]),
+                ("packed-noretain-bf16", PACKED_NO_RETAIN[2]),
+            )
             for no, ni in (
                 (2048, 512),
                 (512, 2048),
@@ -216,6 +246,8 @@ def test_graph_replay_updates_input_atoms_and_cotangent(plan, no, ni):
     [
         pytest.param(COMPACT[0], id="compact-fp32"),
         pytest.param(PACKED[2], id="packed-bf16"),
+        pytest.param(PACKED_NO_RETAIN[0], id="packed-noretain-fp32"),
+        pytest.param(PACKED_NO_RETAIN[2], id="packed-noretain-bf16"),
     ],
 )
 def test_streaming_hot_tile_and_ordered_gather(plan):
@@ -233,8 +265,19 @@ def test_streaming_hot_tile_and_ordered_gather(plan):
         p[:1152, 3].normal_(std=0.02)
     x = torch.randn(4, ni, device="cuda", requires_grad=True)
     y64, dx64, dp64, dy = bench._reference_linear_fp64(x, p, no, ni)
-    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=plan.recipe.precision == "bf16"):
+    saved_weights = []
+
+    def pack(tensor):
+        if tensor.shape == (no, ni):
+            saved_weights.append(tensor.detach())
+        return tensor
+
+    with (
+        torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor),
+        torch.autocast("cuda", dtype=torch.bfloat16, enabled=plan.recipe.precision == "bf16"),
+    ):
         y = layer(x)
+    assert len(saved_weights) == int(plan.recipe.retain_weight)
     y.backward(dy)
     _check(y, y64, tol)
     _check(x.grad, dx64, tol)

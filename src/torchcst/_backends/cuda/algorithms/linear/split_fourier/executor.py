@@ -226,16 +226,21 @@ def get_extension(device: torch.device | int | None = None):
 
 
 class _SplitFourierPackedGridFn(torch.autograd.Function):
-    """Retain W_hat for dX and X_hat for dP, independently."""
+    """Packed half-bin basis path with optional W_hat retention for dX."""
 
     @staticmethod
-    def forward(ctx, x, p, no: int, ni: int, prec_enum: int):
+    def forward(ctx, x, p, no: int, ni: int, prec_enum: int, retain_weight: bool):
         ext = get_extension(p.device)
-        y, x_hat, w_hat = ext._nufft_packed_fwd(x, p, no, ni, prec_enum)
+        need_dx = bool(ctx.needs_input_grad[0])
+        need_dp = bool(ctx.needs_input_grad[1])
+        return_weight = bool(retain_weight and need_dx)
+        y, x_hat, w_hat = ext._nufft_packed_fwd(
+            x, p, no, ni, prec_enum, return_weight
+        )
         ctx.save_for_backward(
             p,
-            x_hat if ctx.needs_input_grad[1] else None,
-            w_hat if ctx.needs_input_grad[0] else None,
+            x_hat if need_dp else None,
+            w_hat if return_weight else None,
         )
         ctx.shape = (no, ni, prec_enum)
         return y
@@ -244,10 +249,11 @@ class _SplitFourierPackedGridFn(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, dy):
         p, x_hat, w_hat = ctx.saved_tensors
+        compute_dx = bool(ctx.needs_input_grad[0])
         dx, dp = get_extension(p.device)._nufft_packed_bwd(
-            dy.contiguous().float(), p, *ctx.shape, x_hat, w_hat
+            dy.contiguous().float(), p, *ctx.shape, x_hat, w_hat, compute_dx
         )
-        return dx, dp, None, None, None
+        return dx, dp, None, None, None, None
 
 
 class _SplitFourierWeightFn(torch.autograd.Function):
@@ -422,7 +428,7 @@ def execute_split_fourier_cuda(
     p_c = parameters.contiguous()
     if mode == "nufft_weight_packed":
         return _SplitFourierPackedGridFn.apply(
-            x_c, p_c, out_features, in_features, prec_enum
+            x_c, p_c, out_features, in_features, prec_enum, retain_weight
         )
     if mode in ("spectral_weight", "nufft_weight", "nufft_weight_compact"):
         return _SplitFourierWeightFn.apply(

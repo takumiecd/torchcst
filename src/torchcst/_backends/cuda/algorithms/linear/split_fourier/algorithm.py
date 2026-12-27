@@ -298,8 +298,6 @@ class SplitFourierNufftAlgorithm(Algorithm[SplitFourierNufftRecipe]):
             raise ValueError("retain_weight must be a bool")
         if recipe.mode == "nufft" and recipe.retain_weight:
             raise ValueError("retain_weight=True is incompatible with mode='nufft'")
-        if recipe.mode in REDUCED_GRID_MODES and not recipe.retain_weight:
-            raise ValueError(f"{recipe.mode} requires retain_weight=True")
 
     def workspace_bound(
         self, context: LinearContext, recipe: SplitFourierNufftRecipe

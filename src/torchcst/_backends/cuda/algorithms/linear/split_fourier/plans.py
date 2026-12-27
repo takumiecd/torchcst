@@ -124,31 +124,53 @@ SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_BF16 = ExecutionPlan(
 )
 
 
-def _retained_grid_plan(mode: str, precision: str) -> ExecutionPlan:
+def _reduced_grid_plan(
+    mode: str, precision: str, *, retain_weight: bool
+) -> ExecutionPlan:
     return ExecutionPlan(
         "cuda_split_fourier_nufft",
         "v1",
-        SplitFourierNufftRecipe(mode=mode, precision=precision, retain_weight=True),
+        SplitFourierNufftRecipe(
+            mode=mode, precision=precision, retain_weight=retain_weight
+        ),
     )
 
 
-SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_FP32 = _retained_grid_plan(
-    "nufft_weight_compact", "fp32_exact"
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_FP32 = _reduced_grid_plan(
+    "nufft_weight_compact", "fp32_exact", retain_weight=False
 )
-SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_TF32 = _retained_grid_plan(
-    "nufft_weight_compact", "tf32"
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_TF32 = _reduced_grid_plan(
+    "nufft_weight_compact", "tf32", retain_weight=False
 )
-SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_BF16 = _retained_grid_plan(
-    "nufft_weight_compact", "bf16"
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_BF16 = _reduced_grid_plan(
+    "nufft_weight_compact", "bf16", retain_weight=False
 )
-SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_FP32 = _retained_grid_plan(
-    "nufft_weight_packed", "fp32_exact"
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_FP32 = _reduced_grid_plan(
+    "nufft_weight_packed", "fp32_exact", retain_weight=False
 )
-SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_TF32 = _retained_grid_plan(
-    "nufft_weight_packed", "tf32"
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_TF32 = _reduced_grid_plan(
+    "nufft_weight_packed", "tf32", retain_weight=False
 )
-SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_BF16 = _retained_grid_plan(
-    "nufft_weight_packed", "bf16"
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_BF16 = _reduced_grid_plan(
+    "nufft_weight_packed", "bf16", retain_weight=False
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_FP32 = _reduced_grid_plan(
+    "nufft_weight_compact", "fp32_exact", retain_weight=True
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_TF32 = _reduced_grid_plan(
+    "nufft_weight_compact", "tf32", retain_weight=True
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_BF16 = _reduced_grid_plan(
+    "nufft_weight_compact", "bf16", retain_weight=True
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_FP32 = _reduced_grid_plan(
+    "nufft_weight_packed", "fp32_exact", retain_weight=True
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_TF32 = _reduced_grid_plan(
+    "nufft_weight_packed", "tf32", retain_weight=True
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_BF16 = _reduced_grid_plan(
+    "nufft_weight_packed", "bf16", retain_weight=True
 )
 
 

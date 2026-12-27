@@ -445,6 +445,8 @@ static_assert(sizeof(AtomPrep) == 64);
 
 // One thread per atom executes ALL FP64 range reductions AND ALL SFU sincosf
 // calls once per atom, reducing FP64 and SFU warp instructions by 32x on SM 8.9.
+// Uses the exact algebraic identity (3*B + 0.5)*t = 3*(B + 0.5)*t - t to cut
+// FP64 multiplies and rints by 1/3, and writes via 4 vectorized float4 stores.
 static __global__ __launch_bounds__(256) void prep_atoms_fp64_kernel(
     const float* __restrict__ params,
     int64_t atoms,
@@ -456,32 +458,36 @@ static __global__ __launch_bounds__(256) void prep_atoms_fp64_kernel(
     if (atom >= atoms) return;
     const float* p = params + atom * 5;
     const double to = static_cast<double>(p[1]) * ao.inv_n_speed;
-    const double uo = (to - floor(to)) * ao.extent;
+    const double to_frac = to - floor(to);
+    const double uo = to_frac * ao.extent;
     const double bo = floor(uo);
     const double ti = static_cast<double>(p[3]) * ai.inv_n_speed;
-    const double ui = (ti - floor(ti)) * ai.extent;
+    const double ti_frac = ti - floor(ti);
+    const double ui = ti_frac * ai.extent;
     const double bi = floor(ui);
     const double po0 = (ao.band + 0.5) * to;
-    const double po1 = (3 * ao.band + 0.5) * to;
     const double pi0 = (ai.band + 0.5) * ti;
-    const double pi1 = (3 * ai.band + 0.5) * ti;
-    AtomPrep r;
-    r.base_o = (bo >= 0.0 && bo <= ao.extent) ? __double2int_rz(bo) : 0;
-    r.base_i = (bi >= 0.0 && bi <= ai.extent) ? __double2int_rz(bi) : 0;
-    r.x_o = static_cast<float>(2.0 * (uo - bo) - 1.0);
-    r.x_i = static_cast<float>(2.0 * (ui - bi) - 1.0);
-    sincosf(static_cast<float>(kTwoPi * (po0 - rint(po0))), &r.so0, &r.co0);
-    sincosf(static_cast<float>(kTwoPi * (po1 - rint(po1))), &r.so1, &r.co1);
-    sincosf(static_cast<float>(kTwoPi * (pi0 - rint(pi0))), &r.si0, &r.ci0);
-    sincosf(static_cast<float>(kTwoPi * (pi1 - rint(pi1))), &r.si1, &r.ci1);
-    float sto, cto, sti, cti;
+    const float fo0 = static_cast<float>(po0 - rint(po0));
+    const float fi0 = static_cast<float>(pi0 - rint(pi0));
+    const float fo1 = fmaf(3.0f, fo0, -static_cast<float>(to_frac));
+    const float fi1 = fmaf(3.0f, fi0, -static_cast<float>(ti_frac));
+    const int base_o = (bo >= 0.0 && bo <= ao.extent) ? __double2int_rz(bo) : 0;
+    const int base_i = (bi >= 0.0 && bi <= ai.extent) ? __double2int_rz(bi) : 0;
+    const float x_o = static_cast<float>(2.0 * (uo - bo) - 1.0);
+    const float x_i = static_cast<float>(2.0 * (ui - bi) - 1.0);
+    constexpr float kTwoPiF = 6.2831853071795864769f;
+    float so0, co0, so1, co1, si0, ci0, si1, ci1, sto, cto, sti, cti;
+    sincosf(kTwoPiF * fo0, &so0, &co0);
+    sincosf(kTwoPiF * fo1, &so1, &co1);
+    sincosf(kTwoPiF * fi0, &si0, &ci0);
+    sincosf(kTwoPiF * fi1, &si1, &ci1);
     sincosf(p[2], &sto, &cto);
     sincosf(p[4], &sti, &cti);
-    r.go0 = cto + sto;
-    r.go1 = cto - sto;
-    r.gi0 = cti + sti;
-    r.gi1 = cti - sti;
-    out[atom] = r;
+    float4* dst = reinterpret_cast<float4*>(out) + 4 * atom;
+    dst[0] = make_float4(__int_as_float(base_o), __int_as_float(base_i), x_o, x_i);
+    dst[1] = make_float4(co0, so0, co1, so1);
+    dst[2] = make_float4(ci0, si0, ci1, si1);
+    dst[3] = make_float4(cto + sto, cto - sto, cti + sti, cti - sti);
 }
 
 inline at::Tensor make_atom_prep(
@@ -529,7 +535,7 @@ __device__ __forceinline__ Tap compact_window_from_prep(
 }
 
 template <bool Ordered = false>
-__global__ __launch_bounds__(kThreads, 4) void stencil_bwd_pair_compact_prep(
+__global__ __launch_bounds__(kThreads, 8) void stencil_bwd_pair_compact_prep(
     const float* __restrict__ params,
     const AtomPrep* __restrict__ prep,
     int64_t atoms,
@@ -545,94 +551,98 @@ __global__ __launch_bounds__(kThreads, 4) void stencil_bwd_pair_compact_prep(
     if (slot >= atoms) return;
     const int64_t atom = Ordered ? order[slot] : slot;
     const int lane = threadIdx.x & 31;
-    const float* p = params + atom * 5;
-    const float a = p[0];
-    const AtomPrep ap = prep[atom];
-    const bool input = lane >= kWidth;
-    const Tap tap = compact_window_from_prep<true>(
-        input ? ap.base_i : ap.base_o,
-        input ? ap.x_i : ap.x_o,
-        lane & 7,
-        input ? ai : ao);
+    const float4* src = reinterpret_cast<const float4*>(prep) + 4 * atom;
+    const float4 v0 = __ldg(src);
+    Tap tap{0, 0.0f, 0.0f};
+    if (lane < 16) {
+        const bool input = lane >= kWidth;
+        tap = compact_window_from_prep<true>(
+            input ? __float_as_int(v0.y) : __float_as_int(v0.x),
+            input ? v0.w : v0.z,
+            lane & 7,
+            input ? ai : ao);
+    }
 
     constexpr int rows = 32 / kWidth;
     constexpr int passes = kWidth / rows;
-    static_assert(passes * 32 == kWidth * kWidth);
+    static_assert(passes == 2 && passes * 32 == kWidth * kWidth);
     const int col = kWidth + (lane % kWidth);
     const int v = __shfl_sync(kAll, tap.index, col);
     const float wi = __shfl_sync(kAll, tap.w, col);
     const float dwi = __shfl_sync(kAll, tap.dz, col);
     const int64_t plane = static_cast<int64_t>(ao.extent) * ai.extent;
-    int64_t offset[passes];
-    float wo[passes], dwo[passes];
-    #pragma unroll
-    for (int j = 0; j < passes; ++j) {
-        const int row = j * rows + lane / kWidth;
-        const int u = __shfl_sync(kAll, tap.index, row);
-        offset[j] = static_cast<int64_t>(u) * ai.extent + v;
-        wo[j] = __shfl_sync(kAll, tap.w, row);
-        dwo[j] = __shfl_sync(kAll, tap.dz, row);
-    }
+    const int row0 = lane / kWidth;
+    const int row1 = rows + row0;
+    const int64_t off0 = static_cast<int64_t>(__shfl_sync(kAll, tap.index, row0)) * ai.extent + v;
+    const int64_t off1 = static_cast<int64_t>(__shfl_sync(kAll, tap.index, row1)) * ai.extent + v;
+    const float wo0 = __shfl_sync(kAll, tap.w, row0);
+    const float dwo0 = __shfl_sync(kAll, tap.dz, row0);
+    const float wo1 = __shfl_sync(kAll, tap.w, row1);
+    const float dwo1 = __shfl_sync(kAll, tap.dz, row1);
 
+    // Issue all four grid loads back-to-back to overlap memory latency with carrier prep.
+    const float2 q00 = __ldg(grad_grid_pair + off0);
+    const float2 q01 = __ldg(grad_grid_pair + off1);
+    const float2 q10 = __ldg(grad_grid_pair + plane + off0);
+    const float2 q11 = __ldg(grad_grid_pair + plane + off1);
+
+    const float4 v1 = __ldg(src + 1);
+    const float4 v2 = __ldg(src + 2);
     const int b = bc >> 1;
     const int c = bc & 1;
-    const float co = b ? ap.co1 : ap.co0;
-    const float so = b ? ap.so1 : ap.so0;
-    const float ci = c ? ap.ci1 : ap.ci0;
-    const float si = c ? ap.si1 : ap.si0;
-    const float cr_pair[2] = {fmaf(-so, si, co * ci), fmaf(so, si, co * ci)};
-    const float ci_pair[2] = {fmaf(co, si, so * ci), fmaf(-co, si, so * ci)};
-    const float go = b ? ap.go1 : ap.go0;
-    const float dgo = b ? -ap.go0 : ap.go1;
-    const float gi = c ? ap.gi1 : ap.gi0;
-    const float dgi = c ? -ap.gi0 : ap.gi1;
-    const float g = go * gi;
-    const float d_out = dgo * gi;
-    const float d_in = go * dgi;
+    const float co = b ? v1.z : v1.x;
+    const float so = b ? v1.w : v1.y;
+    const float ci = c ? v2.z : v2.x;
+    const float si = c ? v2.w : v2.y;
+    const float cr0 = fmaf(-so, si, co * ci);
+    const float ci0 = fmaf(co, si, so * ci);
+    const float cr1 = fmaf(so, si, co * ci);
+    const float ci1 = fmaf(-co, si, so * ci);
     const float rate_o = b ? ao.high_rate : ao.low_rate;
     const float rate_i = c ? ai.high_rate : ai.low_rate;
 
-    float da = 0.0f, dzo = 0.0f, dto = 0.0f, dzi = 0.0f, dti = 0.0f;
-    #pragma unroll
-    for (int local_h = 0; local_h < 2; ++local_h) {
-        float re = 0.0f, im = 0.0f, dre = 0.0f, dim = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < passes; ++j) {
-            const float2 q = grad_grid_pair[local_h * plane + offset[j]];
-            re = fmaf(wo[j], q.x, re);
-            im = fmaf(wo[j], q.y, im);
-            dre = fmaf(dwo[j], q.x, dre);
-            dim = fmaf(dwo[j], q.y, dim);
-        }
-        const float cr = cr_pair[local_h];
-        const float ci_v = ci_pair[local_h];
-        const float dot = fmaf(cr, re, ci_v * im);
-        const float phase = fmaf(cr, im, -ci_v * re);
-        da = fmaf(g, dot, da);
-        dto = fmaf(d_out, dot, dto);
-        dti = fmaf(d_in, dot, dti);
-        dzo = fmaf(g, fmaf(rate_o, phase, fmaf(cr, dre, ci_v * dim)), dzo);
-        dzi = fmaf(g * (local_h ? -rate_i : rate_i), phase, dzi);
-    }
-    const float g0 = sum_warp(wi * da);
-    const float g1 = sum_warp(wi * dzo);
-    const float g2 = sum_warp(wi * dto);
-    const float g3 = sum_warp(fmaf(wi, dzi, dwi * da));
-    const float g4 = sum_warp(wi * dti);
+    const float re0 = fmaf(wo1, q01.x, wo0 * q00.x);
+    const float im0 = fmaf(wo1, q01.y, wo0 * q00.y);
+    const float dre0 = fmaf(dwo1, q01.x, dwo0 * q00.x);
+    const float dim0 = fmaf(dwo1, q01.y, dwo0 * q00.y);
+    const float re1 = fmaf(wo1, q11.x, wo0 * q10.x);
+    const float im1 = fmaf(wo1, q11.y, wo0 * q10.y);
+    const float dre1 = fmaf(dwo1, q11.x, dwo0 * q10.x);
+    const float dim1 = fmaf(dwo1, q11.y, dwo0 * q10.y);
+
+    const float dot_sum = fmaf(cr0, re0, ci0 * im0) + fmaf(cr1, re1, ci1 * im1);
+    const float phase0 = fmaf(cr0, im0, -ci0 * re0);
+    const float phase1 = fmaf(cr1, im1, -ci1 * re1);
+    const float dzo_raw = fmaf(cr0, dre0, ci0 * dim0) + fmaf(cr1, dre1, ci1 * dim1);
+
+    // Band gains (g, d_out, d_in) are uniform across the warp and both local_h planes,
+    // so only 3 warp reductions are needed instead of 5.
+    const float s_dot = sum_warp(wi * dot_sum);
+    const float s_dzo = sum_warp(wi * fmaf(rate_o, phase0 + phase1, dzo_raw));
+    const float s_dzi = sum_warp(fmaf(wi * rate_i, phase0 - phase1, dwi * dot_sum));
+
     if (lane == 0) {
+        const float a = params[atom * 5];
+        const float4 v3 = __ldg(src + 3);
+        const float go = b ? v3.y : v3.x;
+        const float dgo = b ? -v3.x : v3.y;
+        const float gi = c ? v3.w : v3.z;
+        const float dgi = c ? -v3.z : v3.w;
+        const float g = go * gi;
+        const float ag = a * g;
         float* dp = grad_params + atom * 5;
         if (bc == 0) {
-            dp[0] = g0;
-            dp[1] = a * g1;
-            dp[2] = a * g2;
-            dp[3] = a * g3;
-            dp[4] = a * g4;
+            dp[0] = g * s_dot;
+            dp[1] = ag * s_dzo;
+            dp[2] = (a * dgo * gi) * s_dot;
+            dp[3] = ag * s_dzi;
+            dp[4] = (a * go * dgi) * s_dot;
         } else {
-            dp[0] += g0;
-            dp[1] += a * g1;
-            dp[2] += a * g2;
-            dp[3] += a * g3;
-            dp[4] += a * g4;
+            dp[0] += g * s_dot;
+            dp[1] += ag * s_dzo;
+            dp[2] += (a * dgo * gi) * s_dot;
+            dp[3] += ag * s_dzi;
+            dp[4] += (a * go * dgi) * s_dot;
         }
     }
 }

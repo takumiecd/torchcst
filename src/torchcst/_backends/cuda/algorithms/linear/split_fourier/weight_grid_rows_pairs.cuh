@@ -95,7 +95,8 @@ __global__ void __launch_bounds__(C::Threads)
         int ni,
         int rows,
         bool cropped,
-        int bc_offset) {
+        int bc_offset,
+        bool packed_is_quad) {
     extern __shared__ float2 sm[];
     const int ko = blockIdx.x;
     const int bc = bc_offset >= 0 ? bc_offset : static_cast<int>(blockIdx.y);
@@ -153,12 +154,13 @@ __global__ void __launch_bounds__(C::Threads)
     }
     __syncthreads();
 
-    const int o = b * (no / 4) + ko;
-    const int i_off = c * (ni / 4);
+    const int o = packed_is_quad ? ko : (b * (no / 4) + ko);
+    const int i_off = packed_is_quad ? 0 : (c * (ni / 4));
+    const int row_stride = packed_is_quad ? (ni / 2) : ni;
     const float so = scales[ko];
     const float* si = scales + no / 4;
-    OutT* cos_row = packed + static_cast<int64_t>(2 * o) * ni;
-    OutT* sin_row = packed + static_cast<int64_t>(2 * o + 1) * ni;
+    OutT* cos_row = packed + static_cast<int64_t>(2 * o) * row_stride;
+    OutT* sin_row = packed + static_cast<int64_t>(2 * o + 1) * row_stride;
     for (int k = threadIdx.x; k < C::Out; k += C::Threads) {
         const Z plus = sm[k];
         const Z minus_c = sm[C::PlaneSize + k];
@@ -278,7 +280,8 @@ inline void launch_fwd_with_roots(
     int rows,
     bool cropped,
     int bc_offset,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    bool packed_is_quad = false) {
     using C = RowPair<R, B, false>;
     constexpr int bytes = sizeof(Z) * C::TotalSmem;
     static_assert(bytes <= 50 * 1024);
@@ -303,7 +306,8 @@ inline void launch_fwd_with_roots(
         ni,
         rows,
         cropped,
-        bc_offset);
+        bc_offset,
+        packed_is_quad);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -409,15 +413,16 @@ inline void dispatch_fwd_pair(
     int rows,
     bool cropped,
     int bc,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    bool packed_is_quad = false) {
     switch (ni) {
-        case 512:  launch_fwd_with_roots<3, 8, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream); break;
-        case 1024: launch_fwd_with_roots<6, 8, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream); break;
-        case 1536: launch_fwd_with_roots<9, 8, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream); break;
-        case 2048: launch_fwd_with_roots<12, 8, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream); break;
-        case 4096: launch_fwd_with_roots<6, 16, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream); break;
-        case 6144: launch_fwd_with_roots<9, 16, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream); break;
-        case 8192: launch_fwd_with_roots<12, 16, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream); break;
+        case 512:  launch_fwd_with_roots<3, 8, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 1024: launch_fwd_with_roots<6, 8, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 1536: launch_fwd_with_roots<9, 8, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 2048: launch_fwd_with_roots<12, 8, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 4096: launch_fwd_with_roots<6, 16, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 6144: launch_fwd_with_roots<9, 16, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 8192: launch_fwd_with_roots<12, 16, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
         default: TORCH_INTERNAL_ASSERT(false, "unsupported fused row width");
     }
 }

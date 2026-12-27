@@ -20,6 +20,22 @@ __device__ __forceinline__ int cell(float center, Axis axis) {
     return u >= 0.0 && u < axis.extent ? static_cast<int>(u) : 0;
 }
 
+static __global__ void histogram_from_prep(
+    const atom_detail::AtomPrep* __restrict__ prep, int atoms, int extent_o, int extent_i,
+    int bits, int ncols, int* __restrict__ counts, float* __restrict__ scratch
+) {
+    const int id = blockIdx.x * kMapThreads + threadIdx.x;
+    if (id >= atoms) return;
+    const int bo = prep[id].base_o;
+    const int bi = prep[id].base_i;
+    const int row = (bo >= 0 && bo < extent_o ? bo : 0) >> bits;
+    const int col = (bi >= 0 && bi < extent_i ? bi : 0) >> bits;
+    const int key = row * ncols + col;
+    const int rank = atomicAdd(counts + key, 1);
+    scratch[id] = __int_as_float(key);
+    scratch[atoms + id] = __int_as_float(rank);
+}
+
 static __global__ void histogram(const float* __restrict__ p, int atoms, Axis ao, Axis ai,
                                  int bits, int ncols,
                                  int* __restrict__ counts, float* __restrict__ scratch) {
@@ -144,15 +160,22 @@ struct GatherOrderState {
 };
 
 template <bool Compact>
-inline GatherOrderState prepare_gather_order(
-    const at::Tensor& p, at::Tensor& grad_p, int no, int ni, cudaStream_t stream
+inline GatherOrderState prepare_gather_order_with_prep(
+    const at::Tensor& p, const at::Tensor* shared_prep, at::Tensor& grad_p,
+    int no, int ni, cudaStream_t stream
 ) {
     GatherOrderState st;
     st.ao = atom_detail::axis<Compact>(no);
     st.ai = atom_detail::axis<Compact>(ni);
     if constexpr (Compact) {
-        st.prep = atom_detail::make_atom_prep(p, st.ao, st.ai, stream);
-        st.prep_ptr = reinterpret_cast<const atom_detail::AtomPrep*>(st.prep.data_ptr<float>());
+        if (shared_prep) {
+            st.prep_ptr =
+                reinterpret_cast<const atom_detail::AtomPrep*>(shared_prep->data_ptr<float>());
+        } else {
+            st.prep = atom_detail::make_atom_prep(p, st.ao, st.ai, stream);
+            st.prep_ptr =
+                reinterpret_cast<const atom_detail::AtomPrep*>(st.prep.data_ptr<float>());
+        }
     }
     constexpr int64_t min_cells = (80LL << 20) / (8 * sizeof(float2));
     const int64_t cells = static_cast<int64_t>(st.ao.extent) * st.ai.extent;
@@ -175,8 +198,13 @@ inline GatherOrderState prepare_gather_order(
     int* order = counts + n;
     float* dp = grad_p.data_ptr<float>();
     C10_CUDA_CHECK(cudaMemsetAsync(counts, 0, n * sizeof(int), stream));
-    histogram<<<blocks, kMapThreads, 0, stream>>>(
-        p.data_ptr<float>(), atoms, st.ao, st.ai, bits, cols, counts, dp);
+    if constexpr (Compact) {
+        histogram_from_prep<<<blocks, kMapThreads, 0, stream>>>(
+            st.prep_ptr, atoms, st.ao.extent, st.ai.extent, bits, cols, counts, dp);
+    } else {
+        histogram<<<blocks, kMapThreads, 0, stream>>>(
+            p.data_ptr<float>(), atoms, st.ao, st.ai, bits, cols, counts, dp);
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     prefix<kScanThreads><<<1, kScanThreads, 0, stream>>>(counts, n);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -184,6 +212,13 @@ inline GatherOrderState prepare_gather_order(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     st.order = order;
     return st;
+}
+
+template <bool Compact>
+inline GatherOrderState prepare_gather_order(
+    const at::Tensor& p, at::Tensor& grad_p, int no, int ni, cudaStream_t stream
+) {
+    return prepare_gather_order_with_prep<Compact>(p, nullptr, grad_p, no, ni, stream);
 }
 
 template <bool Compact>

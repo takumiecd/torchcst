@@ -43,13 +43,19 @@ from torchcst._backends.cuda.algorithms.linear.split_fourier import (
     SPLIT_FOURIER_CUDA_NUFFT_FP32,
     SPLIT_FOURIER_CUDA_NUFFT_TF32,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_BF16,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_BF16,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_FP32,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_BF16,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_FP32,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_TF32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_TF32,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_FP32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_BF16,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_FP32,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_BF16,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_FP32,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_TF32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_TF32,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_BF16,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_FP32,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_TF32,
@@ -495,23 +501,29 @@ def test_nufft_weight_plan_contract(plan, precision, retain):
 
 
 @pytest.mark.parametrize(
-    "plan,mode,precision",
+    "plan,mode,precision,retain",
     [
-        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_FP32, "nufft_weight_compact", "fp32_exact"),
-        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_TF32, "nufft_weight_compact", "tf32"),
-        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_BF16, "nufft_weight_compact", "bf16"),
-        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_FP32, "nufft_weight_packed", "fp32_exact"),
-        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_TF32, "nufft_weight_packed", "tf32"),
-        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_BF16, "nufft_weight_packed", "bf16"),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_FP32, "nufft_weight_compact", "fp32_exact", False),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_TF32, "nufft_weight_compact", "tf32", False),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_BF16, "nufft_weight_compact", "bf16", False),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_FP32, "nufft_weight_packed", "fp32_exact", False),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_TF32, "nufft_weight_packed", "tf32", False),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_BF16, "nufft_weight_packed", "bf16", False),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_FP32, "nufft_weight_compact", "fp32_exact", True),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_TF32, "nufft_weight_compact", "tf32", True),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_BF16, "nufft_weight_compact", "bf16", True),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_FP32, "nufft_weight_packed", "fp32_exact", True),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_TF32, "nufft_weight_packed", "tf32", True),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_BF16, "nufft_weight_packed", "bf16", True),
     ],
 )
-def test_reduced_grid_plan_contract(plan, mode, precision):
+def test_reduced_grid_plan_contract(plan, mode, precision, retain):
     assert plan.recipe == SplitFourierNufftRecipe(
-        mode=mode, precision=precision, retain_weight=True
+        mode=mode, precision=precision, retain_weight=retain
     )
     assert REGISTRY.loads_plan(REGISTRY.dumps_plan(plan)) == plan
     selector = split_fourier_cuda_selector(
-        mode=mode, precision=precision, retain_weight=True
+        mode=mode, precision=precision, retain_weight=retain
     )
     ctx = _context(512, 576, batch=1)
     assert selector.select(_context(448, 512)).plan.algorithm_id == "torch_factored"
@@ -545,13 +557,14 @@ def test_reduced_grid_rejects_invalid_recipes(mode):
     plan = ExecutionPlan(
         "cuda_split_fourier_nufft", "v1", SplitFourierNufftRecipe(mode=mode)
     )
-    with pytest.raises(ValueError, match="retain_weight=True"):
-        REGISTRY.dumps_plan(plan)
-    with pytest.raises(ValueError, match="retain_weight=True"):
-        split_fourier_cuda_selector(mode=mode)
-    invalid = replace(plan.recipe, precision="fp16", retain_weight=True)
+    assert REGISTRY.loads_plan(REGISTRY.dumps_plan(plan)) == plan
+    assert split_fourier_cuda_selector(mode=mode).select(_context(512, 512)).plan == plan
+    invalid = replace(plan.recipe, precision="fp16")
     with pytest.raises(ValueError, match="precision"):
         REGISTRY.validate_plan(replace(plan, recipe=invalid))
+    bad_retain = replace(plan.recipe, retain_weight=1)
+    with pytest.raises(ValueError, match="retain_weight"):
+        REGISTRY.validate_plan(replace(plan, recipe=bad_retain))
 
 
 def test_plan_json_roundtrip(tmp_path):
