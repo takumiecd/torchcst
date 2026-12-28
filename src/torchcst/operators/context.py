@@ -39,10 +39,10 @@ class LinearContext:
             raise TypeError("shape and strides must be immutable tuples")
         if not isinstance(self.dtype, torch.dtype):
             raise TypeError("dtype must be a torch.dtype")
-        if self.parameter_dtype is None:
-            object.__setattr__(self, "parameter_dtype", self.dtype)
-        elif not isinstance(self.parameter_dtype, torch.dtype):
-            raise TypeError("parameter_dtype must be a torch.dtype")
+        if self.parameter_dtype is not None and not isinstance(
+            self.parameter_dtype, torch.dtype
+        ):
+            raise TypeError("parameter_dtype must be a torch.dtype or None")
         if (
             not isinstance(self.device, DeviceInfo)
             or not isinstance(self.required_grads, RequiredGrads)
@@ -74,6 +74,11 @@ class LinearContext:
     @property
     def operation_id(self):
         return self.operator.operation_id
+
+    @property
+    def resolved_parameter_dtype(self) -> torch.dtype:
+        """Parameter dtype, defaulting to activation dtype when unspecified."""
+        return self.dtype if self.parameter_dtype is None else self.parameter_dtype
 
     @property
     def m(self):
@@ -132,7 +137,11 @@ def context_from_metadata(
         if cuda
         else PrecisionPolicy(),
         workspace_limit_bytes=workspace_limit_bytes,
-        parameter_dtype=dtype if parameter_dtype is None else parameter_dtype,
+        parameter_dtype=(
+            None
+            if parameter_dtype is None or parameter_dtype == dtype
+            else parameter_dtype
+        ),
     )
 
 

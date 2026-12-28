@@ -38,7 +38,7 @@ class NormalizedRadialAlgorithm(Algorithm[DefaultRecipe]):
         if (
             context.device.type != "cpu"
             or context.dtype not in (torch.float32, torch.float64)
-            or context.parameter_dtype != context.dtype
+            or context.resolved_parameter_dtype != context.dtype
         ):
             return SupportResult(
                 ("normalized Torch reference requires matching CPU float32/float64 dtypes",)

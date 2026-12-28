@@ -540,16 +540,17 @@ def test_reduced_grid_plan_contract(plan, mode, precision, retain):
         _context(512, 512, batch=0),
         _context(512, 512, batch=2**31),
         _context(512, 512, atoms=2**31),
-        replace(ctx, dtype=torch.float16),
-        replace(ctx, dtype=torch.float64),
+        replace(ctx, dtype=torch.bfloat16),
+        replace(ctx, dtype=torch.float16, parameter_dtype=torch.float32),
+        replace(ctx, dtype=torch.float64, parameter_dtype=torch.float32),
         replace(ctx, parameter_dtype=torch.bfloat16),
         replace(ctx, deterministic=True),
         replace(ctx, workspace_limit_bytes=1 << 40),
     ):
         assert not alg.supports(unsupported, plan.recipe).supported
-    assert alg.supports(replace(ctx, dtype=torch.bfloat16), plan.recipe).supported is (
-        precision == "bf16"
-    )
+    assert alg.supports(
+        replace(ctx, dtype=torch.bfloat16, parameter_dtype=torch.float32), plan.recipe
+    ).supported is (precision == "bf16")
     for autocast, tf32 in ((False, True), (True, False), (True, True)):
         policy = PrecisionPolicy(autocast=autocast, allow_tf32=tf32)
         expected = precision == "bf16" or (precision == "tf32" and not autocast)

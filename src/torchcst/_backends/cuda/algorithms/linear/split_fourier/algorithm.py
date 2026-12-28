@@ -136,7 +136,7 @@ def _common_supports(context, recipe) -> tuple[list[str], tuple[int, int] | None
         reasons.append(
             "split_fourier CUDA requires compute capability >= (8, 0) (Ampere or newer)"
         )
-    if context.parameter_dtype != torch.float32:
+    if context.resolved_parameter_dtype != torch.float32:
         reasons.append("split_fourier CUDA requires float32 atom parameters")
     if context.execution_mode not in ("eager", "cuda_graph"):
         reasons.append("split_fourier CUDA requires eager or cuda_graph execution")

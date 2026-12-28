@@ -23,7 +23,7 @@ def _supports(context, recipe):
         reasons.append("normalized Strip requires parameters [atoms, 5]")
     if context.device.type != "cuda":
         reasons.append("normalized Strip GPU algorithms require CUDA")
-    if str(context.dtype) != "torch.float32" or str(context.parameter_dtype) != "torch.float32":
+    if str(context.dtype) != "torch.float32" or str(context.resolved_parameter_dtype) != "torch.float32":
         reasons.append("normalized Strip CUDA requires float32")
     if context.deterministic:
         reasons.append(
@@ -59,7 +59,7 @@ class _NormalizedAlgorithm(Algorithm[RecipeT]):
         return (
             context.device.type == "cuda"
             and str(context.dtype) == "torch.float32"
-            and str(context.parameter_dtype) == "torch.float32"
+            and str(context.resolved_parameter_dtype) == "torch.float32"
             and not routing_reasons(op)
         )
 

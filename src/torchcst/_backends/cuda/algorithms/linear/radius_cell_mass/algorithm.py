@@ -338,7 +338,7 @@ class RadiusCellMassAlgorithm(Algorithm[RadiusCellMassRecipe]):
         if context.device.type != "cuda":
             reasons.append("requires a CUDA device")
         if context.dtype not in (torch.float32, torch.float64) or (
-            context.parameter_dtype != context.dtype
+            context.resolved_parameter_dtype != context.dtype
         ):
             reasons.append("requires matching float32 or float64 input and parameter dtypes")
         if context.atom_count > MAX_ATOMS or context.parameter_dim != 4:
