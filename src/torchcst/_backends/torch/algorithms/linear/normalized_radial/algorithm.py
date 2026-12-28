@@ -35,12 +35,13 @@ class NormalizedRadialAlgorithm(Algorithm[DefaultRecipe]):
             geometry(context.operator)
         except (TypeError, ValueError) as error:
             return SupportResult((str(error),))
-        if context.device.type != "cpu" or context.dtype not in (
-            torch.float32,
-            torch.float64,
+        if (
+            context.device.type != "cpu"
+            or context.dtype not in (torch.float32, torch.float64)
+            or context.parameter_dtype != context.dtype
         ):
             return SupportResult(
-                ("normalized Torch reference requires CPU float32/float64",)
+                ("normalized Torch reference requires matching CPU float32/float64 dtypes",)
             )
         return SupportResult()
 

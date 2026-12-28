@@ -32,6 +32,8 @@ class FactoredAlgorithm(Algorithm[DefaultRecipe]):
     def supports(self, context, recipe):
         if not isinstance(context, LinearContext):
             return SupportResult(("requires a LinearContext",))
+        if context.parameter_dtype != context.dtype:
+            return SupportResult(("requires matching input and parameter dtypes",))
         op = context.operator
         kernel = op.kernel
         while kernel.composition == "amplitude":

@@ -30,6 +30,7 @@ class LinearContext:
     deterministic: bool = False
     precision: PrecisionPolicy = field(default_factory=PrecisionPolicy)
     workspace_limit_bytes: int | None = None
+    parameter_dtype: torch.dtype | None = None
 
     def __post_init__(self):
         if not isinstance(self.operator, operators.OperatorSpec):
@@ -38,6 +39,10 @@ class LinearContext:
             raise TypeError("shape and strides must be immutable tuples")
         if not isinstance(self.dtype, torch.dtype):
             raise TypeError("dtype must be a torch.dtype")
+        if self.parameter_dtype is None:
+            object.__setattr__(self, "parameter_dtype", self.dtype)
+        elif not isinstance(self.parameter_dtype, torch.dtype):
+            raise TypeError("parameter_dtype must be a torch.dtype")
         if (
             not isinstance(self.device, DeviceInfo)
             or not isinstance(self.required_grads, RequiredGrads)
@@ -83,6 +88,15 @@ def _cuda_device(index):
     )
 
 
+def compatible_linear_dtypes(
+    input_dtype: torch.dtype, parameter_dtype: torch.dtype
+) -> bool:
+    """Allow matching dtypes, or native bfloat16 activations with float32 parameters."""
+    return input_dtype == parameter_dtype or (
+        input_dtype == torch.bfloat16 and parameter_dtype == torch.float32
+    )
+
+
 def context_from_metadata(
     operator,
     *,
@@ -94,6 +108,7 @@ def context_from_metadata(
     device,
     required_grads=None,
     workspace_limit_bytes=None,
+    parameter_dtype=None,
 ):
     cuda = device.type == "cuda"
     info = _cuda_device(device.index) if cuda else DeviceInfo(device.type, device.index)
@@ -117,6 +132,7 @@ def context_from_metadata(
         if cuda
         else PrecisionPolicy(),
         workspace_limit_bytes=workspace_limit_bytes,
+        parameter_dtype=dtype if parameter_dtype is None else parameter_dtype,
     )
 
 
@@ -129,8 +145,12 @@ def context_from_tensors(
     skips Context construction/metadata validation, never input validation or
     the declaration guard. Only metadata is retained, not invocation tensors.
     """
-    if x.device != parameters.device or x.dtype != parameters.dtype:
-        raise ValueError("input and parameters must have the same device and dtype")
+    if x.device != parameters.device or not compatible_linear_dtypes(
+        x.dtype, parameters.dtype
+    ):
+        raise ValueError(
+            "input and parameters must have the same device and compatible dtypes"
+        )
     if parameters.ndim != 2 or parameters.shape[1] <= 0:
         raise ValueError("parameters must have shape [atoms, D] with D > 0")
     namespace = None if cache_owner is None else cache_owner.__dict__
@@ -151,6 +171,7 @@ def context_from_tensors(
             tuple(x.shape),
             tuple(x.stride()),
             x.dtype,
+            parameters.dtype,
             x.device,
             tuple(parameters.shape),
             torch.is_grad_enabled() and x.requires_grad,
@@ -171,6 +192,7 @@ def context_from_tensors(
         input_shape=tuple(x.shape),
         input_strides=tuple(x.stride()),
         dtype=x.dtype,
+        parameter_dtype=parameters.dtype,
         atom_count=len(parameters),
         parameter_dim=parameters.shape[1],
         device=x.device,

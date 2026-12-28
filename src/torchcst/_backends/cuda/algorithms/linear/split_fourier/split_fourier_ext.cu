@@ -851,7 +851,8 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> spectral_weight
 }
 
 // Grid synthesis and its adjoint operate in FP32. Precision selects GEMM
-// operands independently of the FP32 activation and parameter interfaces.
+// operands independently of the FP32 parameter interface; BF16 mode also
+// accepts native BF16 activations (x -> y, dy -> dx) with FP32 parameters.
 template <bool Compact>
 inline PrecisionMode check_nufft_weight(
     const at::Tensor& x, const at::Tensor& p, int no, int ni, int prec_mode) {
@@ -864,10 +865,13 @@ inline PrecisionMode check_nufft_weight(
     }
     check_params(p);
     check_input_matrix(x, p, ni, "x");
-    TORCH_CHECK(x.scalar_type() == at::kFloat, "nufft_weight requires float32 inputs");
+    const auto prec = parse_precision(prec_mode);
+    TORCH_CHECK(
+        x.scalar_type() == at::kFloat ||
+            (prec == PrecisionMode::BF16 && x.scalar_type() == at::kBFloat16),
+        "nufft_weight requires float32 inputs (or bfloat16 inputs in BF16 mode)");
     TORCH_CHECK(p.size(0) <= 2147483647 && x.size(0) <= 2147483647,
                 "nufft_weight requires Atom and batch counts that fit int32");
-    const auto prec = parse_precision(prec_mode);
     TORCH_CHECK(prec == PrecisionMode::FP32_EXACT || current_sm_arch(p.device().index()) >= 800,
                 "nufft_weight TF32 and BF16 require compute capability >= 8.0");
     return prec;
@@ -890,7 +894,7 @@ std::tuple<at::Tensor, std::optional<at::Tensor>> nufft_weight_linear_fwd(
     c10::cuda::CUDAGuard device_guard(p.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     auto w = weight_grid::synthesize_weight<Compact>(p, no, ni, stream, nufft_weight_dtype(prec));
-    auto y = guarded_mm(x, w.t(), prec, at::kFloat);
+    auto y = guarded_mm(x, w.t(), prec, x.scalar_type());
     std::optional<at::Tensor> saved;
     if (return_weight) saved = std::move(w);
     return std::make_tuple(std::move(y), std::move(saved));
@@ -931,9 +935,10 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_weight_li
                             : weight_grid::synthesize_weight<Compact>(p, no, ni, stream, weight_dtype);
         if (compute_dp && prec == PrecisionMode::BF16) {
             // Cast dY once for both products, after any weight reconstruction.
+            // Zero-copy no-op when dy and x are already native bfloat16.
             std::tie(dy_gemm, x_gemm) = fast_dual_f32_to_bf16(dy, x);
         }
-        dx = guarded_mm(dy_gemm, w, prec, at::kFloat);
+        dx = guarded_mm(dy_gemm, w, prec, x.scalar_type());
     }
     if (compute_dp) {
         auto dw = guarded_mm(dy_gemm.t(), x_gemm, prec, at::kFloat);
@@ -967,7 +972,7 @@ std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>> nufft_packed_fwd(
         auto x_hat = at::empty(x.sizes(), x.options().dtype(dtype));
         spatial_to_spectral(x, x_hat, stream);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
-        auto y = guarded_mm(x_hat, w_hat.t(), prec, at::kFloat);
+        auto y = guarded_mm(x_hat, w_hat.t(), prec, x.scalar_type());
         if (!return_weight) w_hat.reset();
         spectral_to_spatial(y, y, stream);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1116,7 +1121,7 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_packed_bw
                     mid_pair.reset();
                     shared_prep.reset();
                 }
-                dx_buf = guarded_mm(dy_hat, w_tmp, prec, at::kFloat);
+                dx_buf = guarded_mm(dy_hat, w_tmp, prec, dy.scalar_type());
                 w_tmp.reset();
                 if (!need_dp) dy_hat.reset();
             } else {
@@ -1150,7 +1155,7 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_packed_bw
         } else {
             auto w_tmp = weight_grid::synthesize_weight<true>(
                 p, no, ni, stream, dtype, /*spectral=*/true);
-            dx = guarded_mm(dy_hat, w_tmp, prec, at::kFloat);
+            dx = guarded_mm(dy_hat, w_tmp, prec, dy.scalar_type());
             w_tmp.reset();
             if (!need_dp) dy_hat.reset();
             spectral_to_spatial(*dx, *dx, stream);
@@ -1189,11 +1194,11 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_packed_bw
 
     if (need_dx) {
         if (w_hat) {
-            dx = guarded_mm(dy_hat, *w_hat, prec, at::kFloat);
+            dx = guarded_mm(dy_hat, *w_hat, prec, dy.scalar_type());
         } else {
             auto w_tmp = weight_grid::synthesize_weight<true>(
                 p, no, ni, stream, dtype, /*spectral=*/true);
-            dx = guarded_mm(dy_hat, w_tmp, prec, at::kFloat);
+            dx = guarded_mm(dy_hat, w_tmp, prec, dy.scalar_type());
             w_tmp.reset();
         }
         if (!need_dp) dy_hat.reset();

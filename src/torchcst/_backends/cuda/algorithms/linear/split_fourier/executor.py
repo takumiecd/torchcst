@@ -243,6 +243,7 @@ class _SplitFourierPackedGridFn(torch.autograd.Function):
             w_hat if return_weight else None,
         )
         ctx.shape = (no, ni, prec_enum)
+        ctx.x_dtype = x.dtype
         return y
 
     @staticmethod
@@ -250,8 +251,11 @@ class _SplitFourierPackedGridFn(torch.autograd.Function):
     def backward(ctx, dy):
         p, x_hat, w_hat = ctx.saved_tensors
         compute_dx = bool(ctx.needs_input_grad[0])
+        dy_c = dy.contiguous()
+        if dy_c.dtype != ctx.x_dtype:
+            dy_c = dy_c.to(ctx.x_dtype)
         dx, dp = get_extension(p.device)._nufft_packed_bwd(
-            dy.contiguous().float(), p, *ctx.shape, x_hat, w_hat, compute_dx
+            dy_c, p, *ctx.shape, x_hat, w_hat, compute_dx
         )
         return dx, dp, None, None, None, None
 

@@ -540,11 +540,16 @@ def test_reduced_grid_plan_contract(plan, mode, precision, retain):
         _context(512, 512, batch=0),
         _context(512, 512, batch=2**31),
         _context(512, 512, atoms=2**31),
-        replace(ctx, dtype=torch.bfloat16),
+        replace(ctx, dtype=torch.float16),
+        replace(ctx, dtype=torch.float64),
+        replace(ctx, parameter_dtype=torch.bfloat16),
         replace(ctx, deterministic=True),
         replace(ctx, workspace_limit_bytes=1 << 40),
     ):
         assert not alg.supports(unsupported, plan.recipe).supported
+    assert alg.supports(replace(ctx, dtype=torch.bfloat16), plan.recipe).supported is (
+        precision == "bf16"
+    )
     for autocast, tf32 in ((False, True), (True, False), (True, True)):
         policy = PrecisionPolicy(autocast=autocast, allow_tf32=tf32)
         expected = precision == "bf16" or (precision == "tf32" and not autocast)
@@ -834,6 +839,102 @@ def test_supports_precision_autocast_and_tf32_matrix():
         for name, pol in policies.items():
             res = alg.supports(_context(precision=pol), plan.recipe)
             assert res.supported is expected[name], (plan, name, res.reasons)
+
+
+def test_supports_native_bf16_activation_io_contract():
+    from torchcst._backends.cuda.algorithms.linear.split_fourier import (
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_FP32,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_FP32,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_FP32,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_TF32,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_BF16,
+    )
+    from torchcst._backends.torch.algorithms.linear.plans import (
+        TORCH_FACTORED_LINEAR,
+        TORCH_MATERIALIZED_LINEAR,
+    )
+    from torchcst.operators.context import context_from_tensors
+    from torchcst.operators.execution import LinearBinding, LinearInputs, validate_linear_inputs
+
+    bf16_ctx = _context(
+        no=512,
+        ni=512,
+        dtype=torch.bfloat16,
+        parameter_dtype=torch.float32,
+        precision=PrecisionPolicy(autocast=False, allow_tf32=False),
+    )
+    bf16_ac_ctx = _context(
+        no=512,
+        ni=512,
+        dtype=torch.bfloat16,
+        parameter_dtype=torch.float32,
+        precision=PrecisionPolicy(autocast=True, allow_tf32=True),
+    )
+    bad_param_ctx = _context(
+        no=512, ni=512, dtype=torch.bfloat16, parameter_dtype=torch.bfloat16
+    )
+    bad_fp16_ctx = _context(
+        no=512, ni=512, dtype=torch.float16, parameter_dtype=torch.float32
+    )
+
+    for plan in (
+        SPLIT_FOURIER_CUDA_AUTO_BF16,
+        SPLIT_FOURIER_CUDA_SPECTRAL_WEIGHT_BF16,
+        SPLIT_FOURIER_CUDA_SPATIAL_DIRECT_BF16,
+        SPLIT_FOURIER_CUDA_MATRIX_FREE_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_BF16,
+    ):
+        alg = REGISTRY.get(plan.algorithm_id, revision=plan.algorithm_revision)
+        assert alg.supports(bf16_ctx, plan.recipe).supported, plan
+        assert alg.supports(bf16_ac_ctx, plan.recipe).supported, plan
+        assert not alg.supports(bad_param_ctx, plan.recipe).supported, plan
+        assert not alg.supports(bad_fp16_ctx, plan.recipe).supported, plan
+
+    for plan in (
+        SPLIT_FOURIER_CUDA_AUTO_FP32,
+        SPLIT_FOURIER_CUDA_SPECTRAL_WEIGHT_TF32,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_FP32,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_FP32,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_FP32,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_TF32,
+        TORCH_FACTORED_LINEAR,
+        TORCH_MATERIALIZED_LINEAR,
+    ):
+        alg = REGISTRY.get(plan.algorithm_id, revision=plan.algorithm_revision)
+        assert not alg.supports(bf16_ctx, plan.recipe).supported, plan
+
+    # Tensor validation & context construction accept (bf16 x, fp32 p) and reject
+    # unsupported dtype pairs cleanly.
+    op = _operator(16, 16)
+    p = torch.zeros(4, 5, dtype=torch.float32)
+    binding = LinearBinding(op, p)
+    x_bf16 = torch.zeros(2, 16, dtype=torch.bfloat16)
+    validate_linear_inputs(binding, LinearInputs(x_bf16))
+    ctx = context_from_tensors(op, x_bf16, p)
+    assert ctx.dtype == torch.bfloat16 and ctx.parameter_dtype == torch.float32
+    for bad_x in (
+        torch.zeros(2, 16, dtype=torch.float64),
+        torch.zeros(2, 16, dtype=torch.float16),
+    ):
+        with pytest.raises(ValueError, match="dtype"):
+            validate_linear_inputs(binding, LinearInputs(bad_x))
+        with pytest.raises(ValueError, match="dtype"):
+            context_from_tensors(op, bad_x, p)
+    with pytest.raises(ValueError, match="dtype"):
+        context_from_tensors(
+            op, torch.zeros(2, 16, dtype=torch.float32), p.bfloat16()
+        )
 
 
 def test_workspace_bounds_and_auto_routing():

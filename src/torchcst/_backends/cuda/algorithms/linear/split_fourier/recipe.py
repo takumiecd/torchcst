@@ -33,13 +33,14 @@ class SplitFourierCudaRecipe:
 class SplitFourierNufftRecipe:
     """Validated launch settings for approximate NUFFT Split Fourier CUDA execution.
 
-    For 2-D weight synthesis, precision selects the GEMMs. Inputs, outputs,
-    parameter gradients and grid transforms remain FP32. The reduced-grid
-    modes multiply in the spatial (nufft_weight_compact) or spectral
-    (nufft_weight_packed) basis and support both retained weights
-    (retain_weight=True) and zero-retained-weight recomputation
-    (retain_weight=False). In nufft_weight, BF16 rounds the spatial weight
-    on its final write and retains that tensor when requested.
+    For 2-D weight synthesis, precision selects the GEMMs. Atom parameters,
+    parameter gradients, and grid transforms remain FP32; precision='bf16'
+    accepts both FP32 and native BF16 activations (returning Y and dX in the
+    input activation dtype). The reduced-grid modes multiply in the spatial
+    (nufft_weight_compact) or spectral (nufft_weight_packed) basis and support
+    both retained weights (retain_weight=True) and zero-retained-weight
+    recomputation (retain_weight=False). In nufft_weight, BF16 rounds the
+    spatial weight on its final write and retains that tensor when requested.
     """
 
     mode: str = "nufft"  # Per input row by default. Weight synthesis is opt-in.

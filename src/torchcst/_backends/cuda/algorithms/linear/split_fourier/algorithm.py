@@ -136,8 +136,8 @@ def _common_supports(context, recipe) -> tuple[list[str], tuple[int, int] | None
         reasons.append(
             "split_fourier CUDA requires compute capability >= (8, 0) (Ampere or newer)"
         )
-    if context.dtype != torch.float32:
-        reasons.append("split_fourier CUDA requires float32 inputs and parameters")
+    if context.parameter_dtype != torch.float32:
+        reasons.append("split_fourier CUDA requires float32 atom parameters")
     if context.execution_mode not in ("eager", "cuda_graph"):
         reasons.append("split_fourier CUDA requires eager or cuda_graph execution")
     if context.deterministic:
@@ -150,14 +150,22 @@ def _common_supports(context, recipe) -> tuple[list[str], tuple[int, int] | None
         reasons.append("empty inputs/atoms use the module's zero-operator path")
 
     if recipe.precision == "fp32_exact":
+        if context.dtype != torch.float32:
+            reasons.append("split_fourier fp32_exact requires float32 input")
         if context.precision.autocast:
             reasons.append("split_fourier fp32_exact does not support autocast")
         if context.precision.allow_tf32:
             reasons.append("split_fourier fp32_exact requires TF32 to be disabled")
     elif recipe.precision == "tf32":
+        if context.dtype != torch.float32:
+            reasons.append("split_fourier tf32 requires float32 input")
         if context.precision.autocast:
             reasons.append("split_fourier tf32 does not support autocast")
-    # precision == "bf16" explicitly supports both autocast=True and autocast=False.
+    else:
+        # precision == "bf16" explicitly supports both float32 and native bfloat16
+        # inputs (with float32 atom parameters), with autocast=True or autocast=False.
+        if context.dtype not in (torch.float32, torch.bfloat16):
+            reasons.append("split_fourier bf16 requires float32 or bfloat16 input")
 
     return reasons, (no, ni)
 

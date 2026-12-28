@@ -612,8 +612,11 @@ def test_extension_rejects_mismatched_grid_precision(cuda_ampere):
     x = torch.zeros(8, 64, device="cuda")
     dy = torch.zeros(8, 16, device="cuda")
     p = torch.zeros(1, 5, device="cuda")
-    with pytest.raises(RuntimeError, match="float32"):
-        ext.nufft_weight_linear_fwd(x.bfloat16(), p, 16, 64, 2, True)
+    for mode in (0, 1):
+        with pytest.raises(RuntimeError, match="float32"):
+            ext.nufft_weight_linear_fwd(x.bfloat16(), p, 16, 64, mode, True)
+    y_bf16, _ = ext.nufft_weight_linear_fwd(x.bfloat16(), p, 16, 64, 2, False)
+    assert y_bf16.dtype == torch.bfloat16 and y_bf16.shape == (8, 16)
     with pytest.raises(RuntimeError, match="dtype"):
         ext.nufft_weight_linear_bwd(x, dy.bfloat16(), p, 16, 64, True, True, 2)
     for mode, wrong in ((0, torch.bfloat16), (1, torch.bfloat16), (2, torch.float32)):

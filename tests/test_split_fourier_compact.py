@@ -287,3 +287,129 @@ def test_streaming_hot_tile_and_ordered_gather(plan):
     _check(x.grad, dx64, tol)
     assert p.grad.shape == p.shape and p.grad.dtype == torch.float32
     _check_dp(p.grad, dp64, grad_tol)
+
+
+@pytest.mark.parametrize(
+    "plan,no,ni,req_x,req_p",
+    [
+        pytest.param(COMPACT[2], 512, 2048, True, True, id="compact-retain-bf16io"),
+        pytest.param(COMPACT_NO_RETAIN[2], 2048, 512, True, True, id="compact-noretain-bf16io"),
+        pytest.param(PACKED[2], 512, 2048, True, True, id="packed-retain-bf16io"),
+        pytest.param(PACKED_NO_RETAIN[2], 2048, 512, True, True, id="packed-noretain-bf16io"),
+        pytest.param(PACKED[2], 2048, 8192, True, True, marks=pytest.mark.slow, id="packed-retain-2048x8192-bf16io"),
+        pytest.param(PACKED_NO_RETAIN[2], 8192, 2048, True, True, marks=pytest.mark.slow, id="packed-noretain-8192x2048-bf16io"),
+        pytest.param(PACKED_NO_RETAIN[2], 2048, 2048, True, True, marks=pytest.mark.slow, id="packed-noretain-2048x2048-bf16io"),
+        pytest.param(PACKED_NO_RETAIN[2], 512, 2048, True, False, id="packed-noretain-dx-bf16io"),
+        pytest.param(PACKED_NO_RETAIN[2], 512, 2048, False, True, id="packed-noretain-dp-bf16io"),
+    ],
+)
+def test_native_bf16_activation_io_oracle_and_saved_state(plan, no, ni, req_x, req_p):
+    """Native BF16 x -> BF16 y and BF16 dy -> BF16 dx with FP32 atoms and dP."""
+    torch.manual_seed(9109)
+    tol, grad_tol = TOLERANCES["bf16"]
+    retain = plan.recipe.retain_weight
+    packed = plan.recipe.mode == "nufft_weight_packed"
+    layer = _layer(plan, no, ni, 129)
+    p = layer.atoms.p.requires_grad_(req_p)
+    with torch.no_grad():
+        p[:, 1:].add_(0.3 * torch.randn_like(p[:, 1:]))
+        p[0, 0] = 0
+        p[1, 1], p[1, 3] = -1e6, 1e6
+        p[2, 2], p[2, 4] = math.pi / 4, -math.pi / 4
+
+    x = (
+        torch.randn(8, 2, ni, device="cuda", dtype=torch.bfloat16)
+        .transpose(0, 1)
+        .requires_grad_(req_x)
+    )
+    y64, dx64, dp64, dy64 = bench._reference_linear_fp64(x.flatten(0, 1), p, no, ni)
+    dy = (
+        dy64.to(torch.bfloat16)
+        .reshape(2, 8, no)
+        .transpose(0, 1)
+        .contiguous()
+        .transpose(0, 1)
+    )
+    assert not x.is_contiguous() and not dy.is_contiguous()
+    saved_weights = []
+    saved_inputs = []
+
+    def pack(tensor):
+        if tensor.shape == (no, ni):
+            saved_weights.append(tensor.detach())
+        elif tensor.shape == (16, ni):
+            saved_inputs.append(tensor.dtype)
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        y = layer(x)
+
+    assert y.shape == (2, 8, no) and y.dtype == torch.bfloat16
+    assert bench._rel_l2(y, y64.reshape(2, 8, no)) <= tol
+    assert len(saved_weights) == int(req_x and retain)
+    if req_x and retain:
+        assert saved_weights[0].dtype == torch.bfloat16
+    if packed:
+        assert saved_inputs == ([torch.bfloat16] if req_p else [])
+
+    y.backward(dy)
+    if req_x:
+        assert x.grad is not None and x.grad.shape == x.shape
+        assert x.grad.dtype == torch.bfloat16
+        assert bench._rel_l2(x.grad, dx64.reshape_as(x)) <= tol
+    else:
+        assert x.grad is None
+    if req_p:
+        assert p.grad is not None and p.grad.shape == p.shape
+        assert p.grad.dtype == torch.float32
+        _check_dp(p.grad, dp64, grad_tol)
+        assert torch.count_nonzero(p.grad[0, 1:]) == 0 and p.grad[0, 0] != 0
+    else:
+        assert p.grad is None
+
+
+@pytest.mark.parametrize(
+    "plan,no,ni",
+    [
+        pytest.param(PACKED[2], 576, 640, id="packed-bf16io-graph"),
+        pytest.param(PACKED_NO_RETAIN[2], 576, 640, id="packed-noretain-bf16io-graph"),
+        pytest.param(
+            PACKED_NO_RETAIN[2],
+            2048,
+            8192,
+            marks=pytest.mark.slow,
+            id="packed-noretain-2048x8192-bf16io-graph",
+        ),
+    ],
+)
+def test_native_bf16_activation_io_graph_replay(plan, no, ni):
+    tol, grad_tol = TOLERANCES["bf16"]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        torch.manual_seed(7727)
+        layer = _layer(plan, no, ni, 193)
+        p = layer.atoms.p
+        x = torch.randn(16, ni, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        dy = torch.zeros(16, no, device="cuda", dtype=torch.bfloat16)
+        for _ in range(3):
+            torch.autograd.grad(layer(x), (x, p), dy)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            y = layer(x)
+            dx, dp = torch.autograd.grad(y, (x, p), dy)
+        for scale in (1.0, -0.5):
+            with torch.no_grad():
+                x.normal_()
+                if scale < 0:
+                    p[:80, 0].uniform_(0.25, 1)
+                    p[:80, 1:].normal_(std=0.08)
+            y64, dx64, dp64, cotangent = bench._reference_linear_fp64(x, p, no, ni)
+            dy.copy_((cotangent * scale).to(torch.bfloat16))
+            graph.replay()
+            assert y.dtype == torch.bfloat16 and dx.dtype == torch.bfloat16
+            assert dp.shape == p.shape and dp.dtype == torch.float32
+            assert bench._rel_l2(y, y64) <= tol
+            assert bench._rel_l2(dx, dx64 * scale) <= tol
+            _check_dp(dp, dp64 * scale, grad_tol)
+    stream.synchronize()
