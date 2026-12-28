@@ -81,6 +81,7 @@ class RationalWideAlgorithm(RadiusCellMassAlgorithm):
         if (
             context.device.type != "cuda"
             or context.dtype != torch.float32
+            or context.resolved_parameter_dtype != torch.float32
             or not 1 <= context.m <= 256
             or context.execution_mode != "eager"
             or context.precision.autocast

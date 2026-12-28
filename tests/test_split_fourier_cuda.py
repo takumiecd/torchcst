@@ -42,6 +42,24 @@ from torchcst._backends.cuda.algorithms.linear.split_fourier import (
     SPLIT_FOURIER_CUDA_NUFFT_BF16,
     SPLIT_FOURIER_CUDA_NUFFT_FP32,
     SPLIT_FOURIER_CUDA_NUFFT_TF32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_BF16,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_BF16,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_FP32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_BF16,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_FP32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_TF32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_TF32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_FP32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_BF16,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_FP32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_BF16,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_FP32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_TF32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_TF32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_BF16,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_FP32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_TF32,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_TF32,
     SPLIT_FOURIER_CUDA_SPATIAL_DIRECT_BF16,
     SPLIT_FOURIER_CUDA_SPATIAL_DIRECT_FP32,
     SPLIT_FOURIER_CUDA_SPATIAL_DIRECT_TF32,
@@ -438,6 +456,123 @@ def test_split_fourier_algorithms_registered_with_distinct_semantics():
         assert REGISTRY.loads_plan(REGISTRY.dumps_plan(default_plan)) == default_plan
 
 
+@pytest.mark.parametrize(
+    "plan,precision,retain",
+    [
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_FP32, "fp32_exact", False),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_FP32, "fp32_exact", True),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_TF32, "tf32", False),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_TF32, "tf32", True),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_BF16, "bf16", False),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_BF16, "bf16", True),
+    ],
+)
+def test_nufft_weight_plan_contract(plan, precision, retain):
+    alg = REGISTRY.get(plan.algorithm_id, revision=plan.algorithm_revision)
+    assert alg.semantics_id == "split_fourier_nufft_v1"
+    assert REGISTRY.loads_plan(REGISTRY.dumps_plan(plan)) == plan
+    assert plan.recipe == SplitFourierNufftRecipe(
+        mode="nufft_weight", precision=precision, retain_weight=retain
+    )
+    selector = split_fourier_cuda_selector(
+        mode="nufft_weight", precision=precision, retain_weight=retain
+    )
+    assert selector.select(_context()).plan == plan
+    for execution_mode in ("eager", "cuda_graph"):
+        ctx = _context(2048, 512, batch=1536, atoms=57344, execution_mode=execution_mode)
+        assert alg.supports(ctx, plan.recipe).supported
+        assert alg.workspace_bound(ctx, plan.recipe) is None
+    for ctx in (
+        _context(8, 16),
+        _context(20, 16),
+        _context(batch=2**31),
+        _context(atoms=2**31),
+        _context(16, 28),
+        _context(deterministic=True),
+        _context(dtype=torch.bfloat16),
+        _context(workspace_limit_bytes=64 << 20),
+    ):
+        assert not alg.supports(ctx, plan.recipe).supported
+    assert alg.supports(_context(16, 24), plan.recipe).supported
+    for autocast, tf32 in ((False, True), (True, False), (True, True)):
+        policy = PrecisionPolicy(autocast=autocast, allow_tf32=tf32)
+        expected = precision == "bf16" or (precision == "tf32" and not autocast)
+        assert alg.supports(_context(precision=policy), plan.recipe).supported is expected
+
+
+@pytest.mark.parametrize(
+    "plan,mode,precision,retain",
+    [
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_FP32, "nufft_weight_compact", "fp32_exact", False),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_TF32, "nufft_weight_compact", "tf32", False),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_BF16, "nufft_weight_compact", "bf16", False),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_FP32, "nufft_weight_packed", "fp32_exact", False),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_TF32, "nufft_weight_packed", "tf32", False),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_BF16, "nufft_weight_packed", "bf16", False),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_FP32, "nufft_weight_compact", "fp32_exact", True),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_TF32, "nufft_weight_compact", "tf32", True),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_BF16, "nufft_weight_compact", "bf16", True),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_FP32, "nufft_weight_packed", "fp32_exact", True),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_TF32, "nufft_weight_packed", "tf32", True),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_BF16, "nufft_weight_packed", "bf16", True),
+    ],
+)
+def test_reduced_grid_plan_contract(plan, mode, precision, retain):
+    assert plan.recipe == SplitFourierNufftRecipe(
+        mode=mode, precision=precision, retain_weight=retain
+    )
+    assert REGISTRY.loads_plan(REGISTRY.dumps_plan(plan)) == plan
+    selector = split_fourier_cuda_selector(
+        mode=mode, precision=precision, retain_weight=retain
+    )
+    ctx = _context(512, 576, batch=1)
+    assert selector.select(_context(448, 512)).plan.algorithm_id == "torch_factored"
+    for run in (ctx, _context(2048, 512, batch=1536, execution_mode="cuda_graph")):
+        alg, bound = validate_plan_context(REGISTRY, plan, run)
+        assert alg.semantics_id == "split_fourier_nufft_v1"
+        assert bound is None
+        assert selector.select(run).plan == plan
+    for unsupported in (
+        _context(448, 512),
+        _context(512, 448),
+        _context(544, 512),
+        _context(512, 544),
+        _context(512, 512, batch=0),
+        _context(512, 512, batch=2**31),
+        _context(512, 512, atoms=2**31),
+        replace(ctx, dtype=torch.bfloat16),
+        replace(ctx, dtype=torch.float16, parameter_dtype=torch.float32),
+        replace(ctx, dtype=torch.float64, parameter_dtype=torch.float32),
+        replace(ctx, parameter_dtype=torch.bfloat16),
+        replace(ctx, deterministic=True),
+        replace(ctx, workspace_limit_bytes=1 << 40),
+    ):
+        assert not alg.supports(unsupported, plan.recipe).supported
+    assert alg.supports(
+        replace(ctx, dtype=torch.bfloat16, parameter_dtype=torch.float32), plan.recipe
+    ).supported is (precision == "bf16")
+    for autocast, tf32 in ((False, True), (True, False), (True, True)):
+        policy = PrecisionPolicy(autocast=autocast, allow_tf32=tf32)
+        expected = precision == "bf16" or (precision == "tf32" and not autocast)
+        result = alg.supports(replace(ctx, precision=policy), plan.recipe)
+        assert result.supported is expected
+
+
+@pytest.mark.parametrize("mode", ("nufft_weight_compact", "nufft_weight_packed"))
+def test_reduced_grid_rejects_invalid_recipes(mode):
+    plan = ExecutionPlan(
+        "cuda_split_fourier_nufft", "v1", SplitFourierNufftRecipe(mode=mode)
+    )
+    assert REGISTRY.loads_plan(REGISTRY.dumps_plan(plan)) == plan
+    assert split_fourier_cuda_selector(mode=mode).select(_context(512, 512)).plan == plan
+    invalid = replace(plan.recipe, precision="fp16")
+    with pytest.raises(ValueError, match="precision"):
+        REGISTRY.validate_plan(replace(plan, recipe=invalid))
+    bad_retain = replace(plan.recipe, retain_weight=1)
+    with pytest.raises(ValueError, match="retain_weight"):
+        REGISTRY.validate_plan(replace(plan, recipe=bad_retain))
+
+
 def test_plan_json_roundtrip(tmp_path):
     plans = [
         *ALL_PLANS,
@@ -705,6 +840,102 @@ def test_supports_precision_autocast_and_tf32_matrix():
         for name, pol in policies.items():
             res = alg.supports(_context(precision=pol), plan.recipe)
             assert res.supported is expected[name], (plan, name, res.reasons)
+
+
+def test_supports_native_bf16_activation_io_contract():
+    from torchcst._backends.cuda.algorithms.linear.split_fourier import (
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_FP32,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_FP32,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_FP32,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_TF32,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_BF16,
+    )
+    from torchcst._backends.torch.algorithms.linear.plans import (
+        TORCH_FACTORED_LINEAR,
+        TORCH_MATERIALIZED_LINEAR,
+    )
+    from torchcst.operators.context import context_from_tensors
+    from torchcst.operators.execution import LinearBinding, LinearInputs, validate_linear_inputs
+
+    bf16_ctx = _context(
+        no=512,
+        ni=512,
+        dtype=torch.bfloat16,
+        parameter_dtype=torch.float32,
+        precision=PrecisionPolicy(autocast=False, allow_tf32=False),
+    )
+    bf16_ac_ctx = _context(
+        no=512,
+        ni=512,
+        dtype=torch.bfloat16,
+        parameter_dtype=torch.float32,
+        precision=PrecisionPolicy(autocast=True, allow_tf32=True),
+    )
+    bad_param_ctx = _context(
+        no=512, ni=512, dtype=torch.bfloat16, parameter_dtype=torch.bfloat16
+    )
+    bad_fp16_ctx = _context(
+        no=512, ni=512, dtype=torch.float16, parameter_dtype=torch.float32
+    )
+
+    for plan in (
+        SPLIT_FOURIER_CUDA_AUTO_BF16,
+        SPLIT_FOURIER_CUDA_SPECTRAL_WEIGHT_BF16,
+        SPLIT_FOURIER_CUDA_SPATIAL_DIRECT_BF16,
+        SPLIT_FOURIER_CUDA_MATRIX_FREE_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_BF16,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_BF16,
+    ):
+        alg = REGISTRY.get(plan.algorithm_id, revision=plan.algorithm_revision)
+        assert alg.supports(bf16_ctx, plan.recipe).supported, plan
+        assert alg.supports(bf16_ac_ctx, plan.recipe).supported, plan
+        assert not alg.supports(bad_param_ctx, plan.recipe).supported, plan
+        assert not alg.supports(bad_fp16_ctx, plan.recipe).supported, plan
+
+    for plan in (
+        SPLIT_FOURIER_CUDA_AUTO_FP32,
+        SPLIT_FOURIER_CUDA_SPECTRAL_WEIGHT_TF32,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_FP32,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_FP32,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_FP32,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_TF32,
+        TORCH_FACTORED_LINEAR,
+        TORCH_MATERIALIZED_LINEAR,
+    ):
+        alg = REGISTRY.get(plan.algorithm_id, revision=plan.algorithm_revision)
+        assert not alg.supports(bf16_ctx, plan.recipe).supported, plan
+
+    # Tensor validation & context construction accept (bf16 x, fp32 p) and reject
+    # unsupported dtype pairs cleanly.
+    op = _operator(16, 16)
+    p = torch.zeros(4, 5, dtype=torch.float32)
+    binding = LinearBinding(op, p)
+    x_bf16 = torch.zeros(2, 16, dtype=torch.bfloat16)
+    validate_linear_inputs(binding, LinearInputs(x_bf16))
+    ctx = context_from_tensors(op, x_bf16, p)
+    assert ctx.dtype == torch.bfloat16 and ctx.parameter_dtype == torch.float32
+    for bad_x in (
+        torch.zeros(2, 16, dtype=torch.float64),
+        torch.zeros(2, 16, dtype=torch.float16),
+    ):
+        with pytest.raises(ValueError, match="dtype"):
+            validate_linear_inputs(binding, LinearInputs(bad_x))
+        with pytest.raises(ValueError, match="dtype"):
+            context_from_tensors(op, bad_x, p)
+    with pytest.raises(ValueError, match="dtype"):
+        context_from_tensors(
+            op, torch.zeros(2, 16, dtype=torch.float32), p.bfloat16()
+        )
 
 
 def test_workspace_bounds_and_auto_routing():

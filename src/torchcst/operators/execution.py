@@ -4,7 +4,10 @@ from dataclasses import dataclass
 
 from torch import Tensor
 
-from torchcst.operators.context import context_from_tensors
+from torchcst.operators.context import (
+    compatible_linear_dtypes,
+    context_from_tensors,
+)
 from torchcst.operators.spec import OperatorSpec
 
 
@@ -24,8 +27,10 @@ def validate_linear_inputs(binding, inputs):
         raise ValueError("parameters must be an [atoms, D] Tensor")
     if p.shape[1] <= 0:
         raise ValueError("parameter dimension must be positive")
-    if x.device != p.device or x.dtype != p.dtype:
-        raise ValueError("input and parameters must have the same device and dtype")
+    if x.device != p.device or not compatible_linear_dtypes(x.dtype, p.dtype):
+        raise ValueError(
+            "input and parameters must have the same device and compatible dtypes"
+        )
 
 
 class LinearBinding:

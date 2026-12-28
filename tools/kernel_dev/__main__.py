@@ -38,6 +38,8 @@ GPU_SUITES = {
     "split-fourier": (
         "tests/test_split_fourier.py",
         "tests/test_split_fourier_cuda.py",
+        "tests/test_split_fourier_nufft_weight.py",
+        "tests/test_split_fourier_compact.py",
     ),
     "conv2d": (
         "tests/test_cst_conv_fourier.py",

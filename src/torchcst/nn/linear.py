@@ -357,7 +357,7 @@ class CSTLinear(CSTModule):
             result = (
                 flat.new_zeros((len(flat), self.out_features))
                 + flat.reshape(-1)[:1].mul(0).sum()
-                + parameters.reshape(-1)[:1].mul(0).sum()
+                + parameters.reshape(-1)[:1].mul(0).sum().to(flat.dtype)
             )
         else:
             selector = (

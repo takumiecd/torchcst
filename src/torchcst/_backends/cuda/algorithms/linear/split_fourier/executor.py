@@ -225,13 +225,59 @@ def get_extension(device: torch.device | int | None = None):
     return _extension_for_device(index)
 
 
-class _SplitFourierSpectralWeightFn(torch.autograd.Function):
+class _SplitFourierPackedGridFn(torch.autograd.Function):
+    """Packed half-bin basis path with optional W_hat retention for dX."""
+
     @staticmethod
     def forward(ctx, x, p, no: int, ni: int, prec_enum: int, retain_weight: bool):
         ext = get_extension(p.device)
-        y, maybe_w = ext.spectral_weight_linear_fwd(
-            x, p, no, ni, prec_enum, retain_weight
+        need_dx = bool(ctx.needs_input_grad[0])
+        need_dp = bool(ctx.needs_input_grad[1])
+        return_weight = bool(retain_weight and need_dx)
+        y, x_hat, w_hat = ext._nufft_packed_fwd(
+            x, p, no, ni, prec_enum, return_weight
         )
+        ctx.save_for_backward(
+            p,
+            x_hat if need_dp else None,
+            w_hat if return_weight else None,
+        )
+        ctx.shape = (no, ni, prec_enum)
+        ctx.x_dtype = x.dtype
+        return y
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dy):
+        p, x_hat, w_hat = ctx.saved_tensors
+        compute_dx = bool(ctx.needs_input_grad[0])
+        dy_c = dy.contiguous()
+        if dy_c.dtype != ctx.x_dtype:
+            dy_c = dy_c.to(ctx.x_dtype)
+        dx, dp = get_extension(p.device)._nufft_packed_bwd(
+            dy_c, p, *ctx.shape, x_hat, w_hat, compute_dx
+        )
+        return dx, dp, None, None, None, None
+
+
+class _SplitFourierWeightFn(torch.autograd.Function):
+    """Synthesized spectral weights, with optional retention for dX."""
+
+    @staticmethod
+    def forward(ctx, x, p, no: int, ni: int, prec_enum: int, retain_weight: bool, mode: str):
+        ext = get_extension(p.device)
+        ctx.mode = mode
+        if mode == "nufft_weight_compact":
+            fwd = ext._nufft_compact_fwd
+        elif mode == "nufft_weight":
+            fwd = ext.nufft_weight_linear_fwd
+        else:
+            fwd = ext.spectral_weight_linear_fwd
+        if mode != "spectral_weight" and not ctx.needs_input_grad[0]:
+            # Only dX uses the synthesized weight. An input without gradients
+            # is common in the first layer and when training a frozen prefix.
+            retain_weight = False
+        y, maybe_w = fwd(x, p, no, ni, prec_enum, retain_weight)
         if retain_weight and maybe_w is not None:
             ctx.save_for_backward(x, p, maybe_w)
             ctx.has_weight = True
@@ -255,15 +301,21 @@ class _SplitFourierSpectralWeightFn(torch.autograd.Function):
         compute_dx = bool(ctx.needs_input_grad[0])
         compute_dp = bool(ctx.needs_input_grad[1])
         if not compute_dx and not compute_dp:
-            return None, None, None, None, None, None
+            return (None,) * 7
         dy_c = dy.contiguous()
         if dy_c.dtype != x.dtype:
             dy_c = dy_c.to(x.dtype)
         ext = get_extension(p.device)
-        dx, dp = ext.spectral_weight_linear_bwd(
+        if ctx.mode == "nufft_weight_compact":
+            bwd = ext._nufft_compact_bwd
+        elif ctx.mode == "nufft_weight":
+            bwd = ext.nufft_weight_linear_bwd
+        else:
+            bwd = ext.spectral_weight_linear_bwd
+        dx, dp = bwd(
             x, dy_c, p, ctx.no, ctx.ni, compute_dx, compute_dp, ctx.prec_enum, w
         )
-        return dx, dp, None, None, None, None
+        return dx, dp, None, None, None, None, None
 
 
 class _SplitFourierSpatialDirectFn(torch.autograd.Function):
@@ -378,9 +430,13 @@ def execute_split_fourier_cuda(
     prec_enum = PRECISION_TO_ENUM[precision]
     x_c = x.contiguous()
     p_c = parameters.contiguous()
-    if mode == "spectral_weight":
-        return _SplitFourierSpectralWeightFn.apply(
+    if mode == "nufft_weight_packed":
+        return _SplitFourierPackedGridFn.apply(
             x_c, p_c, out_features, in_features, prec_enum, retain_weight
+        )
+    if mode in ("spectral_weight", "nufft_weight", "nufft_weight_compact"):
+        return _SplitFourierWeightFn.apply(
+            x_c, p_c, out_features, in_features, prec_enum, retain_weight, mode
         )
     if mode == "spatial_direct":
         return _SplitFourierSpatialDirectFn.apply(

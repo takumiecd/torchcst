@@ -376,7 +376,7 @@ __global__ void half_bin_fwd_subwarp_kernel(
 
 template <typename InT, typename OutT, int N, int LogM>
 __global__ void half_bin_inv_subwarp_kernel(
-    const InT* __restrict__ x_hat, OutT* __restrict__ y, int64_t B) {
+    const InT* x_hat, OutT* y, int64_t B) {
     constexpr int M = N / 2;
     constexpr int kRowsPerBlock = 128 / M;
     int tid = threadIdx.x;
@@ -492,7 +492,7 @@ __global__ void half_bin_fwd_warp_reg_kernel(
 
 template <typename InT, typename OutT, int N, int R, int LogR, int WarpsPerBlock = 4>
 __global__ void half_bin_inv_warp_reg_kernel(
-    const InT* __restrict__ x_hat, OutT* __restrict__ y, int64_t B) {
+    const InT* x_hat, OutT* y, int64_t B) {
     constexpr int M = N / 2;
     static_assert(M == R * 32 && (R == 2 || R == 4), "N must be 128 or 256");
     static_assert(WarpsPerBlock == 2 || WarpsPerBlock == 4, "WarpsPerBlock must be 2 or 4");
@@ -662,7 +662,7 @@ __global__ void half_bin_fwd_smem_kernel(
 
 template <typename InT, typename OutT, int N, int R, int LogR>
 __global__ void half_bin_inv_smem_kernel(
-    const InT* __restrict__ x_hat, OutT* __restrict__ y, int64_t B) {
+    const InT* x_hat, OutT* y, int64_t B) {
     constexpr int M = N / 2;
     constexpr int kThreads = 128;
     constexpr int kIter = R / 4;
@@ -1369,6 +1369,16 @@ inline unsigned int checked_grid_1d(int64_t blocks) {
     return static_cast<unsigned int>(blocks);
 }
 
+}  // namespace detail
+}  // namespace split_fourier
+}  // namespace torchcst
+
+#include "half_bin_large.cuh"
+
+namespace torchcst {
+namespace split_fourier {
+namespace detail {
+
 template <typename InT, typename OutT>
 inline void launch_spatial_to_spectral_typed(
     const at::Tensor& x, at::Tensor& x_hat, cudaStream_t stream) {
@@ -1438,6 +1448,24 @@ inline void launch_spatial_to_spectral_typed(
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
+        case 1536:
+            large_hb::launch_half_bin_large<12, 8, true, InT, OutT>(x, x_hat, B, stream);
+            return;
+        case 2048:
+            large_hb::launch_half_bin_large<16, 8, true, InT, OutT>(x, x_hat, B, stream);
+            return;
+        case 3072:
+            large_hb::launch_half_bin_large<6, 16, true, InT, OutT>(x, x_hat, B, stream);
+            return;
+        case 4096:
+            large_hb::launch_half_bin_large<8, 16, true, InT, OutT>(x, x_hat, B, stream);
+            return;
+        case 6144:
+            large_hb::launch_half_bin_large<12, 16, true, InT, OutT>(x, x_hat, B, stream);
+            return;
+        case 8192:
+            large_hb::launch_half_bin_large<16, 16, true, InT, OutT>(x, x_hat, B, stream);
+            return;
         default: {
             int64_t M = N >> 1;
             ScopedStreamBind bind(x.device().index(), stream);
@@ -1526,6 +1554,24 @@ inline void launch_spectral_to_spatial_typed(
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
+        case 1536:
+            large_hb::launch_half_bin_large<12, 8, false, InT, OutT>(x_hat, y, B, stream);
+            return;
+        case 2048:
+            large_hb::launch_half_bin_large<16, 8, false, InT, OutT>(x_hat, y, B, stream);
+            return;
+        case 3072:
+            large_hb::launch_half_bin_large<6, 16, false, InT, OutT>(x_hat, y, B, stream);
+            return;
+        case 4096:
+            large_hb::launch_half_bin_large<8, 16, false, InT, OutT>(x_hat, y, B, stream);
+            return;
+        case 6144:
+            large_hb::launch_half_bin_large<12, 16, false, InT, OutT>(x_hat, y, B, stream);
+            return;
+        case 8192:
+            large_hb::launch_half_bin_large<16, 16, false, InT, OutT>(x_hat, y, B, stream);
+            return;
         default: {
             int64_t M = N >> 1;
             ScopedStreamBind bind(x_hat.device().index(), stream);

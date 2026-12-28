@@ -5,6 +5,7 @@ from torchcst._builtin_callbacks import seal_functions as _seal_functions
 
 from .recipe import (
     EXACT_MODES,
+    NUFFT_MODES,
     VALID_PRECISIONS,
     SplitFourierCudaRecipe,
     SplitFourierNufftRecipe,
@@ -89,6 +90,88 @@ SPLIT_FOURIER_CUDA_NUFFT_BF16 = ExecutionPlan(
     "v1",
     SplitFourierNufftRecipe(mode="nufft", precision="bf16"),
 )
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_FP32 = ExecutionPlan(
+    "cuda_split_fourier_nufft",
+    "v1",
+    SplitFourierNufftRecipe(mode="nufft_weight", precision="fp32_exact"),
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_TF32 = ExecutionPlan(
+    "cuda_split_fourier_nufft",
+    "v1",
+    SplitFourierNufftRecipe(mode="nufft_weight", precision="tf32"),
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_BF16 = ExecutionPlan(
+    "cuda_split_fourier_nufft",
+    "v1",
+    SplitFourierNufftRecipe(mode="nufft_weight", precision="bf16"),
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_FP32 = ExecutionPlan(
+    "cuda_split_fourier_nufft",
+    "v1",
+    SplitFourierNufftRecipe(
+        mode="nufft_weight", precision="fp32_exact", retain_weight=True
+    ),
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_TF32 = ExecutionPlan(
+    "cuda_split_fourier_nufft",
+    "v1",
+    SplitFourierNufftRecipe(mode="nufft_weight", precision="tf32", retain_weight=True),
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_RETAIN_BF16 = ExecutionPlan(
+    "cuda_split_fourier_nufft",
+    "v1",
+    SplitFourierNufftRecipe(mode="nufft_weight", precision="bf16", retain_weight=True),
+)
+
+
+def _reduced_grid_plan(
+    mode: str, precision: str, *, retain_weight: bool
+) -> ExecutionPlan:
+    return ExecutionPlan(
+        "cuda_split_fourier_nufft",
+        "v1",
+        SplitFourierNufftRecipe(
+            mode=mode, precision=precision, retain_weight=retain_weight
+        ),
+    )
+
+
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_FP32 = _reduced_grid_plan(
+    "nufft_weight_compact", "fp32_exact", retain_weight=False
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_TF32 = _reduced_grid_plan(
+    "nufft_weight_compact", "tf32", retain_weight=False
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_BF16 = _reduced_grid_plan(
+    "nufft_weight_compact", "bf16", retain_weight=False
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_FP32 = _reduced_grid_plan(
+    "nufft_weight_packed", "fp32_exact", retain_weight=False
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_TF32 = _reduced_grid_plan(
+    "nufft_weight_packed", "tf32", retain_weight=False
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_BF16 = _reduced_grid_plan(
+    "nufft_weight_packed", "bf16", retain_weight=False
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_FP32 = _reduced_grid_plan(
+    "nufft_weight_compact", "fp32_exact", retain_weight=True
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_TF32 = _reduced_grid_plan(
+    "nufft_weight_compact", "tf32", retain_weight=True
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_BF16 = _reduced_grid_plan(
+    "nufft_weight_compact", "bf16", retain_weight=True
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_FP32 = _reduced_grid_plan(
+    "nufft_weight_packed", "fp32_exact", retain_weight=True
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_TF32 = _reduced_grid_plan(
+    "nufft_weight_packed", "tf32", retain_weight=True
+)
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_BF16 = _reduced_grid_plan(
+    "nufft_weight_packed", "bf16", retain_weight=True
+)
 
 
 def split_fourier_cuda_selector(
@@ -103,12 +186,12 @@ def split_fourier_cuda_selector(
         raise ValueError(
             f"invalid precision {precision!r}; expected one of {VALID_PRECISIONS}"
         )
-    if mode == "nufft":
+    if mode in NUFFT_MODES:
         plan = ExecutionPlan(
             "cuda_split_fourier_nufft",
             "v1",
             SplitFourierNufftRecipe(
-                mode="nufft", precision=precision, retain_weight=retain_weight
+                mode=mode, precision=precision, retain_weight=retain_weight
             ),
         )
     elif mode in EXACT_MODES:
@@ -121,7 +204,7 @@ def split_fourier_cuda_selector(
         )
     else:
         raise ValueError(
-            f"invalid mode {mode!r}; expected one of {(*EXACT_MODES, 'nufft')}"
+            f"invalid mode {mode!r}; expected one of {(*EXACT_MODES, *NUFFT_MODES)}"
         )
 
     from torchcst._backends.catalog import get_registry

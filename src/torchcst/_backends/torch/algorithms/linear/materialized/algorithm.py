@@ -31,6 +31,8 @@ class MaterializedAlgorithm(Algorithm[DefaultRecipe]):
     def supports(self, context, recipe):
         if not isinstance(context, LinearContext):
             return SupportResult(("requires a LinearContext",))
+        if context.resolved_parameter_dtype != context.dtype:
+            return SupportResult(("requires matching input and parameter dtypes",))
         kernel = context.operator.kernel
         while kernel.composition == "amplitude":
             kernel = kernel.inner

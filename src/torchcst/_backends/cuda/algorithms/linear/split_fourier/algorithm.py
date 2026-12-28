@@ -16,6 +16,7 @@ from torchcst.operators.execution import LinearInputs, linear_execution
 from .recipe import (
     EXACT_MODES,
     NUFFT_MODES,
+    REDUCED_GRID_MODES,
     VALID_PRECISIONS,
     SplitFourierCudaRecipe,
     SplitFourierNufftRecipe,
@@ -135,8 +136,8 @@ def _common_supports(context, recipe) -> tuple[list[str], tuple[int, int] | None
         reasons.append(
             "split_fourier CUDA requires compute capability >= (8, 0) (Ampere or newer)"
         )
-    if context.dtype != torch.float32:
-        reasons.append("split_fourier CUDA requires float32 inputs and parameters")
+    if context.resolved_parameter_dtype != torch.float32:
+        reasons.append("split_fourier CUDA requires float32 atom parameters")
     if context.execution_mode not in ("eager", "cuda_graph"):
         reasons.append("split_fourier CUDA requires eager or cuda_graph execution")
     if context.deterministic:
@@ -149,14 +150,22 @@ def _common_supports(context, recipe) -> tuple[list[str], tuple[int, int] | None
         reasons.append("empty inputs/atoms use the module's zero-operator path")
 
     if recipe.precision == "fp32_exact":
+        if context.dtype != torch.float32:
+            reasons.append("split_fourier fp32_exact requires float32 input")
         if context.precision.autocast:
             reasons.append("split_fourier fp32_exact does not support autocast")
         if context.precision.allow_tf32:
             reasons.append("split_fourier fp32_exact requires TF32 to be disabled")
     elif recipe.precision == "tf32":
+        if context.dtype != torch.float32:
+            reasons.append("split_fourier tf32 requires float32 input")
         if context.precision.autocast:
             reasons.append("split_fourier tf32 does not support autocast")
-    # precision == "bf16" explicitly supports both autocast=True and autocast=False.
+    else:
+        # precision == "bf16" explicitly supports both float32 and native bfloat16
+        # inputs (with float32 atom parameters), with autocast=True or autocast=False.
+        if context.dtype not in (torch.float32, torch.bfloat16):
+            reasons.append("split_fourier bf16 requires float32 or bfloat16 input")
 
     return reasons, (no, ni)
 
@@ -285,7 +294,8 @@ class SplitFourierNufftAlgorithm(Algorithm[SplitFourierNufftRecipe]):
             raise TypeError("expected a SplitFourierNufftRecipe")
         if type(recipe.mode) is not str or recipe.mode not in NUFFT_MODES:
             raise ValueError(
-                f"invalid split_fourier_nufft mode {recipe.mode!r}; expected 'nufft'"
+                f"invalid split_fourier_nufft mode {recipe.mode!r}; "
+                f"expected one of {NUFFT_MODES}"
             )
         if type(recipe.precision) is not str or recipe.precision not in VALID_PRECISIONS:
             raise ValueError(
@@ -294,7 +304,7 @@ class SplitFourierNufftAlgorithm(Algorithm[SplitFourierNufftRecipe]):
             )
         if type(recipe.retain_weight) is not bool:
             raise ValueError("retain_weight must be a bool")
-        if recipe.retain_weight:
+        if recipe.mode == "nufft" and recipe.retain_weight:
             raise ValueError("retain_weight=True is incompatible with mode='nufft'")
 
     def workspace_bound(
@@ -310,6 +320,10 @@ class SplitFourierNufftAlgorithm(Algorithm[SplitFourierNufftRecipe]):
             no, ni = _extract_split_fourier_dims(context.operator)
         except (AttributeError, TypeError, ValueError):
             return None
+        if recipe.mode != "nufft":
+            # The 2-D transform calls a vendor FFT whose workspace depends on its
+            # plan. Only the CUDA implementation can determine it for this device.
+            return None
         return _nufft_scratch_bytes(no, ni, context.m)
 
     def supports(
@@ -320,6 +334,17 @@ class SplitFourierNufftAlgorithm(Algorithm[SplitFourierNufftRecipe]):
         except (TypeError, ValueError) as error:
             return SupportResult((str(error),))
         reasons, dims = _common_supports(context, recipe)
+        if recipe.mode != "nufft" and dims is not None:
+            minimum, multiple = (512, 64) if recipe.mode in REDUCED_GRID_MODES else (16, 8)
+            if any(n < minimum or n % multiple for n in dims):
+                reasons.append(
+                    f"{recipe.mode} requires both dimensions >= {minimum} "
+                    f"and divisible by {multiple}"
+                )
+            if max(*dims, context.m, context.atom_count) > 2**31 - 1:
+                reasons.append(f"{recipe.mode} requires dimensions and counts that fit int32")
+            if context.workspace_limit_bytes is not None:
+                reasons.append(f"{recipe.mode} cannot guarantee a fixed FFT workspace limit")
         if not reasons and dims is not None and context.workspace_limit_bytes is not None:
             bound = self.workspace_bound(context, recipe)
             if bound is not None and bound > context.workspace_limit_bytes:
@@ -339,9 +364,9 @@ class SplitFourierNufftAlgorithm(Algorithm[SplitFourierNufftRecipe]):
             parameters=parameters,
             out_features=operator.out_features,
             in_features=operator.in_features,
-            mode="nufft",
+            mode=recipe.mode,
             precision=recipe.precision,
-            retain_weight=False,
+            retain_weight=recipe.retain_weight,
         )
 
 
