@@ -80,6 +80,21 @@ template <int N, int S> __device__ __forceinline__ void small(Z* x) {
         x[0] = add(x[0], u);
         x[1] = {fmaf(h, v.x, a.x), fmaf(h, v.y, a.y)};
         x[2] = {fmaf(-h, v.x, a.x), fmaf(-h, v.y, a.y)};
+    } else if constexpr (N == 6) {
+        Z e[3] = {x[0], x[2], x[4]};
+        Z o[3] = {x[1], x[3], x[5]};
+        small<3, S>(e);
+        small<3, S>(o);
+        constexpr float h = 0.8660254037844386468f;
+        const Z y0 = o[0];
+        const Z y1 = mul(o[1], {0.5f, S * h});
+        const Z y2 = mul(o[2], {-0.5f, S * h});
+        x[0] = add(e[0], y0);
+        x[3] = sub(e[0], y0);
+        x[1] = add(e[1], y1);
+        x[4] = sub(e[1], y1);
+        x[2] = add(e[2], y2);
+        x[5] = sub(e[2], y2);
     } else {
         static_assert(N == 4 || N == 8 || N == 16);
         Z e[N / 2], o[N / 2];
@@ -100,16 +115,22 @@ template <int N, int S> __device__ __forceinline__ void small(Z* x) {
 }
 
 // N = R*B*B. Input row n=j+RB*u, j=r+R*v. Output row q=a+B*b+B²*c.
-// 4 columns per CTA give a full 32-byte sector at every visited row.
+// Cols=4 columns per CTA give a full 32-byte sector at every visited row for
+// widths <= 8192; Cols=2 keeps 12288 (72.3 KiB) and 16384 (96.3 KiB) inside
+// SM89/SM120a 99 KiB opt-in shared memory in a single pass.
 // Shared storage is [a][j][lane]. A padding row per a avoids bank
 // conflicts at fixed (r,b) while traversing a in the last stage.
-template <int R, int B, bool Adj> struct Column {
-    static_assert((R == 3 || R == 6 || R == 9 || R == 12) && (B == 8 || B == 16));
+template <int R, int B, bool Adj, int Cols = 4> struct Column {
+    static_assert(
+        (R == 3 || R == 6 || R == 9 || R == 12 || R == 18 || R == 24) &&
+        (B == 8 || B == 16));
+    static_assert(Cols == 2 || Cols == 4);
+    static constexpr int kCols = Cols;
     static constexpr int N = R * B * B, U = R / 3, J = R * B, K = B * B;
     static constexpr int Sign = Adj ? -1 : 1;
     static constexpr int In = Adj ? 2 * N / 3 : N, Out = Adj ? N : 2 * N / 3;
-    static constexpr int Size = 4 * (J + 1) * B;
-    static constexpr int Torig = 4 * J, Tcrop = 4 * K;
+    static constexpr int Size = Cols * (J + 1) * B;
+    static constexpr int Torig = Cols * J, Tcrop = Cols * K;
     static constexpr int Threads =
         B == 8 ? (Torig > Tcrop ? Torig : Tcrop) : (Torig > Tcrop / 2 ? Torig : Tcrop / 2);
     static_assert(Threads % 32 == 0 && Threads <= 768 && Threads * 2 >= Tcrop);
@@ -117,42 +138,42 @@ template <int R, int B, bool Adj> struct Column {
     __device__ __forceinline__ static void outer(const Z* src, Z* dst, const Z* w, Z* sm,
                                                  int stride, int t) {
         if (t >= Torig) return;
-        const int lane = t % 4, j = t / 4;
+        const int lane = t % Cols, j = t / Cols;
         Z x[B];
 #pragma unroll
         for (int i = 0; i < B; ++i) {
             if constexpr (Adj) {
-                const Z z = sm[i * (J + 1) * 4 + t];
+                const Z z = sm[i * (J + 1) * Cols + t];
                 x[i] = (i == 0 ? z : tw<-1>(z, w[i * J + j]));
             } else {
-                x[i] = src[(j + i * J) * stride + lane];
+                x[i] = src[static_cast<int64_t>(j + i * J) * stride + lane];
             }
         }
         small<B, Sign>(x);
 #pragma unroll
         for (int i = 0; i < B; ++i) {
             if constexpr (Adj)
-                dst[(j + i * J) * stride + lane] = x[i];
+                dst[static_cast<int64_t>(j + i * J) * stride + lane] = x[i];
             else
-                sm[i * (J + 1) * 4 + t] = (i == 0 ? x[i] : tw<1>(x[i], w[i * J + j]));
+                sm[i * (J + 1) * Cols + t] = (i == 0 ? x[i] : tw<1>(x[i], w[i * J + j]));
         }
     }
 
     __device__ __forceinline__ static void middle(const Z* w, Z* sm, int t) {
         if (t >= Torig) return;
-        const int r = (t / 4) % R, a = t / (4 * R);
-        Z* base = sm + (a * (J + 1) + r) * 4 + t % 4;
+        const int r = (t / Cols) % R, a = t / (Cols * R);
+        Z* base = sm + (a * (J + 1) + r) * Cols + t % Cols;
         Z x[B];
 // Each thread reads and writes only its own B entries here.
 #pragma unroll
         for (int i = 0; i < B; ++i) {
-            const Z z = base[i * 4 * R];
+            const Z z = base[i * Cols * R];
             x[i] = (Adj && i != 0 ? tw<-1>(z, w[N + i * R + r]) : z);
         }
         small<B, Sign>(x);
 #pragma unroll
         for (int i = 0; i < B; ++i)
-            base[i * 4 * R] = (!Adj && i != 0 ? tw<1>(x[i], w[N + i * R + r]) : x[i]);
+            base[i * Cols * R] = (!Adj && i != 0 ? tw<1>(x[i], w[N + i * R + r]) : x[i]);
     }
 
     // R=3U, r=3p+s, c=f+gU. Only g=0 and g=2 survive. Combine
@@ -161,8 +182,8 @@ template <int R, int B, bool Adj> struct Column {
     __device__ __forceinline__ static void edge(const Z* src, Z* dst, const Z* w, Z* sm, int stride,
                                                 int t) {
         if (t >= Tcrop) return;
-        const int lane = t % 4, ab = t / 4, a = ab % B, b = ab / B;
-        Z* base = sm + (a * (J + 1) + b * R) * 4 + lane;
+        const int lane = t % Cols, ab = t / Cols, a = ab % B, b = ab / B;
+        Z* base = sm + (a * (J + 1) + b * R) * Cols + lane;
         constexpr float h = 0.8660254037844386468f;
         Z x[3][U];
         const Z* wt = w + N + J;
@@ -170,7 +191,8 @@ template <int R, int B, bool Adj> struct Column {
 #pragma unroll
             for (int f = 0; f < U; ++f) {
                 const int k = ab + K * f;
-                const Z high = src[k * stride + lane], low = src[(k + N / 3) * stride + lane];
+                const Z high = src[static_cast<int64_t>(k) * stride + lane];
+                const Z low = src[static_cast<int64_t>(k + N / 3) * stride + lane];
                 x[0][f] = add(low, high);
                 const Z u = {fmaf(-0.5f, high.x, low.x), fmaf(-0.5f, high.y, low.y)};
                 const Z v = rotate<1>(high);
@@ -184,7 +206,7 @@ template <int R, int B, bool Adj> struct Column {
             for (int s = 0; s < 3; ++s) {
 #pragma unroll
                 for (int p = 0; p < U; ++p)
-                    x[s][p] = base[(3 * p + s) * 4];
+                    x[s][p] = base[(3 * p + s) * Cols];
             }
         }
 #pragma unroll
@@ -195,7 +217,7 @@ template <int R, int B, bool Adj> struct Column {
             for (int s = 0; s < 3; ++s) {
 #pragma unroll
                 for (int p = 0; p < U; ++p)
-                    base[(3 * p + s) * 4] = x[s][p];
+                    base[(3 * p + s) * Cols] = x[s][p];
             }
         } else {
 #pragma unroll
@@ -207,8 +229,8 @@ template <int R, int B, bool Adj> struct Column {
                 const Z a0 = {fmaf(-0.5f, u.x, z0.x), fmaf(-0.5f, u.y, z0.y)};
                 const Z high = {fmaf(h, v.x, a0.x), fmaf(h, v.y, a0.y)};
                 const int k = ab + K * f;
-                dst[k * stride + lane] = high;
-                dst[(k + N / 3) * stride + lane] = add(z0, u);
+                dst[static_cast<int64_t>(k) * stride + lane] = high;
+                dst[static_cast<int64_t>(k + N / 3) * stride + lane] = add(z0, u);
             }
         }
     }
@@ -218,8 +240,8 @@ template <class C, bool Adj>
 __global__ void __launch_bounds__(C::Threads)
     columns(const Z* __restrict__ src, Z* __restrict__ dst, const Z* __restrict__ w, int cols) {
     extern __shared__ float2 sm[];
-    const Z* in = src + blockIdx.y * C::In * cols + 4 * blockIdx.x;
-    Z* out = dst + blockIdx.y * C::Out * cols + 4 * blockIdx.x;
+    const Z* in = src + static_cast<int64_t>(blockIdx.y) * C::In * cols + C::kCols * blockIdx.x;
+    Z* out = dst + static_cast<int64_t>(blockIdx.y) * C::Out * cols + C::kCols * blockIdx.x;
     const int t = threadIdx.x;
     if constexpr (Adj) {
         C::edge(in, out, w, sm, cols, t);
@@ -263,9 +285,12 @@ inline at::Tensor make_roots(
         case 384:  r = 6;  b = 8;  break;
         case 576:  r = 9;  b = 8;  break;
         case 768:  r = 12; b = 8;  break;
+        case 1152: r = 18; b = 8;  break;
         case 1536: r = 6;  b = 16; break;
         case 2304: r = 9;  b = 16; break;
         case 3072: r = 12; b = 16; break;
+        case 4608: r = 18; b = 16; break;
+        case 6144: r = 24; b = 16; break;
         default:
             TORCH_INTERNAL_ASSERT(false, "unsupported compact FFT column length");
     }
@@ -280,7 +305,7 @@ inline at::Tensor make_roots(
     return roots;
 }
 
-template <int R, int B, bool Adj>
+template <int R, int B, bool Adj, int Cols = 4>
 inline void launch_planes(
     const at::Tensor& x,
     at::Tensor& y,
@@ -288,7 +313,7 @@ inline void launch_planes(
     int cols,
     int num_planes,
     cudaStream_t stream) {
-    using C = Column<R, B, Adj>;
+    using C = Column<R, B, Adj, Cols>;
     constexpr int bytes = sizeof(Z) * C::Size;
     static_assert(bytes <= 99 * 1024);
     if constexpr (bytes > 48 * 1024) {
@@ -304,37 +329,40 @@ inline void launch_planes(
     const auto* w = reinterpret_cast<const Z*>(roots.data_ptr<c10::complex<float>>());
     const auto* src = reinterpret_cast<const Z*>(x.data_ptr<c10::complex<float>>());
     auto* dst = reinterpret_cast<Z*>(y.data_ptr<c10::complex<float>>());
-    const dim3 blocks(cols / 4, num_planes);
+    const dim3 blocks(cols / Cols, num_planes);
     columns<C, Adj><<<blocks, C::Threads, bytes, stream>>>(src, dst, w, cols);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <int R, int B, bool Adj>
+template <int R, int B, bool Adj, int Cols = 4>
 inline void launch(const at::Tensor& x, at::Tensor& y, int cols, cudaStream_t stream) {
-    using C = Column<R, B, Adj>;
+    using C = Column<R, B, Adj, Cols>;
     at::Tensor roots = make_roots(C::N, x.options(), stream);
-    launch_planes<R, B, Adj>(x, y, roots, cols, 8, stream);
+    launch_planes<R, B, Adj, Cols>(x, y, roots, cols, 8, stream);
 }
 
 // Enable pruned vertical FFT on SM >= 8.0 (Ampere, Ada, Hopper, Blackwell B200/B300,
 // RTX PRO 6000 SM120a) for every (no, ni) pair whose axes have compiled mixed-radix
-// kernels (512..8192): covers 4D x D / D x 4D FFN shapes, D x D Attention Q/K/V/O
-// projections, and 3D x D fused QKV projections.
+// kernels (512..16384): covers 4D/3D FFN shapes up to 8B (D=4096, FFN=12288/16384),
+// 3B (D=3072, FFN=8192/12288), D x D Attention Q/K/V/O, and fused QKV projections.
 inline bool supported_dim(int n) {
-    return n == 512 || n == 1024 || n == 1536 || n == 2048 ||
-           n == 4096 || n == 6144 || n == 8192;
+    return n == 512 || n == 1024 || n == 1536 || n == 2048 || n == 3072 ||
+           n == 4096 || n == 6144 || n == 8192 || n == 12288 || n == 16384;
 }
 
 inline int required_smem_bytes(int no) {
     switch (no) {
-        case 512:  return sizeof(Z) * Column<3, 8, false>::Size;
-        case 1024: return sizeof(Z) * Column<6, 8, false>::Size;
-        case 1536: return sizeof(Z) * Column<9, 8, false>::Size;
-        case 2048: return sizeof(Z) * Column<12, 8, false>::Size;
-        case 4096: return sizeof(Z) * Column<6, 16, false>::Size;
-        case 6144: return sizeof(Z) * Column<9, 16, false>::Size;
-        case 8192: return sizeof(Z) * Column<12, 16, false>::Size;
-        default:   return 0;
+        case 512:   return sizeof(Z) * Column<3, 8, false, 4>::Size;
+        case 1024:  return sizeof(Z) * Column<6, 8, false, 4>::Size;
+        case 1536:  return sizeof(Z) * Column<9, 8, false, 4>::Size;
+        case 2048:  return sizeof(Z) * Column<12, 8, false, 4>::Size;
+        case 3072:  return sizeof(Z) * Column<18, 8, false, 4>::Size;
+        case 4096:  return sizeof(Z) * Column<6, 16, false, 4>::Size;
+        case 6144:  return sizeof(Z) * Column<9, 16, false, 4>::Size;
+        case 8192:  return sizeof(Z) * Column<12, 16, false, 4>::Size;
+        case 12288: return sizeof(Z) * Column<18, 16, false, 2>::Size;
+        case 16384: return sizeof(Z) * Column<24, 16, false, 2>::Size;
+        default:    return 0;
     }
 }
 
@@ -356,25 +384,34 @@ inline void transform_vertical_into(
     cudaStream_t stream) {
     switch (rows) {
         case 192:
-            launch_planes<3, 8, Adj>(input, output, roots, cols, num_planes, stream);
+            launch_planes<3, 8, Adj, 4>(input, output, roots, cols, num_planes, stream);
             break;
         case 384:
-            launch_planes<6, 8, Adj>(input, output, roots, cols, num_planes, stream);
+            launch_planes<6, 8, Adj, 4>(input, output, roots, cols, num_planes, stream);
             break;
         case 576:
-            launch_planes<9, 8, Adj>(input, output, roots, cols, num_planes, stream);
+            launch_planes<9, 8, Adj, 4>(input, output, roots, cols, num_planes, stream);
             break;
         case 768:
-            launch_planes<12, 8, Adj>(input, output, roots, cols, num_planes, stream);
+            launch_planes<12, 8, Adj, 4>(input, output, roots, cols, num_planes, stream);
+            break;
+        case 1152:
+            launch_planes<18, 8, Adj, 4>(input, output, roots, cols, num_planes, stream);
             break;
         case 1536:
-            launch_planes<6, 16, Adj>(input, output, roots, cols, num_planes, stream);
+            launch_planes<6, 16, Adj, 4>(input, output, roots, cols, num_planes, stream);
             break;
         case 2304:
-            launch_planes<9, 16, Adj>(input, output, roots, cols, num_planes, stream);
+            launch_planes<9, 16, Adj, 4>(input, output, roots, cols, num_planes, stream);
             break;
         case 3072:
-            launch_planes<12, 16, Adj>(input, output, roots, cols, num_planes, stream);
+            launch_planes<12, 16, Adj, 4>(input, output, roots, cols, num_planes, stream);
+            break;
+        case 4608:
+            launch_planes<18, 16, Adj, 2>(input, output, roots, cols, num_planes, stream);
+            break;
+        case 6144:
+            launch_planes<24, 16, Adj, 2>(input, output, roots, cols, num_planes, stream);
             break;
         default:
             TORCH_INTERNAL_ASSERT(false, "unsupported compact FFT column length");

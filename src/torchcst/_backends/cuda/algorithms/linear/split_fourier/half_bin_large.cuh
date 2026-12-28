@@ -78,6 +78,55 @@ template <int N, int S> __device__ __forceinline__ void small(Z* x) {
             x[f + 6] = v[2];
             x[f + 9] = v[3];
         }
+    } else if constexpr (N == 24) {
+        Z e[12], o[12];
+#pragma unroll
+        for (int j = 0; j < 12; ++j) {
+            e[j] = x[2 * j];
+            o[j] = x[2 * j + 1];
+        }
+        small<12, S>(e);
+        small<12, S>(o);
+        constexpr float c15 = 0.9659258262890683122f;
+        constexpr float s15 = 0.2588190451025207623f;
+        constexpr float h = 0.8660254037844386468f;
+        constexpr float q = 0.7071067811865475244f;
+        const Z w24[12] = {
+            {1.0f, 0.0f},  {c15, S * s15},   {h, S * 0.5f},    {q, S * q},
+            {0.5f, S * h}, {s15, S * c15},   {0.0f, static_cast<float>(S)}, {-s15, S * c15},
+            {-0.5f, S * h}, {-q, S * q},     {-h, S * 0.5f},   {-c15, S * s15},
+        };
+#pragma unroll
+        for (int j = 0; j < 12; ++j) {
+            const Z y = (j == 0) ? o[0] : mul(o[j], w24[j]);
+            x[j] = add(e[j], y);
+            x[j + 12] = sub(e[j], y);
+        }
+    } else if constexpr (N == 32) {
+        Z e[16], o[16];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            e[j] = x[2 * j];
+            o[j] = x[2 * j + 1];
+        }
+        small<16, S>(e);
+        small<16, S>(o);
+        constexpr float c1 = 0.9807852804032304491f, s1 = 0.1950903220161282678f;
+        constexpr float c2 = 0.9238795325112867561f, s2 = 0.3826834323650897717f;
+        constexpr float c3 = 0.8314696123025452371f, s3 = 0.5555702330196022247f;
+        constexpr float q = 0.7071067811865475244f;
+        const Z w32[16] = {
+            {1.0f, 0.0f}, {c1, S * s1},  {c2, S * s2},  {c3, S * s3},
+            {q, S * q},   {s3, S * c3},  {s2, S * c2},  {s1, S * c1},
+            {0.0f, static_cast<float>(S)}, {-s1, S * c1}, {-s2, S * c2}, {-s3, S * c3},
+            {-q, S * q},  {-c3, S * s3}, {-c2, S * s2}, {-c1, S * s1},
+        };
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const Z y = (j == 0) ? o[0] : mul(o[j], w32[j]);
+            x[j] = add(e[j], y);
+            x[j + 16] = sub(e[j], y);
+        }
     } else {
         static_assert(N == 4 || N == 8 || N == 16);
         Z e[N / 2], o[N / 2];
@@ -117,27 +166,42 @@ static __global__ void hb_phases(Z* out, int m, int j, int r) {
     out[i] = {static_cast<float>(c), static_cast<float>(s)};
 }
 
-// Single-pass SMEM orthonormal half-bin transform for large FFN widths
-// N in {1536, 2048, 3072, 4096, 6144, 8192} (M = N/2 = R*B^2).
+// Single-pass SMEM orthonormal half-bin transform for large FFN/Attention widths
+// N in {1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384} (M = N/2 = R*B^2).
 // Eliminates the 3-pass pack -> cuFFT -> ortho-scale -> unpack fallback and its
 // two [B, M] complex64 temporary buffers.
+template <int R, int B>
+struct LargeHbConfig {
+    static constexpr int M = R * B * B;
+    static constexpr int N = 2 * M;
+    static constexpr int J = R * B;
+    static constexpr int K = B * B;
+    static constexpr int Stride = J + 1;
+    static constexpr int Size = B * Stride;
+    static constexpr int Bytes = Size * static_cast<int>(sizeof(Z));
+    static constexpr int MinThreads = (B == 8 ? 128 : 256);
+    static constexpr int Threads =
+        J > MinThreads ? (((J + 31) / 32) * 32) : MinThreads;
+    static_assert(Threads % 32 == 0 && Threads <= 512 && Threads >= J && Threads >= K);
+    static_assert(Bytes <= 99 * 1024);
+};
+
 template <int R, int B, bool Forward, typename InT, typename OutT>
-__global__ void __launch_bounds__((B == 8 ? 128 : 256))
+__global__ void __launch_bounds__(LargeHbConfig<R, B>::Threads)
     half_bin_large_kernel(
         const InT* in,
         OutT* out,
         const Z* __restrict__ w,
         int64_t rows) {
-    constexpr int M = R * B * B;
-    constexpr int N = 2 * M;
-    constexpr int J = R * B;
-    constexpr int K = B * B;
+    using Cfg = LargeHbConfig<R, B>;
+    constexpr int M = Cfg::M;
+    constexpr int N = Cfg::N;
+    constexpr int J = Cfg::J;
+    constexpr int K = Cfg::K;
     constexpr int Sign = Forward ? 1 : -1;
-    constexpr int Stride = J + 1;
-    constexpr int Size = B * Stride;
-    static_assert(Size * sizeof(Z) <= 40 * 1024);
+    constexpr int Stride = Cfg::Stride;
 
-    __shared__ float2 sm[Size];
+    extern __shared__ float2 sm[];
     const int64_t row = static_cast<int64_t>(blockIdx.x);
     if (row >= rows) return;
     const int t = threadIdx.x;
@@ -223,20 +287,37 @@ __global__ void __launch_bounds__((B == 8 ? 128 : 256))
 }
 
 template <int R, int B, bool Forward, typename InT, typename OutT>
-inline void launch_half_bin_large(
+inline bool launch_half_bin_large(
     const at::Tensor& in, at::Tensor& out, int64_t rows, cudaStream_t stream) {
-    constexpr int M = R * B * B;
-    constexpr int J = R * B;
-    constexpr int Threads = (B == 8 ? 128 : 256);
+    using Cfg = LargeHbConfig<R, B>;
+    constexpr int M = Cfg::M;
+    constexpr int J = Cfg::J;
+    constexpr int Threads = Cfg::Threads;
+    constexpr int Bytes = Cfg::Bytes;
+    if constexpr (Bytes > 48 * 1024) {
+        if (at::cuda::getCurrentDeviceProperties()->sharedMemPerBlockOptin < Bytes) {
+            return false;
+        }
+        cudaFuncAttributes attrs{};
+        C10_CUDA_CHECK(cudaFuncGetAttributes(
+            &attrs, half_bin_large_kernel<R, B, Forward, InT, OutT>));
+        if (attrs.maxDynamicSharedSizeBytes < Bytes) {
+            C10_CUDA_CHECK(cudaFuncSetAttribute(
+                half_bin_large_kernel<R, B, Forward, InT, OutT>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                Bytes));
+        }
+    }
     constexpr int total_roots = 2 * M + J;
     auto roots = at::empty({total_roots}, in.options().dtype(at::kComplexFloat));
     auto* w = reinterpret_cast<Z*>(roots.data_ptr<c10::complex<float>>());
     hb_phases<<<(total_roots + 127) / 128, 128, 0, stream>>>(w, M, J, R);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     unsigned int blocks = checked_grid_1d(rows);
-    half_bin_large_kernel<R, B, Forward, InT, OutT><<<blocks, Threads, 0, stream>>>(
+    half_bin_large_kernel<R, B, Forward, InT, OutT><<<blocks, Threads, Bytes, stream>>>(
         in.data_ptr<InT>(), out.data_ptr<OutT>(), w, rows);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return true;
 }
 
 }  // namespace torchcst::split_fourier::detail::large_hb

@@ -130,11 +130,11 @@ def _nvidia_wheel_include_paths() -> list[str]:
     return paths
 
 
-def _nvidia_wheel_cufft_ldflags() -> list[str]:
-    """Resolve libcufft link flags across pip nvidia-cufft wheels, conda, and system CUDA."""
+def _nvidia_wheel_lib_ldflags(wheel_name: str, lib_name: str) -> list[str]:
+    """Resolve a shared CUDA library's link flags across pip wheels, conda, and system CUDA."""
     search_dirs: list[Path] = []
     site_packages = Path(torch.__file__).resolve().parent.parent
-    wheel_lib = site_packages / "nvidia" / "cufft" / "lib"
+    wheel_lib = site_packages / "nvidia" / wheel_name / "lib"
     if wheel_lib.is_dir():
         search_dirs.append(wheel_lib)
     for env_var in ("CUDA_HOME", "CUDA_PATH"):
@@ -154,11 +154,12 @@ def _nvidia_wheel_cufft_ldflags() -> list[str]:
             if cand.is_dir():
                 search_dirs.append(cand)
 
+    so_name = f"lib{lib_name}.so"
     for lib_dir in search_dirs:
-        if (lib_dir / "libcufft.so").is_file():
-            return [f"-L{lib_dir}", f"-Wl,-rpath,{lib_dir}", "-lcufft"]
+        if (lib_dir / so_name).is_file():
+            return [f"-L{lib_dir}", f"-Wl,-rpath,{lib_dir}", f"-l{lib_name}"]
         versioned = sorted(
-            lib_dir.glob("libcufft.so.*"), key=lambda p: (len(p.name), p.name)
+            lib_dir.glob(f"{so_name}.*"), key=lambda p: (len(p.name), p.name)
         )
         if versioned:
             return [
@@ -166,7 +167,17 @@ def _nvidia_wheel_cufft_ldflags() -> list[str]:
                 f"-Wl,-rpath,{lib_dir}",
                 f"-l:{versioned[0].name}",
             ]
-    return ["-lcufft"]
+    return [f"-l{lib_name}"]
+
+
+def _nvidia_wheel_cufft_ldflags() -> list[str]:
+    """Resolve libcufft link flags across pip nvidia-cufft wheels, conda, and system CUDA."""
+    return _nvidia_wheel_lib_ldflags("cufft", "cufft")
+
+
+def _nvidia_wheel_cublaslt_ldflags() -> list[str]:
+    """Resolve libcublasLt link flags across pip nvidia-cublas wheels, conda, and system CUDA."""
+    return _nvidia_wheel_lib_ldflags("cublas", "cublasLt")
 
 
 @lru_cache(maxsize=8)
@@ -183,11 +194,13 @@ def _load_extension_for_arch(arch_tag: str):
     digest = _source_digest(directory, arch_tag)
     gencode = f"-gencode=arch=compute_{arch_tag},code=sm_{arch_tag}"
     extra_ldflags = []
-    if any(
-        "cufft.h" in path.read_text(encoding="utf-8", errors="ignore")
-        for path in all_sources
-    ):
+    source_texts = [
+        path.read_text(encoding="utf-8", errors="ignore") for path in all_sources
+    ]
+    if any("cufft.h" in text for text in source_texts):
         extra_ldflags.extend(_nvidia_wheel_cufft_ldflags())
+    if any("cublasLt.h" in text for text in source_texts):
+        extra_ldflags.extend(_nvidia_wheel_cublaslt_ldflags())
     return load(
         name=f"torchcst_split_fourier_{digest}_sm{arch_tag}",
         sources=[str(source)],
@@ -234,13 +247,15 @@ class _SplitFourierPackedGridFn(torch.autograd.Function):
         need_dx = bool(ctx.needs_input_grad[0])
         need_dp = bool(ctx.needs_input_grad[1])
         return_weight = bool(retain_weight and need_dx)
-        y, x_hat, w_hat = ext._nufft_packed_fwd(
+        y, x_hat, w_hat, x_scale, w_scale = ext._nufft_packed_fwd(
             x, p, no, ni, prec_enum, return_weight
         )
         ctx.save_for_backward(
             p,
             x_hat if need_dp else None,
             w_hat if return_weight else None,
+            x_scale if need_dp else None,
+            w_scale if return_weight else None,
         )
         ctx.shape = (no, ni, prec_enum)
         ctx.x_dtype = x.dtype
@@ -249,13 +264,13 @@ class _SplitFourierPackedGridFn(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, dy):
-        p, x_hat, w_hat = ctx.saved_tensors
+        p, x_hat, w_hat, x_scale, w_scale = ctx.saved_tensors
         compute_dx = bool(ctx.needs_input_grad[0])
         dy_c = dy.contiguous()
         if dy_c.dtype != ctx.x_dtype:
             dy_c = dy_c.to(ctx.x_dtype)
         dx, dp = get_extension(p.device)._nufft_packed_bwd(
-            dy_c, p, *ctx.shape, x_hat, w_hat, compute_dx
+            dy_c, p, *ctx.shape, x_hat, w_hat, compute_dx, x_scale, w_scale
         )
         return dx, dp, None, None, None, None
 
