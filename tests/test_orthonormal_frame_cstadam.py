@@ -386,3 +386,65 @@ def test_orthonormal_frame_cuda_matches_cpu_reference(dtype, num_layers):
                 rtol=rtol,
                 atol=atol,
             )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_orthonormal_frame_cuda_heterogeneous_foreach_matches_cpu():
+    torch.manual_seed(99)
+    specs = [(16, 12, 32), (24, 16, 48), (12, 20, 24)]
+    layers_cpu = torch.nn.ModuleList(
+        [
+            CSTLinear(
+                chart_presets.regular_grid(no),
+                chart_presets.regular_grid(ni),
+                atoms=atoms,
+                kernel=kernels.split_fourier(),
+                dtype=torch.float32,
+            )
+            for no, ni, atoms in specs
+        ]
+    )
+    layers_gpu = copy.deepcopy(layers_cpu).cuda()
+
+    opt_cpu = CSTAdamW(
+        layers_cpu.parameters(),
+        model=layers_cpu,
+        lr=0.01,
+        betas=(0.9, 0.95),
+        eps=1e-6,
+        amplitude_weight_decay=0.05,
+        orthonormal_frame=True,
+    )
+    opt_gpu = CSTAdamW(
+        layers_gpu.parameters(),
+        model=layers_gpu,
+        lr=0.01,
+        betas=(0.9, 0.95),
+        eps=1e-6,
+        amplitude_weight_decay=0.05,
+        orthonormal_frame=True,
+    )
+
+    for _ in range(5):
+        opt_cpu.zero_grad()
+        opt_gpu.zero_grad()
+        for lc, lg in zip(layers_cpu, layers_gpu, strict=True):
+            g = torch.randn_like(lc.atoms.p)
+            lc.atoms.p.grad = g.clone()
+            lg.atoms.p.grad = g.cuda()
+        opt_cpu.step()
+        opt_gpu.step()
+        for lc, lg in zip(layers_cpu, layers_gpu, strict=True):
+            torch.testing.assert_close(lg.atoms.p.cpu(), lc.atoms.p, rtol=5e-5, atol=5e-5)
+            torch.testing.assert_close(
+                opt_gpu.state[lg.atoms.p]["exp_avg"].cpu(),
+                opt_cpu.state[lc.atoms.p]["exp_avg"],
+                rtol=5e-5,
+                atol=5e-5,
+            )
+            torch.testing.assert_close(
+                opt_gpu.state[lg.atoms.p]["exp_avg_sq"].cpu(),
+                opt_cpu.state[lc.atoms.p]["exp_avg_sq"],
+                rtol=5e-5,
+                atol=5e-5,
+            )
