@@ -43,9 +43,10 @@ class CSTAdamW(AdamW):
         *,
         model: nn.Module,
         amplitude_weight_decay: float = 0.0,
-        movement_penalty: float = 1.0,
+        movement_penalty: float | None = None,
         transport_first: bool = True,
         transport_second: bool = False,
+        orthonormal_frame: bool = False,
         field_lrs=None,
         state_adapter: OptimizerStateAdapter | None = None,
         state_specs=None,
@@ -60,6 +61,10 @@ class CSTAdamW(AdamW):
             raise TypeError("model must be a torch.nn.Module")
         if type(check_finite) is not bool:
             raise TypeError("check_finite must be a bool")
+        if type(orthonormal_frame) is not bool:
+            raise TypeError("orthonormal_frame must be a bool")
+        if movement_penalty is None:
+            movement_penalty = 0.0 if orthonormal_frame else 1.0
         if state_adapter is not None and not isinstance(
             state_adapter, OptimizerStateAdapter
         ):
@@ -73,7 +78,12 @@ class CSTAdamW(AdamW):
         self.check_finite = check_finite
         self._default_amplitude_decay = amplitude_weight_decay
         self._sites = tuple(m for m in model.modules() if isinstance(m, CSTModule))
-        FourierOptions(movement_penalty, transport_first, transport_second).bind(self)
+        FourierOptions(
+            movement_penalty,
+            transport_first,
+            transport_second,
+            orthonormal_frame=orthonormal_frame,
+        ).bind(self)
         self._default_field_lrs = _field_lrs.rates(field_lrs)
         self._field_default_lr = adamw_options.get("lr", 1e-3)
         if self._default_field_lrs and not self._sites:

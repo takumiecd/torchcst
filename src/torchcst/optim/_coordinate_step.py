@@ -67,6 +67,7 @@ class _PreparedFusedFourierStep:
     beta1: float = 0.0
     beta2: float = 0.0
     alpha: float = 0.0
+    use_torch_reference: bool = False
 
 
 def _collapse_uniform(values):
@@ -150,6 +151,7 @@ class _FusedFourierFastCache:
         penalty: float,
         transport_first: bool,
         transport_second: bool,
+        orthonormal_frame: bool,
         executor_mod,
     ):
         self.valid = True
@@ -187,6 +189,7 @@ class _FusedFourierFastCache:
         self.penalty = penalty
         self.transport_first = transport_first
         self.transport_second = transport_second
+        self.orthonormal_frame = orthonormal_frame
         self.executor_mod = executor_mod
         self.pending_grads = None
         self.pending_token = None
@@ -365,6 +368,7 @@ class _FusedFourierFastCache:
                     transport_first=self.transport_first,
                     transport_second=self.transport_second,
                     field_ratios=ratios,
+                    orthonormal_frame=self.orthonormal_frame,
                 )
             return
 
@@ -403,6 +407,7 @@ class _FusedFourierFastCache:
                 transport_first=self.transport_first,
                 transport_second=self.transport_second,
                 field_ratios_list=self.field_ratios_arg,
+                orthonormal_frame=self.orthonormal_frame,
             )
 
 
@@ -590,6 +595,7 @@ def _maybe_build_fused_fourier_cache(
         penalty=float(options.movement_penalty),
         transport_first=bool(options.transport_first),
         transport_second=bool(options.transport_second),
+        orthonormal_frame=bool(options.orthonormal_frame),
         executor_mod=executor_mod,
     )
     optimizer.__dict__["_fused_fourier_cache"] = cache
@@ -683,7 +689,10 @@ def _can_use_fused_fourier_cuda(
         options.movement_penalty > 0
         or options.transport_first
         or options.transport_second
+        or options.orthonormal_frame
     ):
+        return False
+    if is_rmsprop and options.orthonormal_frame:
         return False
     if (
         not point.is_cuda
@@ -850,6 +859,43 @@ def prepare_atom_steps(
                         beta1=beta1,
                         beta2=beta2,
                         alpha=alpha,
+                    )
+                )
+                continue
+            if (
+                fourier_options is not None
+                and fourier_options.orthonormal_frame
+            ):
+                if is_rmsprop:
+                    raise ValueError(
+                        "orthonormal_frame is only supported for CSTAdam and CSTAdamW"
+                    )
+                if fused_fourier is None:
+                    raise ValueError(
+                        "orthonormal_frame requires CSTAdam or CSTAdamW"
+                    )
+                if capturable:
+                    raise ValueError(
+                        "Split Fourier CUDA Graph capture requires CUDA-eligible parameters"
+                    )
+                fused_fourier.append(
+                    _PreparedFusedFourierStep(
+                        site=site,
+                        point=point,
+                        grad=point.grad,
+                        lr=float(rate),
+                        eps=float(group["eps"]),
+                        widths=(int(widths[0]), int(widths[1])),
+                        field_ratios=_fourier_field_ratios(field_ratios),
+                        amplitude_weight_decay=float(
+                            group.get("amplitude_weight_decay", 0.0)
+                        ),
+                        capturable=capturable,
+                        fused=bool(group.get("fused", False)),
+                        is_rmsprop=False,
+                        beta1=float(group["betas"][0]),
+                        beta2=float(group["betas"][1]),
+                        use_torch_reference=True,
                     )
                 )
                 continue
@@ -1119,21 +1165,60 @@ def run_fused_fourier_steps(optimizer, fused_steps, *, is_rmsprop: bool) -> None
         cache.execute(g_list)
         return
 
-    from torchcst._backends.cuda.algorithms.split_fourier_update import (
-        executor as _fourier_cuda_executor,
-    )
     from torchcst._backends.torch import finite
 
     options = optimizer._fourier_options
     penalty = float(options.movement_penalty)
     transport_first = bool(options.transport_first)
     transport_second = bool(options.transport_second)
+    orthonormal_frame = bool(options.orthonormal_frame)
     check_finite = finite.checks_enabled()
+
+    torch_ref_steps = [item for item in fused_steps if item.use_torch_reference]
+    cuda_steps = [item for item in fused_steps if not item.use_torch_reference]
+
+    if torch_ref_steps:
+        from torchcst._backends.torch.updates import fourier_moments
+
+        ref_states = []
+        for item in torch_ref_steps:
+            p = item.point
+            st = optimizer.state[p]
+            fourier_moments.step_orthonormal_frame(
+                p,
+                item.grad,
+                st,
+                lr=item.lr,
+                betas=(item.beta1, item.beta2),
+                eps=item.eps,
+                movement_penalty=penalty,
+                amplitude_weight_decay=item.amplitude_weight_decay,
+                widths=item.widths,
+                transport_first=transport_first,
+                field_ratios=item.field_ratios,
+                capturable=item.capturable,
+                fused=item.fused,
+            )
+            if check_finite:
+                ref_states.append(st["exp_avg"])
+                ref_states.append(st["exp_avg_sq"])
+        if check_finite:
+            if finite.first_nonfinite([item.point for item in torch_ref_steps]) is not None:
+                raise FloatingPointError("non-finite CST parameter update")
+            if finite.first_nonfinite(ref_states) is not None:
+                raise FloatingPointError("non-finite Split Fourier optimizer state")
+
+    if not cuda_steps:
+        return
+
+    from torchcst._backends.cuda.algorithms.split_fourier_update import (
+        executor as _fourier_cuda_executor,
+    )
 
     entries = []
     state_tensors = []
     any_cuda_step = False
-    for item in fused_steps:
+    for item in cuda_steps:
         p = item.point
         st = optimizer.state[p]
         if len(st) == 0:
@@ -1209,6 +1294,7 @@ def run_fused_fourier_steps(optimizer, fused_steps, *, is_rmsprop: bool) -> None
                 transport_first=transport_first,
                 transport_second=transport_second,
                 field_ratios=item.field_ratios,
+                orthonormal_frame=orthonormal_frame,
             )
     else:
         p_list = [p for _, p, _, _, _, _ in entries]
@@ -1271,17 +1357,18 @@ def run_fused_fourier_steps(optimizer, fused_steps, *, is_rmsprop: bool) -> None
                 transport_first=transport_first,
                 transport_second=transport_second,
                 field_ratios_list=field_ratios_arg,
+                orthonormal_frame=orthonormal_frame,
             )
 
     if check_finite:
-        if finite.first_nonfinite([item.point for item in fused_steps]) is not None:
+        if finite.first_nonfinite([item.point for item in cuda_steps]) is not None:
             raise FloatingPointError("non-finite CST parameter update")
         if finite.first_nonfinite(state_tensors) is not None:
             raise FloatingPointError("non-finite Split Fourier optimizer state")
-    elif optimizer.check_finite is False:
+    elif optimizer.check_finite is False and not torch_ref_steps:
         _maybe_build_fused_fourier_cache(
             optimizer,
-            fused_steps,
+            cuda_steps,
             is_rmsprop=is_rmsprop,
             executor_mod=_fourier_cuda_executor,
         )
