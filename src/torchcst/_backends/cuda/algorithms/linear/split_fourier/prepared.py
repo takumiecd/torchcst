@@ -43,40 +43,40 @@ class PreparedSplitFourierLinear:
     """Fast binding-owned execution program for Split Fourier CUDA Linear."""
 
     __slots__ = (
-        "_binding",
-        "_dispatcher",
-        "_cached",
-        "_state",
         "_algorithm",
-        "_recipe",
-        "_binding_selector",
-        "_dispatcher_selector",
-        "_registry",
+        "_allowed_input_dtypes",
         "_atom_state",
         "_atoms",
-        "_param",
-        "_param_shape",
-        "_layout_version",
-        "_device",
-        "_output_chart",
-        "_input_chart",
-        "_kernel",
-        "_fixed_cache",
-        "_fixed_signature",
-        "_fixed_roots",
-        "_out_features",
-        "_in_features",
-        "_mode",
-        "_precision",
-        "_retain_weight",
-        "_is_exact",
-        "_is_nufft_weight",
-        "_allowed_input_dtypes",
+        "_binding",
+        "_binding_selector",
+        "_cached",
         "_check_autocast",
         "_check_tf32",
+        "_device",
+        "_dispatcher",
+        "_dispatcher_selector",
         "_execute_fn",
-        "_resolve_exact_mode",
+        "_fixed_cache",
+        "_fixed_roots",
+        "_fixed_signature",
+        "_in_features",
+        "_input_chart",
+        "_is_exact",
+        "_is_nufft_weight",
+        "_kernel",
+        "_layout_version",
         "_linear_inputs_type",
+        "_mode",
+        "_out_features",
+        "_output_chart",
+        "_param",
+        "_param_shape",
+        "_precision",
+        "_recipe",
+        "_registry",
+        "_resolve_exact_mode",
+        "_retain_weight",
+        "_state",
     )
 
     def __init__(
@@ -143,9 +143,7 @@ class PreparedSplitFourierLinear:
     def _precision_ok(self) -> bool:
         if self._check_autocast and torch.is_autocast_enabled():
             return False
-        if self._check_tf32 and torch.backends.cuda.matmul.allow_tf32:
-            return False
-        return True
+        return not (self._check_tf32 and torch.backends.cuda.matmul.allow_tf32)
 
     def _eager_guard_ok(self, binding) -> bool:
         if binding is not self._binding:
@@ -192,18 +190,19 @@ class PreparedSplitFourierLinear:
         ):
             return False
         fixed_cache = self._fixed_cache
-        if fixed_cache is not None and fixed_cache.guard is not None:
-            if fixed_cache.current(self._fixed_roots) is not self._fixed_signature:
-                return False
-        state = self._state
         if (
+            fixed_cache is not None
+            and fixed_cache.guard is not None
+            and fixed_cache.current(self._fixed_roots) is not self._fixed_signature
+        ):
+            return False
+        state = self._state
+        return not (
             state.binding is not binding
             or state.algorithm is not self._algorithm
             or state.recipe != self._recipe
             or state.source_layout_version != self._layout_version
-        ):
-            return False
-        return True
+        )
 
     def _resolve_mode(self, batch: int) -> str:
         if not self._is_exact:

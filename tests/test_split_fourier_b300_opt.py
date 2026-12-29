@@ -242,7 +242,9 @@ def test_custom_op_autograd_and_compile_fullgraph_cpu_stub(
     monkeypatch, precision, prec_enum, retain_weight
 ):
     """Verify autograd + torch.compile(fullgraph=True) tracing of packed custom_op on CPU stub."""
-    from torchcst._backends.cuda.algorithms.linear.split_fourier import executor as sf_exec
+    from torchcst._backends.cuda.algorithms.linear.split_fourier import (
+        executor as sf_exec,
+    )
 
     if not hasattr(torch.library, "custom_op"):
         pytest.skip("requires torch.library.custom_op")
