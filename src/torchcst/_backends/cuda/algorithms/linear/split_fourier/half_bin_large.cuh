@@ -522,7 +522,7 @@ inline bool launch_half_bin_large(
             Bytes,
             dev_idx));
     }
-    auto roots = get_cached_hb_phases(dev_idx, M, J, R, in.options(), stream);
+    at::Tensor roots = get_cached_hb_phases(dev_idx, M, J, R, in.options(), stream);
     const auto* w = reinterpret_cast<const Z*>(roots.data_ptr<c10::complex<float>>());
     unsigned int blocks = checked_grid_1d(rows);
     half_bin_large_kernel<R, B, Forward, InT, OutT><<<blocks, Threads, Bytes, stream>>>(
