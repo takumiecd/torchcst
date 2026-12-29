@@ -28,7 +28,13 @@ class _MomentOptimizer(CSTOptimizer):
 
 
 class CSTAdam(_MomentOptimizer):
-    """Adam with a per-table movement penalty on Split Fourier atoms."""
+    """Adam with Split Fourier movement penalty or orthonormal tangent-frame updates.
+
+    Set ``orthonormal_frame=True`` for Algorithm 1': Adam in each atom's
+    orthonormal tangent frame ``U_r`` with Variable-Projection / Gr(1, N)
+    conic retraction, guard-free contractive first-moment transport
+    ``U_+^T U_-``, and canonical ``movement_penalty=0.0`` when left unset.
+    """
 
     _is_rmsprop = False
 
@@ -40,14 +46,24 @@ class CSTAdam(_MomentOptimizer):
         lr=1e-3,
         betas=(0.9, 0.999),
         eps=1e-8,
-        movement_penalty=1.0,
+        movement_penalty=None,
         transport_first=True,
         transport_second=False,
+        orthonormal_frame=False,
         check_finite=False,
         field_lrs=None,
         **adam_options,
     ):
-        options = FourierOptions(movement_penalty, transport_first, transport_second)
+        if type(orthonormal_frame) is not bool:
+            raise TypeError("orthonormal_frame must be a bool")
+        if movement_penalty is None:
+            movement_penalty = 0.0 if orthonormal_frame else 1.0
+        options = FourierOptions(
+            movement_penalty,
+            transport_first,
+            transport_second,
+            orthonormal_frame=orthonormal_frame,
+        )
         base = torch.optim.Adam(params, lr=lr, betas=betas, eps=eps, **adam_options)
         super().__init__(
             base, model=model, check_finite=check_finite, field_lrs=field_lrs

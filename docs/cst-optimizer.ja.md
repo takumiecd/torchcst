@@ -44,6 +44,32 @@ AMSGrad なしで最小化する。通常の重み減衰には別グループを
 正則化の強さと輸送の設定を揃える。勾配がないテーブルは更新しない。
 学習率がゼロでもモーメントとステップ数は更新する。
 
+### 正規直交接フレームモード（`orthonormal_frame=True`）
+
+`CSTAdam` または `CSTAdamW` に `orthonormal_frame=True` を指定すると、生の
+Atom 座標ではなく各 Atom の正規直交 5 フレーム $U_r(\xi_r)$（$U_r^\top U_r = I_5$）
+上で Adam を実行する。
+
+- `movement_penalty` を省略すると既定値は `0.0`（正則化なしの標準更新）に
+  なる。`orthonormal_frame=False` の既定値は引き続き `1.0` である。
+- 座標勾配 $g_r$ からフレーム勾配 $\tilde g_r = U_r^\top G_W = S_r^{-1} g_r$
+  を復元する（$a_r = 0$ でも振幅成分 $\tilde g_{r,0} = g_{r,0}$ は厳密であり、
+  `p.grad` 自体は書き換えない）。
+- 現在ステップのバイアス補正済み RMS による標準 Adam でフレーム提案
+  $\tilde d_r = (\tilde d_{r,a}, v_r)$ を計算し、振幅を
+  $a_r' = a_r + \tilde d_{r,a} - \eta \lambda_{\mathrm{wd}} a_r$、
+  幾何座標を Variable Projection / $\mathrm{Gr}(1, N)$ 接空間レトラクション
+  $w_r = \frac{a_r'}{(a_r')^2 + \|v_r\|_2^2} v_r$
+  （$\|w_r\|_2 = \tfrac{1}{2}\sin(2\phi_r) \le \tfrac{1}{2}$）に
+  $Q_r(\xi_r)^{-1/2}$ を掛けて更新する。
+- 一次モーメント輸送は振幅除算やクリップ閾値を持たない縮小写像
+  $\tilde M_{t,r} = (U_+^\top U_-)\tilde M_{t,r}^{\rm new}$
+  （$\|U_+^\top U_-\|_{\rm op} \le 1$）を使う。二次モーメントはその場に保持する
+  （`transport_second=True` との併用は拒否する）。
+- CPU/Torch 参照経路と融合 CUDA カーネル（単一テーブル・マルチテンソル双方）の
+  両方でネイティブ実行でき、checkpoint の `cst` manifest に
+  `"orthonormal_frame": True` を記録して座標空間版との混用を防ぐ。
+
 ## CSTAdamW: 単一のPyTorch lifecycle
 
 `CSTAdamW(params, model=model, ...)`（PyTorch 2.6+）はAdamWを継承し、
