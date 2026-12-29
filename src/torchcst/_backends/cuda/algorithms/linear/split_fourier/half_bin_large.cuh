@@ -3,7 +3,13 @@
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
+
+#include <atomic>
+#include <mutex>
+#include <type_traits>
+#include <unordered_map>
 
 #include "arch_traits.cuh"
 
@@ -183,8 +189,102 @@ struct LargeHbConfig {
     static constexpr int Threads =
         J > MinThreads ? (((J + 31) / 32) * 32) : MinThreads;
     static_assert(Threads % 32 == 0 && Threads <= 512 && Threads >= J && Threads >= K);
+    static_assert(M % 4 == 0 && N % 8 == 0);
     static_assert(Bytes <= 99 * 1024);
 };
+
+struct HbPhasesKey {
+    int dev_idx;
+    int m;
+    int j;
+    int r;
+    bool operator==(const HbPhasesKey& o) const {
+        return dev_idx == o.dev_idx && m == o.m && j == o.j && r == o.r;
+    }
+};
+
+struct HbPhasesKeyHash {
+    size_t operator()(const HbPhasesKey& k) const {
+        size_t h = static_cast<size_t>(k.dev_idx) * 0x9e3779b97f4a7c15ULL;
+        h ^= static_cast<size_t>(k.m) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(k.j) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(k.r) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct HbPhasesEntry {
+    at::Tensor tensor;
+    cudaStream_t creator_stream = nullptr;
+    cudaEvent_t ready_event = nullptr;
+    bool is_ready = false;
+};
+
+struct HbPhasesCache {
+    std::mutex mu;
+    std::unordered_map<HbPhasesKey, HbPhasesEntry, HbPhasesKeyHash> entries;
+};
+
+inline at::Tensor get_cached_hb_phases(
+    int dev_idx, int m, int j, int r, const at::TensorOptions& options, cudaStream_t stream) {
+    static HbPhasesCache* cache = new HbPhasesCache();
+    if (dev_idx < 0) {
+        C10_CUDA_CHECK(cudaGetDevice(&dev_idx));
+    }
+    const HbPhasesKey key{dev_idx, m, j, r};
+
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool is_capturing =
+        (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess) &&
+        (cap_status != cudaStreamCaptureStatusNone);
+
+    {
+        std::lock_guard<std::mutex> lock(cache->mu);
+        auto it = cache->entries.find(key);
+        if (it != cache->entries.end()) {
+            HbPhasesEntry& entry = it->second;
+            if (!entry.is_ready && !is_capturing && entry.ready_event != nullptr) {
+                if (cudaEventQuery(entry.ready_event) == cudaSuccess) {
+                    entry.is_ready = true;
+                    cudaEventDestroy(entry.ready_event);
+                    entry.ready_event = nullptr;
+                } else if (stream != entry.creator_stream) {
+                    C10_CUDA_CHECK(cudaStreamWaitEvent(stream, entry.ready_event, 0));
+                }
+            }
+            if (entry.is_ready || stream == entry.creator_stream || !is_capturing) {
+                return entry.tensor;
+            }
+        }
+    }
+
+    const int total_roots = 2 * m + j;
+    auto roots = at::empty({total_roots}, options.dtype(at::kComplexFloat));
+    auto* w = reinterpret_cast<Z*>(roots.data_ptr<c10::complex<float>>());
+    hb_phases<<<(total_roots + 127) / 128, 128, 0, stream>>>(w, m, j, r);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    if (!is_capturing) {
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess) {
+            if (cudaEventRecord(ev, stream) != cudaSuccess) {
+                cudaEventDestroy(ev);
+                ev = nullptr;
+            }
+        }
+        std::lock_guard<std::mutex> lock(cache->mu);
+        if (cache->entries.size() < 256) {
+            const bool inserted = cache->entries.emplace(
+                key, HbPhasesEntry{roots, stream, ev, ev == nullptr}).second;
+            if (!inserted && ev != nullptr) {
+                cudaEventDestroy(ev);
+            }
+        } else if (ev != nullptr) {
+            cudaEventDestroy(ev);
+        }
+    }
+    return roots;
+}
 
 template <int R, int B, bool Forward, typename InT, typename OutT>
 __global__ void __launch_bounds__(LargeHbConfig<R, B>::Threads)
@@ -209,31 +309,88 @@ __global__ void __launch_bounds__(LargeHbConfig<R, B>::Threads)
     OutT* out_row = out + row * N;
     const Z* w_hb = w + M + J;
 
+    // Stage input row into sm[] with coalesced 128-bit uint4 (8x BF16) /
+    // float4 (4x FP32) global loads, eliminating strided pair reads in inverse
+    // and scalar 2B loads in forward BF16.
+    const bool aligned_in = ((reinterpret_cast<uintptr_t>(in_row) & 15u) == 0u);
+    if constexpr (std::is_same_v<InT, at::BFloat16>) {
+        if (aligned_in) {
+            const uint4* in_v = reinterpret_cast<const uint4*>(in_row);
+            float4* sm4 = reinterpret_cast<float4*>(sm);
+            constexpr int kVecs = M >> 2;  // N / 8
+            for (int i = t; i < kVecs; i += Cfg::Threads) {
+                const uint4 v = __ldg(in_v + i);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                const float2 f0 =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+                const float2 f1 =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+                const float2 f2 =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
+                const float2 f3 =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
+                sm4[2 * i + 0] = make_float4(f0.x, f0.y, f1.x, f1.y);
+                sm4[2 * i + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+#else
+                (void)v;
+                (void)sm4;
+#endif
+            }
+        } else {
+            float* sm_f = reinterpret_cast<float*>(sm);
+            for (int i = t; i < N; i += Cfg::Threads) {
+                sm_f[i] = load_as_float(in_row + i);
+            }
+        }
+    } else {
+        if (aligned_in) {
+            const float4* in_v = reinterpret_cast<const float4*>(in_row);
+            float4* sm4 = reinterpret_cast<float4*>(sm);
+            constexpr int kVecs = M >> 1;  // N / 4
+            for (int i = t; i < kVecs; i += Cfg::Threads) {
+                sm4[i] = __ldg(in_v + i);
+            }
+        } else {
+            float* sm_f = reinterpret_cast<float*>(sm);
+            for (int i = t; i < N; i += Cfg::Threads) {
+                sm_f[i] = load_as_float(in_row + i);
+            }
+        }
+    }
+    __syncthreads();
+
+    Z x1[B];
     if (t < J) {
-        Z x[B];
+        if constexpr (Forward) {
+            const float* sm_f = reinterpret_cast<const float*>(sm);
 #pragma unroll
-        for (int u = 0; u < B; ++u) {
-            const int idx = t + u * J;
-            if constexpr (Forward) {
-                const float x0 = load_as_float(in_row + idx);
-                const float x1 = load_as_float(in_row + idx + M);
+            for (int u = 0; u < B; ++u) {
+                const int idx = t + u * J;
+                const float x0 = sm_f[idx];
+                const float x1_v = sm_f[idx + M];
                 const Z rot = w_hb[idx];
-                x[u] = {fmaf(x0, rot.x, -x1 * rot.y), fmaf(x0, rot.y, x1 * rot.x)};
-            } else {
+                x1[u] = {fmaf(x0, rot.x, -x1_v * rot.y), fmaf(x0, rot.y, x1_v * rot.x)};
+            }
+        } else {
+#pragma unroll
+            for (int u = 0; u < B; ++u) {
+                const int idx = t + u * J;
                 if (idx < (M >> 1)) {
-                    const int k = 2 * idx;
-                    x[u] = load_pair_as_float2<InT>(in_row, k);
+                    x1[u] = sm[2 * idx];
                 } else {
-                    const int k = 2 * (M - 1 - idx) + 1;
-                    const float2 p = load_pair_as_float2<InT>(in_row, k);
-                    x[u] = {p.x, -p.y};
+                    const Z p = sm[2 * (M - 1 - idx) + 1];
+                    x1[u] = {p.x, -p.y};
                 }
             }
         }
-        small<B, Sign>(x);
+        small<B, Sign>(x1);
+    }
+    __syncthreads();
+
+    if (t < J) {
 #pragma unroll
         for (int a = 0; a < B; ++a) {
-            sm[a * Stride + t] = (a == 0 ? x[a] : tw<Sign>(x[a], w[a * J + t]));
+            sm[a * Stride + t] = (a == 0 ? x1[a] : tw<Sign>(x1[a], w[a * J + t]));
         }
     }
     __syncthreads();
@@ -253,20 +410,24 @@ __global__ void __launch_bounds__(LargeHbConfig<R, B>::Threads)
     }
     __syncthreads();
 
+    Z x3[R];
     if (t < K) {
         const int a = t % B;
         const int b = t / B;
         const Z* base = sm + a * Stride + b * R;
-        Z x[R];
 #pragma unroll
-        for (int r = 0; r < R; ++r) x[r] = base[r];
-        small<R, Sign>(x);
+        for (int r = 0; r < R; ++r) x3[r] = base[r];
+        small<R, Sign>(x3);
+    }
+    __syncthreads();
+
+    if (t < K) {
         const float scale = rsqrtf(static_cast<float>(M));
+        if constexpr (Forward) {
 #pragma unroll
-        for (int c = 0; c < R; ++c) {
-            const int q = t + K * c;
-            Z v = {scale * x[c].x, scale * x[c].y};
-            if constexpr (Forward) {
+            for (int c = 0; c < R; ++c) {
+                const int q = t + K * c;
+                Z v = {scale * x3[c].x, scale * x3[c].y};
                 int k;
                 if (q < (M >> 1)) {
                     k = 2 * q;
@@ -274,13 +435,68 @@ __global__ void __launch_bounds__(LargeHbConfig<R, B>::Threads)
                     k = 2 * (M - 1 - q) + 1;
                     v.y = -v.y;
                 }
-                store_pair_from_float2<OutT>(out_row, k, v.x, v.y);
-            } else {
+                sm[k] = v;
+            }
+        } else {
+            float* sm_f = reinterpret_cast<float*>(sm);
+#pragma unroll
+            for (int c = 0; c < R; ++c) {
+                const int q = t + K * c;
+                const Z v = {scale * x3[c].x, scale * x3[c].y};
                 const Z rot = w_hb[q];
-                const float y0 = fmaf(v.x, rot.x, v.y * rot.y);
-                const float y1 = fmaf(-v.x, rot.y, v.y * rot.x);
-                store_from_float(out_row + q, y0);
-                store_from_float(out_row + q + M, y1);
+                sm_f[q] = fmaf(v.x, rot.x, v.y * rot.y);
+                sm_f[q + M] = fmaf(-v.x, rot.y, v.y * rot.x);
+            }
+        }
+    }
+    __syncthreads();
+
+    // Flush staged output row with coalesced 128-bit uint4 (8x BF16) /
+    // float4 (4x FP32) global stores.
+    const bool aligned_out = ((reinterpret_cast<uintptr_t>(out_row) & 15u) == 0u);
+    if constexpr (std::is_same_v<OutT, at::BFloat16>) {
+        if (aligned_out) {
+            uint4* out_v = reinterpret_cast<uint4*>(out_row);
+            const float4* sm4 = reinterpret_cast<const float4*>(sm);
+            constexpr int kVecs = M >> 2;  // N / 8
+            for (int i = t; i < kVecs; i += Cfg::Threads) {
+                const float4 v0 = sm4[2 * i + 0];
+                const float4 v1 = sm4[2 * i + 1];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                const __nv_bfloat162 b0 = __floats2bfloat162_rn(v0.x, v0.y);
+                const __nv_bfloat162 b1 = __floats2bfloat162_rn(v0.z, v0.w);
+                const __nv_bfloat162 b2 = __floats2bfloat162_rn(v1.x, v1.y);
+                const __nv_bfloat162 b3 = __floats2bfloat162_rn(v1.z, v1.w);
+                uint4 pack;
+                pack.x = *reinterpret_cast<const uint32_t*>(&b0);
+                pack.y = *reinterpret_cast<const uint32_t*>(&b1);
+                pack.z = *reinterpret_cast<const uint32_t*>(&b2);
+                pack.w = *reinterpret_cast<const uint32_t*>(&b3);
+                out_v[i] = pack;
+#else
+                (void)v0;
+                (void)v1;
+                (void)out_v;
+#endif
+            }
+        } else {
+            const float* sm_f = reinterpret_cast<const float*>(sm);
+            for (int i = t; i < N; i += Cfg::Threads) {
+                store_from_float(out_row + i, sm_f[i]);
+            }
+        }
+    } else {
+        if (aligned_out) {
+            float4* out_v = reinterpret_cast<float4*>(out_row);
+            const float4* sm4 = reinterpret_cast<const float4*>(sm);
+            constexpr int kVecs = M >> 1;  // N / 4
+            for (int i = t; i < kVecs; i += Cfg::Threads) {
+                out_v[i] = sm4[i];
+            }
+        } else {
+            const float* sm_f = reinterpret_cast<const float*>(sm);
+            for (int i = t; i < N; i += Cfg::Threads) {
+                store_from_float(out_row + i, sm_f[i]);
             }
         }
     }
@@ -294,25 +510,20 @@ inline bool launch_half_bin_large(
     constexpr int J = Cfg::J;
     constexpr int Threads = Cfg::Threads;
     constexpr int Bytes = Cfg::Bytes;
+    const int dev_idx = in.device().index();
     if constexpr (Bytes > 48 * 1024) {
-        if (at::cuda::getCurrentDeviceProperties()->sharedMemPerBlockOptin < Bytes) {
+        if (current_max_optin_smem_bytes(dev_idx) < Bytes) {
             return false;
         }
-        cudaFuncAttributes attrs{};
-        C10_CUDA_CHECK(cudaFuncGetAttributes(
-            &attrs, half_bin_large_kernel<R, B, Forward, InT, OutT>));
-        if (attrs.maxDynamicSharedSizeBytes < Bytes) {
-            C10_CUDA_CHECK(cudaFuncSetAttribute(
-                half_bin_large_kernel<R, B, Forward, InT, OutT>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                Bytes));
-        }
+        static std::atomic<uint64_t> smem_configured{0ULL};
+        C10_CUDA_CHECK(ensure_dynamic_smem_bitmask(
+            smem_configured,
+            half_bin_large_kernel<R, B, Forward, InT, OutT>,
+            Bytes,
+            dev_idx));
     }
-    constexpr int total_roots = 2 * M + J;
-    auto roots = at::empty({total_roots}, in.options().dtype(at::kComplexFloat));
-    auto* w = reinterpret_cast<Z*>(roots.data_ptr<c10::complex<float>>());
-    hb_phases<<<(total_roots + 127) / 128, 128, 0, stream>>>(w, M, J, R);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    auto roots = get_cached_hb_phases(dev_idx, M, J, R, in.options(), stream);
+    const auto* w = reinterpret_cast<const Z*>(roots.data_ptr<c10::complex<float>>());
     unsigned int blocks = checked_grid_1d(rows);
     half_bin_large_kernel<R, B, Forward, InT, OutT><<<blocks, Threads, Bytes, stream>>>(
         in.data_ptr<InT>(), out.data_ptr<OutT>(), w, rows);

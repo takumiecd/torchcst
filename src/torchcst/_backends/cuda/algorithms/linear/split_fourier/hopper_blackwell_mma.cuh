@@ -8,7 +8,7 @@
 // Execution tier summary across NVIDIA SM80 .. SM120a:
 //   - SM80 / SM86 / SM89 : cp.async + warp-level mma.sync
 //   - SM90a              : TMA (cp.async.bulk) + warpgroup WGMMA
-//   - SM100a             : TMA (cp.async.bulk) + 5th-gen tcgen05 / TMEM
+//   - SM100a / SM103a    : TMA (cp.async.bulk) + 5th-gen tcgen05 / TMEM
 //   - SM120a (RTX PRO 6000 / RTX 5090):
 //       Workstation/GeForce Blackwell has NO TMEM and NO tcgen05!
 //       It explicitly uses TMA (cp.async.bulk.shared::cta) + warp-level
@@ -16,7 +16,11 @@
 //       L2 swizzle groups (kL2SwizzleGroupM = 12) for 96-128 MB L2 & GDDR7.
 // -----------------------------------------------------------------------------
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000) && defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#if defined(__CUDA_ARCH__) && (                                                                    \
+    ((__CUDA_ARCH__ == 1000) && defined(__CUDA_ARCH_FEAT_SM100_ALL)) ||                            \
+    ((__CUDA_ARCH__ == 1010) && defined(__CUDA_ARCH_FEAT_SM101_ALL)) ||                            \
+    ((__CUDA_ARCH__ == 1030) &&                                                                    \
+     (defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL))))
 #define TORCHCST_SPLIT_FOURIER_HAS_TCGEN05 1
 #else
 #define TORCHCST_SPLIT_FOURIER_HAS_TCGEN05 0
@@ -47,7 +51,7 @@ enum class MmaBackend : int {
     FALLBACK_SIMT = 0,
     AMPERE_ADA_MMA_SYNC = 1,    // SM80 / SM86 / SM89: cp.async + mma.sync
     HOPPER_TMA_WGMMA = 2,       // SM90a: TMA + WGMMA
-    BLACKWELL_SM100_TCGEN05 = 3,// SM100a: TMA + tcgen05/TMEM
+    BLACKWELL_SM100_TCGEN05 = 3,// SM100a / SM103a: TMA + tcgen05/TMEM
     BLACKWELL_SM120_TMA_MMA = 4 // SM120a+: TMA + mma.sync (NO TMEM/tcgen05)
 };
 
@@ -549,10 +553,10 @@ __device__ __forceinline__ void wgmma_m64n64k8_tf32_ss(
 }
 
 // =============================================================================
-// 6. Datacenter Blackwell sm_100a TCGen05 / TMEM Primitives (PTX ISA 8.7+)
+// 6. Datacenter Blackwell sm_100a / sm_103a TCGen05 / TMEM Primitives (PTX 8.7+)
 // =============================================================================
-// Strictly compiled ONLY on sm_100a (B200 / GB200). Never emitted on sm_120a
-// (workstation/GeForce Blackwell has no TMEM hardware).
+// Strictly compiled ONLY on sm_100a / sm_101a / sm_103a (B200 / GB200 / B300).
+// Never emitted on sm_120a (workstation/GeForce Blackwell has no TMEM hardware).
 
 // Encodes a 64-bit Blackwell UMMA/tcgen05 SMEM descriptor (version=1 at bit 46,
 // 3-bit swizzle layout type at bits [63:61]: 0=NONE, 2=128B, 4=64B, 6=32B).

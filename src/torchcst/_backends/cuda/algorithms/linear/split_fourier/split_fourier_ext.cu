@@ -8,6 +8,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAStream.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -36,6 +37,7 @@ using torchcst::split_fourier::PrecisionMode;
 using torchcst::split_fourier::cublas_gemm_ex_raw;
 using torchcst::split_fourier::cublaslt_fp8_gemm;
 using torchcst::split_fourier::current_sm_arch;
+using torchcst::split_fourier::dual_quantize_and_transpose_fp8;
 using torchcst::split_fourier::quantize_to_fp8;
 using torchcst::split_fourier::transpose_fp8;
 using torchcst::split_fourier::transpose_quantize_to_fp8;
@@ -987,6 +989,71 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_weight_li
     return std::make_tuple(std::move(dx), std::move(dp));
 }
 
+// -----------------------------------------------------------------------------
+// CUDA-Graph-safe dual-stream overlap primitives
+// -----------------------------------------------------------------------------
+struct OverlapEvents {
+    cudaEvent_t fork = nullptr;
+    cudaEvent_t join = nullptr;
+};
+
+struct TlsOverlapPool {
+    static constexpr int kMaxDevices = 64;
+    struct Entry {
+        OverlapEvents ev{};
+        bool streams_init = false;
+        std::optional<c10::cuda::CUDAStream> aux_a;
+        std::optional<c10::cuda::CUDAStream> aux_b;
+    };
+    Entry per_dev[kMaxDevices];
+};
+
+inline TlsOverlapPool::Entry* get_overlap_entry(int dev_idx) {
+    // Heap-allocated per thread so CUDA events/streams are never torn down after CUDA exit.
+    thread_local TlsOverlapPool* pool = new TlsOverlapPool();
+    if (dev_idx < 0 || dev_idx >= TlsOverlapPool::kMaxDevices) {
+        return nullptr;
+    }
+    auto& e = pool->per_dev[dev_idx];
+    if (e.ev.fork == nullptr) {
+        C10_CUDA_CHECK(cudaEventCreateWithFlags(&e.ev.fork, cudaEventDisableTiming));
+    }
+    if (e.ev.join == nullptr) {
+        C10_CUDA_CHECK(cudaEventCreateWithFlags(&e.ev.join, cudaEventDisableTiming));
+    }
+    if (!e.streams_init) {
+        e.aux_a.emplace(c10::cuda::getStreamFromPool(/*isHighPriority=*/false, dev_idx));
+        e.aux_b.emplace(c10::cuda::getStreamFromPool(/*isHighPriority=*/false, dev_idx));
+        e.streams_init = true;
+    }
+    return &e;
+}
+
+struct ScopedStreamJoin {
+    cudaStream_t main_s = nullptr;
+    cudaEvent_t join_ev = nullptr;
+    bool active = false;
+
+    void arm(cudaStream_t m, cudaEvent_t j) {
+        main_s = m;
+        join_ev = j;
+        active = true;
+    }
+
+    void join_now() {
+        if (active) {
+            active = false;
+            C10_CUDA_CHECK(cudaStreamWaitEvent(main_s, join_ev, 0));
+        }
+    }
+
+    ~ScopedStreamJoin() {
+        if (active) {
+            cudaStreamWaitEvent(main_s, join_ev, 0);
+        }
+    }
+};
+
 // The packed route holds the same approximate weight in the orthogonal
 // half-bin basis. W = Uo^T W_hat Ui. X_hat = X Ui^T, Y = (X_hat W_hat^T) Uo.
 // When return_weight=false on large pruned grids, W_hat is never materialized
@@ -995,7 +1062,9 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_weight_li
 // In FP8 mode (SM >= 8.9), W_hat and X_hat are dynamically quantized per-tensor
 // to float8_e4m3fn with device-resident FP32 scales (100% CUDA Graph safe),
 // halving saved x_hat memory to 1 B/elem while keeping Atom parameters, dP,
-// and NUFFT grids in FP32.
+// and NUFFT grids in FP32. When save_x_hat_transposed is true in FP8 mode,
+// x_hat is fused-quantized and returned already transposed as [ni, B_pad] so
+// backward skips transpose_fp8(*x_hat) with zero extra saved VRAM.
 // Its saved operands must never be interpreted as spatial tensors.
 std::tuple<
     at::Tensor,
@@ -1005,25 +1074,108 @@ std::tuple<
     std::optional<at::Tensor>>
 nufft_packed_fwd(
     const at::Tensor& x, const at::Tensor& p, int no, int ni, int prec_mode,
-    bool return_weight = true) {
+    bool return_weight = true,
+    bool save_x_hat_transposed = false) {
     const auto prec = check_nufft_weight<true, true>(x, p, no, ni, prec_mode);
     c10::cuda::CUDAGuard device_guard(p.device());
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int dev_idx = p.device().index();
+    c10::cuda::CUDAStream main_stream = at::cuda::getCurrentCUDAStream(dev_idx);
+    cudaStream_t stream = main_stream.stream();
 
     if (prec == PrecisionMode::FP8) {
-        auto w_hat_tmp = weight_grid::synthesize_weight<true>(
-            p, no, ni, stream, at::kBFloat16, /*spectral=*/true);
-        auto [w_hat_fp8, w_scale] = quantize_to_fp8(w_hat_tmp, stream);
-        w_hat_tmp.reset();
+        if (p.size(0) == 0) {
+            auto x_hat_tmp = at::empty(x.sizes(), x.options().dtype(at::kBFloat16));
+            spatial_to_spectral(x, x_hat_tmp, stream);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            at::Tensor saved_x_hat;
+            at::Tensor x_scale;
+            if (save_x_hat_transposed) {
+                at::Tensor x_hat_t;
+                std::tie(x_hat_t, x_scale) =
+                    transpose_quantize_to_fp8(x_hat_tmp, /*pad_cols_to_16=*/true, stream);
+                saved_x_hat = x_hat_t.narrow(1, 0, x.size(0)).t();
+            } else {
+                std::tie(saved_x_hat, x_scale) = quantize_to_fp8(x_hat_tmp, stream);
+            }
+            x_hat_tmp.reset();
+            std::optional<at::Tensor> saved_w;
+            std::optional<at::Tensor> saved_w_scale;
+            if (return_weight) {
+                saved_w = at::zeros({no, ni}, p.options().dtype(at::kFloat8_e4m3fn));
+                saved_w_scale = at::ones({1}, p.options().dtype(at::kFloat));
+            }
+            return std::make_tuple(
+                at::zeros({x.size(0), no}, x.options()),
+                std::move(saved_x_hat),
+                std::move(saved_w),
+                std::optional<at::Tensor>(std::move(x_scale)),
+                std::move(saved_w_scale));
+        }
+
+        // Overlap synthesize_weight + FP8 quantize on aux stream with
+        // spatial_to_spectral(x) + FP8 quantize on main stream (100% CUDA Graph safe).
+        at::Tensor w_hat_fp8;
+        at::Tensor w_scale;
+        ScopedStreamJoin fwd_join;
+        bool overlapped = false;
+        if (auto* ov = get_overlap_entry(dev_idx)) {
+            c10::cuda::CUDAStream aux_stream =
+                (ov->aux_a->stream() != stream) ? *ov->aux_a : *ov->aux_b;
+            cudaStream_t aux_s = aux_stream.stream();
+            if (aux_s != stream) {
+                C10_CUDA_CHECK(cudaEventRecord(ov->ev.fork, stream));
+                C10_CUDA_CHECK(cudaStreamWaitEvent(aux_s, ov->ev.fork, 0));
+                p.record_stream(aux_stream);
+                {
+                    c10::cuda::CUDAStreamGuard aux_guard(aux_stream);
+                    auto w_hat_tmp = weight_grid::synthesize_weight<true>(
+                        p, no, ni, aux_s, at::kBFloat16, /*spectral=*/true);
+                    std::tie(w_hat_fp8, w_scale) = quantize_to_fp8(w_hat_tmp, aux_s);
+                    w_hat_tmp.reset();
+                }
+                C10_CUDA_CHECK(cudaEventRecord(ov->ev.join, aux_s));
+                fwd_join.arm(stream, ov->ev.join);
+                overlapped = true;
+            }
+        }
+        if (!overlapped) {
+            auto w_hat_tmp = weight_grid::synthesize_weight<true>(
+                p, no, ni, stream, at::kBFloat16, /*spectral=*/true);
+            std::tie(w_hat_fp8, w_scale) = quantize_to_fp8(w_hat_tmp, stream);
+            w_hat_tmp.reset();
+        }
 
         auto x_hat_tmp = at::empty(x.sizes(), x.options().dtype(at::kBFloat16));
         spatial_to_spectral(x, x_hat_tmp, stream);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
-        auto [x_hat_fp8, x_scale] = quantize_to_fp8(x_hat_tmp, stream);
+        at::Tensor x_hat_fp8;
+        at::Tensor x_hat_saved;
+        at::Tensor x_scale;
+        if (save_x_hat_transposed) {
+            at::Tensor x_hat_t;
+            std::tie(x_hat_fp8, x_hat_t, x_scale) =
+                dual_quantize_and_transpose_fp8(x_hat_tmp, /*pad_cols_to_16=*/true, stream);
+            // Return zero-copy [B, ni] transposed view (stride (1, B_pad)) over the
+            // already zero-padded [ni, B_pad] buffer so backward skips transpose_fp8
+            // while preserving [B, ni] shape for saved_tensors_hooks contracts.
+            x_hat_saved = x_hat_t.narrow(1, 0, x.size(0)).t();
+        } else {
+            std::tie(x_hat_fp8, x_scale) = quantize_to_fp8(x_hat_tmp, stream);
+            x_hat_saved = x_hat_fp8;
+        }
         x_hat_tmp.reset();
+
+        if (overlapped) {
+            fwd_join.join_now();
+            w_hat_fp8.record_stream(main_stream);
+            w_scale.record_stream(main_stream);
+        }
 
         auto y = cublaslt_fp8_gemm(
             x_hat_fp8, w_hat_fp8, x_scale, w_scale, x.scalar_type(), stream);
+        if (save_x_hat_transposed) {
+            x_hat_fp8.reset();
+        }
         if (!return_weight) {
             w_hat_fp8.reset();
             w_scale.reset();
@@ -1039,7 +1191,7 @@ nufft_packed_fwd(
         }
         return std::make_tuple(
             std::move(y),
-            std::move(x_hat_fp8),
+            std::move(x_hat_saved),
             std::move(saved_w),
             std::optional<at::Tensor>(std::move(x_scale)),
             std::move(saved_w_scale));
@@ -1051,11 +1203,44 @@ nufft_packed_fwd(
         // In BF16 mode, transient [no, ni] BF16 W_hat (2 B/elem) lets spread/FFT
         // scratch free before Y is allocated (lowering peak VRAM vs live Y + w_quad)
         // and runs ONE full contiguous cuBLAS BF16 GEMM while keeping saved_weights == 0.
-        auto w_hat = weight_grid::synthesize_weight<true>(
-            p, no, ni, stream, dtype, /*spectral=*/true);
+        // Overlap synthesize_weight (aux stream) with spatial_to_spectral(x) (main stream).
+        at::Tensor w_hat;
+        ScopedStreamJoin fwd_join;
+        bool overlapped = false;
+        if (p.size(0) > 0) {
+            if (auto* ov = get_overlap_entry(dev_idx)) {
+                c10::cuda::CUDAStream aux_stream =
+                    (ov->aux_a->stream() != stream) ? *ov->aux_a : *ov->aux_b;
+                cudaStream_t aux_s = aux_stream.stream();
+                if (aux_s != stream) {
+                    C10_CUDA_CHECK(cudaEventRecord(ov->ev.fork, stream));
+                    C10_CUDA_CHECK(cudaStreamWaitEvent(aux_s, ov->ev.fork, 0));
+                    p.record_stream(aux_stream);
+                    {
+                        c10::cuda::CUDAStreamGuard aux_guard(aux_stream);
+                        w_hat = weight_grid::synthesize_weight<true>(
+                            p, no, ni, aux_s, dtype, /*spectral=*/true);
+                    }
+                    C10_CUDA_CHECK(cudaEventRecord(ov->ev.join, aux_s));
+                    fwd_join.arm(stream, ov->ev.join);
+                    overlapped = true;
+                }
+            }
+        }
+        if (!overlapped) {
+            w_hat = weight_grid::synthesize_weight<true>(
+                p, no, ni, stream, dtype, /*spectral=*/true);
+        }
+
         auto x_hat = at::empty(x.sizes(), x.options().dtype(dtype));
         spatial_to_spectral(x, x_hat, stream);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        if (overlapped) {
+            fwd_join.join_now();
+            w_hat.record_stream(main_stream);
+        }
+
         auto y = guarded_mm(x_hat, w_hat.t(), prec, x.scalar_type());
         if (!return_weight) w_hat.reset();
         spectral_to_spatial(y, y, stream);
@@ -1128,21 +1313,77 @@ nufft_packed_fwd(
         std::move(y), std::move(x_hat), std::nullopt, std::nullopt, std::nullopt);
 }
 
+inline at::Tensor resolve_fp8_x_hat_t(
+    const at::Tensor& x_hat,
+    const at::Tensor& p,
+    int64_t batch,
+    int64_t ni,
+    bool x_hat_transposed,
+    cudaStream_t stream) {
+    const int64_t b_pad = ((batch + 15) / 16) * 16;
+    if (x_hat.size(0) == batch && x_hat.size(1) == ni) {
+        if (x_hat_transposed && x_hat.stride(0) == 1 && x_hat.stride(1) == b_pad) {
+            const int64_t need_bytes = x_hat.storage_offset() + ni * b_pad;
+            if (static_cast<int64_t>(x_hat.storage().nbytes()) >= need_bytes) {
+                if (b_pad == batch) {
+                    return x_hat.t();
+                }
+                return x_hat.as_strided({ni, b_pad}, {b_pad, 1}, x_hat.storage_offset());
+            }
+        }
+        return transpose_fp8(x_hat.contiguous(), /*pad_cols_to_16=*/true, stream);
+    }
+    TORCH_CHECK(
+        x_hat_transposed && x_hat.is_contiguous() &&
+            x_hat.size(0) == ni && x_hat.size(1) == b_pad &&
+            x_hat.device() == p.device(),
+        "x_hat must have shape [",
+        batch,
+        ", ",
+        ni,
+        "] (or contiguous [",
+        ni,
+        ", ",
+        b_pad,
+        "] when x_hat_transposed=True)");
+    return x_hat;
+}
+
 std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_packed_bwd(
     const at::Tensor& dy, const at::Tensor& p, int no, int ni, int prec_mode,
     const std::optional<at::Tensor>& x_hat, const std::optional<at::Tensor>& w_hat,
     bool compute_dx = false,
     const std::optional<at::Tensor>& x_scale = std::nullopt,
-    const std::optional<at::Tensor>& w_scale = std::nullopt) {
+    const std::optional<at::Tensor>& w_scale = std::nullopt,
+    bool x_hat_transposed = false) {
     // Each example in dY has out_features columns. Swap the axes for input validation.
     const auto prec = check_nufft_weight<true, true>(dy, p, ni, no, prec_mode);
     const bool is_fp8 = (prec == PrecisionMode::FP8);
     const auto dtype = nufft_weight_dtype(prec);
     if (x_hat) {
         if (is_fp8) {
-            check_fp8_matrix(*x_hat, p, dy.size(0), ni, "x_hat");
+            const int64_t b_pad = ((dy.size(0) + 15) / 16) * 16;
+            const bool shape_bn = (x_hat->size(0) == dy.size(0) && x_hat->size(1) == ni);
+            const bool shape_nb_t =
+                (x_hat_transposed && x_hat->is_contiguous() &&
+                 x_hat->size(0) == ni && x_hat->size(1) == b_pad);
+            TORCH_CHECK(
+                x_hat->is_cuda() && x_hat->dim() == 2 &&
+                    x_hat->scalar_type() == at::kFloat8_e4m3fn &&
+                    x_hat->device() == p.device() &&
+                    (shape_bn || shape_nb_t),
+                "x_hat must be a 2D float8_e4m3fn CUDA tensor of shape [",
+                dy.size(0),
+                ", ",
+                ni,
+                "] (or contiguous [",
+                ni,
+                ", ",
+                b_pad,
+                "] when x_hat_transposed=True) on p.device");
             check_fp8_scale(x_scale, p, "x_scale");
         } else {
+            TORCH_CHECK(!x_hat_transposed, "x_hat_transposed is only supported in FP8 mode");
             check_input_matrix(*x_hat, p, ni, "x_hat");
             TORCH_CHECK(x_hat->size(0) == dy.size(0) && x_hat->scalar_type() == dtype,
                         "x_hat must have dY's batch size and the requested operand dtype");
@@ -1163,7 +1404,8 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_packed_bw
     if (!need_dx && !need_dp) return {std::nullopt, std::nullopt};
 
     c10::cuda::CUDAGuard device_guard(p.device());
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int dev_idx = p.device().index();
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev_idx).stream();
     if (p.size(0) == 0) {
         std::optional<at::Tensor> dx;
         std::optional<at::Tensor> dp;
@@ -1178,6 +1420,38 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_packed_bw
         weight_grid::pruned::enabled(no, ni) &&
         weight_grid::pruned_rows::enabled(ni) &&
         weight_grid::stream_pairs_enabled(mo, mi);
+    // Single full [no, ni] FP32 dw_hat GEMM in FP8/BF16 whenever <= 512 MiB
+    // (covers all 4B/8B shapes including 16384x4096 = 256 MiB while keeping
+    // 16384x16384 = 1 GiB in 4-quadrant streaming).
+    const bool use_full_dw_hat =
+        (prec == PrecisionMode::FP8 || prec == PrecisionMode::BF16) &&
+        (4LL * static_cast<int64_t>(no) * static_cast<int64_t>(ni) <= (512LL << 20));
+
+    ScopedStreamJoin dx_join;
+    auto launch_dx_ifft = [&](at::Tensor& dx_buf) {
+        if (need_dp) {
+            if (auto* ov = get_overlap_entry(dev_idx)) {
+                c10::cuda::CUDAStream aux_stream =
+                    (ov->aux_a->stream() != stream) ? *ov->aux_a : *ov->aux_b;
+                cudaStream_t aux_s = aux_stream.stream();
+                if (aux_s != stream) {
+                    C10_CUDA_CHECK(cudaEventRecord(ov->ev.fork, stream));
+                    C10_CUDA_CHECK(cudaStreamWaitEvent(aux_s, ov->ev.fork, 0));
+                    dx_buf.record_stream(aux_stream);
+                    {
+                        c10::cuda::CUDAStreamGuard aux_guard(aux_stream);
+                        spectral_to_spatial(dx_buf, dx_buf, aux_s);
+                        C10_CUDA_KERNEL_LAUNCH_CHECK();
+                    }
+                    C10_CUDA_CHECK(cudaEventRecord(ov->ev.join, aux_s));
+                    dx_join.arm(stream, ov->ev.join);
+                    return;
+                }
+            }
+        }
+        spectral_to_spatial(dx_buf, dx_buf, stream);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    };
 
     if (is_fp8) {
         auto dy_hat_tmp = at::empty(dy.sizes(), dy.options().dtype(at::kBFloat16));
@@ -1186,123 +1460,71 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_packed_bw
         std::optional<at::Tensor> dx;
         std::optional<at::Tensor> dp;
 
-        if (need_dx && !w_hat && can_stream) {
-            // Zero-W_hat FP8 recompute path: share AtomPrep, roots, scales, and
-            // (grid_pair, mid_pair) across dX (fused transpose+FP8 quantize) and dP.
-            const auto ao = weight_grid::atom_detail::axis<true>(no);
-            const auto ai = weight_grid::atom_detail::axis<true>(ni);
-            at::Tensor shared_prep = weight_grid::atom_detail::make_atom_prep(p, ao, ai, stream);
-            auto spread_st = weight_grid::prepare_spread_tiled8_pair_with_prep<true>(
-                p, &shared_prep, no, ni, stream);
-            const auto cplx_opts = p.options().dtype(at::kComplexFloat);
-            at::Tensor grid_pair;
-            at::Tensor mid_pair;
-            at::Tensor v_roots;
-            at::Tensor h_roots;
-            at::Tensor scales;
-            at::Tensor dy_hat_fp8;
-            at::Tensor dy_scale;
-            std::tie(dy_hat_fp8, dy_scale) = quantize_to_fp8(dy_hat_tmp, stream);
-            dy_hat_tmp.reset();
-
-            if (spread_st.valid) {
-                grid_pair = at::empty({mo, mi, 2}, cplx_opts);
-                mid_pair = at::empty({no / 4, mi, 2}, cplx_opts);
-                v_roots = weight_grid::pruned::make_roots(mo, cplx_opts, stream);
-                h_roots = weight_grid::pruned_rows::make_roots(ni, cplx_opts, stream);
-                scales = weight_grid::compute_weight_grid_scales<true>(no, ni, p.options(), stream);
-                at::Tensor w_tmp = at::empty({no, ni}, p.options().dtype(at::kBFloat16));
-                for (int bc = 0; bc < 4; ++bc) {
-                    weight_grid::emit_spread_tiled8_pair(spread_st, grid_pair, bc, stream);
-                    if (bc == 3) spread_st.scratch.reset();
-                    weight_grid::pruned::transform_vertical_into<false>(
-                        grid_pair, mid_pair, v_roots, mo, 2 * mi, 1, stream);
-                    weight_grid::pruned_rows::dispatch_fwd_pair<at::BFloat16>(
-                        mid_pair, scales, h_roots, w_tmp, no, ni, no / 4, true, bc, stream,
-                        /*packed_is_quad=*/false);
-                }
-                if (!need_dp) {
-                    grid_pair.reset();
-                    mid_pair.reset();
-                    shared_prep.reset();
-                }
-                auto [w_t_fp8, w_scale_tmp] =
-                    transpose_quantize_to_fp8(w_tmp, /*pad_cols_to_16=*/false, stream);
-                w_tmp.reset();
-                auto dx_buf = cublaslt_fp8_gemm(
-                    dy_hat_fp8, w_t_fp8, dy_scale, w_scale_tmp, dy.scalar_type(), stream);
-                w_t_fp8.reset();
-                w_scale_tmp.reset();
-                if (!need_dp) dy_hat_fp8.reset();
-                spectral_to_spatial(dx_buf, dx_buf, stream);
-                C10_CUDA_KERNEL_LAUNCH_CHECK();
-                dx = std::move(dx_buf);
-            } else {
-                auto w_tmp = weight_grid::synthesize_weight<true>(
-                    p, no, ni, stream, at::kBFloat16, /*spectral=*/true);
-                auto [w_t_fp8, w_scale_tmp] =
-                    transpose_quantize_to_fp8(w_tmp, /*pad_cols_to_16=*/false, stream);
-                w_tmp.reset();
-                auto dx_buf = cublaslt_fp8_gemm(
-                    dy_hat_fp8, w_t_fp8, dy_scale, w_scale_tmp, dy.scalar_type(), stream);
-                w_t_fp8.reset();
-                w_scale_tmp.reset();
-                if (!need_dp) dy_hat_fp8.reset();
-                spectral_to_spatial(dx_buf, dx_buf, stream);
-                C10_CUDA_KERNEL_LAUNCH_CHECK();
-                dx = std::move(dx_buf);
-            }
-
-            if (need_dp) {
-                at::Tensor dy_hat_t_fp8 =
-                    transpose_fp8(dy_hat_fp8, /*pad_cols_to_16=*/true, stream);
-                dy_hat_fp8.reset();
-                at::Tensor x_hat_t_fp8 =
-                    transpose_fp8(*x_hat, /*pad_cols_to_16=*/true, stream);
-                at::Tensor grad_p = at::empty_like(p);
-                auto g_st = weight_grid::gather_order::prepare_gather_order_with_prep<true>(
-                    p, &shared_prep, grad_p, no, ni, stream);
-                if (!grid_pair.defined()) {
-                    grid_pair = at::empty({mo, mi, 2}, cplx_opts);
-                    mid_pair = at::empty({no / 4, mi, 2}, cplx_opts);
-                    v_roots = weight_grid::pruned::make_roots(mo, cplx_opts, stream);
-                    h_roots = weight_grid::pruned_rows::make_roots(ni, cplx_opts, stream);
-                    scales = weight_grid::compute_weight_grid_scales<true>(no, ni, p.options(), stream);
-                }
-                for (int bc = 0; bc < 4; ++bc) {
-                    const int b = bc >> 1;
-                    const int c = bc & 1;
-                    auto dy_q_t = dy_hat_t_fp8.narrow(0, b * (no / 2), no / 2);
-                    auto x_q_t = x_hat_t_fp8.narrow(0, c * (ni / 2), ni / 2);
-                    auto dw_q = cublaslt_fp8_gemm(
-                        dy_q_t, x_q_t, dy_scale, *x_scale, at::kFloat, stream);
-                    if (bc == 3) {
-                        dy_hat_t_fp8.reset();
-                        x_hat_t_fp8.reset();
-                    }
-                    weight_grid::pruned_rows::dispatch_bwd_pair(
-                        dw_q, scales, h_roots, mid_pair, no, ni, no / 4, true, bc, stream, true);
-                    dw_q.reset();
-                    weight_grid::pruned::transform_vertical_into<true>(
-                        mid_pair, grid_pair, v_roots, mo, 2 * mi, 1, stream);
-                    weight_grid::gather_order::gather_pair_with_order<true>(
-                        p, grid_pair, grad_p, g_st, bc, stream);
-                }
-                dp = std::move(grad_p);
-            }
-            return std::make_tuple(std::move(dx), std::move(dp));
-        }
-
         at::Tensor dy_hat_fp8;
+        at::Tensor dy_hat_t_fp8;
         at::Tensor dy_scale;
-        if (need_dx) {
+        if (need_dx && need_dp) {
+            // Single-pass fused quantization + transpose: reads dy_hat_tmp ONCE!
+            std::tie(dy_hat_fp8, dy_hat_t_fp8, dy_scale) =
+                dual_quantize_and_transpose_fp8(dy_hat_tmp, /*pad_cols_to_16=*/true, stream);
+        } else if (need_dx) {
             std::tie(dy_hat_fp8, dy_scale) = quantize_to_fp8(dy_hat_tmp, stream);
-            dy_hat_tmp.reset();
+        } else {
+            std::tie(dy_hat_t_fp8, dy_scale) =
+                transpose_quantize_to_fp8(dy_hat_tmp, /*pad_cols_to_16=*/true, stream);
+        }
+        dy_hat_tmp.reset();
+
+        const auto cplx_opts = p.options().dtype(at::kComplexFloat);
+        at::Tensor shared_prep;
+        at::Tensor v_roots;
+        at::Tensor h_roots;
+        at::Tensor scales;
+
+        if (need_dx) {
             at::Tensor w_t_fp8;
             at::Tensor w_scale_use;
             if (w_hat) {
                 w_t_fp8 = transpose_fp8(*w_hat, /*pad_cols_to_16=*/false, stream);
                 w_scale_use = *w_scale;
+            } else if (can_stream) {
+                const auto ao = weight_grid::atom_detail::axis<true>(no);
+                const auto ai = weight_grid::atom_detail::axis<true>(ni);
+                shared_prep = weight_grid::atom_detail::make_atom_prep(p, ao, ai, stream);
+                auto spread_st = weight_grid::prepare_spread_tiled8_pair_with_prep<true>(
+                    p, &shared_prep, no, ni, stream);
+                if (spread_st.valid) {
+                    at::Tensor grid_pair = at::empty({mo, mi, 2}, cplx_opts);
+                    at::Tensor mid_pair = at::empty({no / 4, mi, 2}, cplx_opts);
+                    v_roots = weight_grid::pruned::make_roots(mo, cplx_opts, stream);
+                    h_roots = weight_grid::pruned_rows::make_roots(ni, cplx_opts, stream);
+                    scales =
+                        weight_grid::compute_weight_grid_scales<true>(no, ni, p.options(), stream);
+                    at::Tensor w_tmp = at::empty({no, ni}, p.options().dtype(at::kBFloat16));
+                    for (int bc = 0; bc < 4; ++bc) {
+                        weight_grid::emit_spread_tiled8_pair(spread_st, grid_pair, bc, stream);
+                        if (bc == 3) spread_st.scratch.reset();
+                        weight_grid::pruned::transform_vertical_into<false>(
+                            grid_pair, mid_pair, v_roots, mo, 2 * mi, 1, stream);
+                        weight_grid::pruned_rows::dispatch_fwd_pair<at::BFloat16>(
+                            mid_pair, scales, h_roots, w_tmp, no, ni, no / 4, true, bc, stream,
+                            /*packed_is_quad=*/false);
+                    }
+                    // Free grid_pair/mid_pair before w_t_fp8/dx/dw_hat GEMMs to minimize peak VRAM.
+                    grid_pair.reset();
+                    mid_pair.reset();
+                    if (!need_dp) shared_prep.reset();
+                    std::tie(w_t_fp8, w_scale_use) =
+                        transpose_quantize_to_fp8(w_tmp, /*pad_cols_to_16=*/false, stream);
+                    w_tmp.reset();
+                } else {
+                    if (!need_dp) shared_prep.reset();
+                    auto w_tmp = weight_grid::synthesize_weight<true>(
+                        p, no, ni, stream, at::kBFloat16, /*spectral=*/true);
+                    std::tie(w_t_fp8, w_scale_use) =
+                        transpose_quantize_to_fp8(w_tmp, /*pad_cols_to_16=*/false, stream);
+                    w_tmp.reset();
+                }
             } else {
                 auto w_tmp = weight_grid::synthesize_weight<true>(
                     p, no, ni, stream, at::kBFloat16, /*spectral=*/true);
@@ -1310,55 +1532,77 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_packed_bw
                     transpose_quantize_to_fp8(w_tmp, /*pad_cols_to_16=*/false, stream);
                 w_tmp.reset();
             }
+
             auto dx_buf = cublaslt_fp8_gemm(
                 dy_hat_fp8, w_t_fp8, dy_scale, w_scale_use, dy.scalar_type(), stream);
             w_t_fp8.reset();
-            if (!need_dp) dy_hat_fp8.reset();
-            spectral_to_spatial(dx_buf, dx_buf, stream);
-            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            w_scale_use.reset();
+            dy_hat_fp8.reset();
+            launch_dx_ifft(dx_buf);
             dx = std::move(dx_buf);
         }
+
         if (need_dp) {
-            at::Tensor dy_hat_t_fp8;
-            if (dy_hat_fp8.defined()) {
-                dy_hat_t_fp8 = transpose_fp8(dy_hat_fp8, /*pad_cols_to_16=*/true, stream);
-                dy_hat_fp8.reset();
-            } else {
-                std::tie(dy_hat_t_fp8, dy_scale) =
-                    transpose_quantize_to_fp8(dy_hat_tmp, /*pad_cols_to_16=*/true, stream);
-                dy_hat_tmp.reset();
-            }
-            at::Tensor x_hat_t_fp8 =
-                transpose_fp8(*x_hat, /*pad_cols_to_16=*/true, stream);
+            at::Tensor x_hat_t_fp8 = resolve_fp8_x_hat_t(
+                *x_hat, p, dy.size(0), ni, x_hat_transposed, stream);
             if (can_stream) {
                 at::Tensor grad_p = at::empty_like(p);
-                const auto cplx_opts = p.options().dtype(at::kComplexFloat);
-                auto g_st = weight_grid::gather_order::prepare_gather_order<true>(
-                    p, grad_p, no, ni, stream);
-                at::Tensor d_mid_pair = at::empty({no / 4, mi, 2}, cplx_opts);
-                at::Tensor grid_pair = at::empty({mo, mi, 2}, cplx_opts);
-                at::Tensor h_roots = weight_grid::pruned_rows::make_roots(ni, cplx_opts, stream);
-                at::Tensor v_roots = weight_grid::pruned::make_roots(mo, cplx_opts, stream);
-                at::Tensor scales =
-                    weight_grid::compute_weight_grid_scales<true>(no, ni, p.options(), stream);
-                for (int bc = 0; bc < 4; ++bc) {
-                    const int b = bc >> 1;
-                    const int c = bc & 1;
-                    auto dy_q_t = dy_hat_t_fp8.narrow(0, b * (no / 2), no / 2);
-                    auto x_q_t = x_hat_t_fp8.narrow(0, c * (ni / 2), ni / 2);
-                    auto dw_q = cublaslt_fp8_gemm(
-                        dy_q_t, x_q_t, dy_scale, *x_scale, at::kFloat, stream);
-                    if (bc == 3) {
-                        dy_hat_t_fp8.reset();
-                        x_hat_t_fp8.reset();
+                if (!v_roots.defined()) {
+                    v_roots = weight_grid::pruned::make_roots(mo, cplx_opts, stream);
+                    h_roots = weight_grid::pruned_rows::make_roots(ni, cplx_opts, stream);
+                    scales =
+                        weight_grid::compute_weight_grid_scales<true>(no, ni, p.options(), stream);
+                }
+                if (use_full_dw_hat) {
+                    auto dw_hat = cublaslt_fp8_gemm(
+                        dy_hat_t_fp8, x_hat_t_fp8, dy_scale, *x_scale, at::kFloat, stream);
+                    dy_hat_t_fp8.reset();
+                    x_hat_t_fp8.reset();
+                    auto g_st = shared_prep.defined()
+                        ? weight_grid::gather_order::prepare_gather_order_with_prep<true>(
+                              p, &shared_prep, grad_p, no, ni, stream)
+                        : weight_grid::gather_order::prepare_gather_order<true>(
+                              p, grad_p, no, ni, stream);
+                    at::Tensor d_mid_pair = at::empty({no / 4, mi, 2}, cplx_opts);
+                    at::Tensor grid_pair = at::empty({mo, mi, 2}, cplx_opts);
+                    for (int bc = 0; bc < 4; ++bc) {
+                        weight_grid::pruned_rows::dispatch_bwd_pair(
+                            dw_hat, scales, h_roots, d_mid_pair, no, ni, no / 4, true, bc, stream,
+                            /*packed_is_quad=*/false);
+                        weight_grid::pruned::transform_vertical_into<true>(
+                            d_mid_pair, grid_pair, v_roots, mo, 2 * mi, 1, stream);
+                        weight_grid::gather_order::gather_pair_with_order<true>(
+                            p, grid_pair, grad_p, g_st, bc, stream);
                     }
-                    weight_grid::pruned_rows::dispatch_bwd_pair(
-                        dw_q, scales, h_roots, d_mid_pair, no, ni, no / 4, true, bc, stream, true);
-                    dw_q.reset();
-                    weight_grid::pruned::transform_vertical_into<true>(
-                        d_mid_pair, grid_pair, v_roots, mo, 2 * mi, 1, stream);
-                    weight_grid::gather_order::gather_pair_with_order<true>(
-                        p, grid_pair, grad_p, g_st, bc, stream);
+                    dw_hat.reset();
+                } else {
+                    auto g_st = shared_prep.defined()
+                        ? weight_grid::gather_order::prepare_gather_order_with_prep<true>(
+                              p, &shared_prep, grad_p, no, ni, stream)
+                        : weight_grid::gather_order::prepare_gather_order<true>(
+                              p, grad_p, no, ni, stream);
+                    at::Tensor d_mid_pair = at::empty({no / 4, mi, 2}, cplx_opts);
+                    at::Tensor grid_pair = at::empty({mo, mi, 2}, cplx_opts);
+                    for (int bc = 0; bc < 4; ++bc) {
+                        const int b = bc >> 1;
+                        const int c = bc & 1;
+                        auto dy_q_t = dy_hat_t_fp8.narrow(0, b * (no / 2), no / 2);
+                        auto x_q_t = x_hat_t_fp8.narrow(0, c * (ni / 2), ni / 2);
+                        auto dw_q = cublaslt_fp8_gemm(
+                            dy_q_t, x_q_t, dy_scale, *x_scale, at::kFloat, stream);
+                        if (bc == 3) {
+                            dy_hat_t_fp8.reset();
+                            x_hat_t_fp8.reset();
+                        }
+                        weight_grid::pruned_rows::dispatch_bwd_pair(
+                            dw_q, scales, h_roots, d_mid_pair, no, ni, no / 4, true, bc, stream,
+                            /*packed_is_quad=*/true);
+                        dw_q.reset();
+                        weight_grid::pruned::transform_vertical_into<true>(
+                            d_mid_pair, grid_pair, v_roots, mo, 2 * mi, 1, stream);
+                        weight_grid::gather_order::gather_pair_with_order<true>(
+                            p, grid_pair, grad_p, g_st, bc, stream);
+                    }
                 }
                 dp = std::move(grad_p);
             } else {
@@ -1370,6 +1614,7 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_packed_bw
                     p, std::move(dw_hat), no, ni, stream, /*spectral=*/true);
             }
         }
+        dx_join.join_now();
         return std::make_tuple(std::move(dx), std::move(dp));
     }
 
@@ -1378,157 +1623,155 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_packed_bw
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     std::optional<at::Tensor> dx;
     std::optional<at::Tensor> dp;
+    const auto cplx_opts = p.options().dtype(at::kComplexFloat);
+    at::Tensor shared_prep;
+    at::Tensor grid_pair;
+    at::Tensor mid_pair;
+    at::Tensor v_roots;
+    at::Tensor h_roots;
+    at::Tensor scales;
 
-    if (need_dx && !w_hat && can_stream) {
-        // Zero-W_hat recompute path: share ONE AtomPrep, one set of roots/scales,
-        // and one (grid_pair, mid_pair) pair across dX (8 MiB w_quad) and dP (16 MiB dw_quad).
-        const auto ao = weight_grid::atom_detail::axis<true>(no);
-        const auto ai = weight_grid::atom_detail::axis<true>(ni);
-        at::Tensor shared_prep = weight_grid::atom_detail::make_atom_prep(p, ao, ai, stream);
-        auto spread_st = weight_grid::prepare_spread_tiled8_pair_with_prep<true>(
-            p, &shared_prep, no, ni, stream);
-        const auto cplx_opts = p.options().dtype(at::kComplexFloat);
-        at::Tensor grid_pair;
-        at::Tensor mid_pair;
-        at::Tensor v_roots;
-        at::Tensor h_roots;
-        at::Tensor scales;
-        if (spread_st.valid) {
-            grid_pair = at::empty({mo, mi, 2}, cplx_opts);
-            mid_pair = at::empty({no / 4, mi, 2}, cplx_opts);
-            v_roots = weight_grid::pruned::make_roots(mo, cplx_opts, stream);
-            h_roots = weight_grid::pruned_rows::make_roots(ni, cplx_opts, stream);
-            scales = weight_grid::compute_weight_grid_scales<true>(no, ni, p.options(), stream);
-            at::Tensor dx_buf;
-            if (dtype == at::kBFloat16) {
-                // Transient [no, ni] BF16 W_hat avoids strided 4-quadrant CUTLASS 64x64
-                // fallback in dX = dY_hat @ W_hat (~155-165 us faster) and is freed
-                // immediately before dP while sharing AtomPrep/roots/grid_pair/mid_pair.
-                at::Tensor w_tmp = at::empty({no, ni}, p.options().dtype(at::kBFloat16));
-                for (int bc = 0; bc < 4; ++bc) {
-                    weight_grid::emit_spread_tiled8_pair(spread_st, grid_pair, bc, stream);
-                    if (bc == 3) spread_st.scratch.reset();
-                    weight_grid::pruned::transform_vertical_into<false>(
-                        grid_pair, mid_pair, v_roots, mo, 2 * mi, 1, stream);
-                    weight_grid::pruned_rows::dispatch_fwd_pair<at::BFloat16>(
-                        mid_pair, scales, h_roots, w_tmp, no, ni, no / 4, true, bc, stream,
-                        /*packed_is_quad=*/false);
-                }
-                if (!need_dp) {
-                    grid_pair.reset();
-                    mid_pair.reset();
-                    shared_prep.reset();
-                }
-                dx_buf = guarded_mm(dy_hat, w_tmp, prec, dy.scalar_type());
-                w_tmp.reset();
-                if (!need_dp) dy_hat.reset();
-            } else {
-                at::Tensor w_quad = at::empty({no / 2, ni / 2}, p.options().dtype(dtype));
-                dx_buf = at::empty({dy.size(0), ni}, dy.options());
-                for (int bc = 0; bc < 4; ++bc) {
-                    const int b = bc >> 1;
-                    const int c = bc & 1;
-                    weight_grid::emit_spread_tiled8_pair(spread_st, grid_pair, bc, stream);
-                    if (bc == 3) spread_st.scratch.reset();
-                    weight_grid::pruned::transform_vertical_into<false>(
-                        grid_pair, mid_pair, v_roots, mo, 2 * mi, 1, stream);
-                    weight_grid::pruned_rows::dispatch_fwd_pair<float>(
-                        mid_pair, scales, h_roots, w_quad, no, ni, no / 4, true, bc, stream,
-                        /*packed_is_quad=*/true);
-                    auto dy_q = dy_hat.narrow(1, b * (no / 2), no / 2);
-                    auto dx_q = dx_buf.narrow(1, c * (ni / 2), ni / 2);
-                    guarded_mm_into(dy_q, w_quad, dx_q, prec, b ? 1.0f : 0.0f);
-                }
-                w_quad.reset();
-                if (!need_dp) {
-                    dy_hat.reset();
-                    grid_pair.reset();
-                    mid_pair.reset();
-                    shared_prep.reset();
-                }
-            }
-            spectral_to_spatial(dx_buf, dx_buf, stream);
-            C10_CUDA_KERNEL_LAUNCH_CHECK();
-            dx = std::move(dx_buf);
-        } else {
-            auto w_tmp = weight_grid::synthesize_weight<true>(
-                p, no, ni, stream, dtype, /*spectral=*/true);
-            dx = guarded_mm(dy_hat, w_tmp, prec, dy.scalar_type());
-            w_tmp.reset();
-            if (!need_dp) dy_hat.reset();
-            spectral_to_spatial(*dx, *dx, stream);
-            C10_CUDA_KERNEL_LAUNCH_CHECK();
-        }
-        if (need_dp) {
-            at::Tensor grad_p = at::empty_like(p);
-            auto g_st = weight_grid::gather_order::prepare_gather_order_with_prep<true>(
-                p, &shared_prep, grad_p, no, ni, stream);
-            if (!grid_pair.defined()) {
+    if (need_dx) {
+        if (!w_hat && can_stream) {
+            const auto ao = weight_grid::atom_detail::axis<true>(no);
+            const auto ai = weight_grid::atom_detail::axis<true>(ni);
+            shared_prep = weight_grid::atom_detail::make_atom_prep(p, ao, ai, stream);
+            auto spread_st = weight_grid::prepare_spread_tiled8_pair_with_prep<true>(
+                p, &shared_prep, no, ni, stream);
+            if (spread_st.valid) {
                 grid_pair = at::empty({mo, mi, 2}, cplx_opts);
                 mid_pair = at::empty({no / 4, mi, 2}, cplx_opts);
                 v_roots = weight_grid::pruned::make_roots(mo, cplx_opts, stream);
                 h_roots = weight_grid::pruned_rows::make_roots(ni, cplx_opts, stream);
                 scales = weight_grid::compute_weight_grid_scales<true>(no, ni, p.options(), stream);
+                at::Tensor dx_buf;
+                if (dtype == at::kBFloat16) {
+                    at::Tensor w_tmp = at::empty({no, ni}, p.options().dtype(at::kBFloat16));
+                    for (int bc = 0; bc < 4; ++bc) {
+                        weight_grid::emit_spread_tiled8_pair(spread_st, grid_pair, bc, stream);
+                        if (bc == 3) spread_st.scratch.reset();
+                        weight_grid::pruned::transform_vertical_into<false>(
+                            grid_pair, mid_pair, v_roots, mo, 2 * mi, 1, stream);
+                        weight_grid::pruned_rows::dispatch_fwd_pair<at::BFloat16>(
+                            mid_pair, scales, h_roots, w_tmp, no, ni, no / 4, true, bc, stream,
+                            /*packed_is_quad=*/false);
+                    }
+                    // Free grid_pair/mid_pair before dX and full dw_hat GEMMs to lower peak VRAM.
+                    grid_pair.reset();
+                    mid_pair.reset();
+                    if (!need_dp) shared_prep.reset();
+                    dx_buf = guarded_mm(dy_hat, w_tmp, prec, dy.scalar_type());
+                    w_tmp.reset();
+                    if (!need_dp) dy_hat.reset();
+                } else {
+                    at::Tensor w_quad = at::empty({no / 2, ni / 2}, p.options().dtype(dtype));
+                    dx_buf = at::empty({dy.size(0), ni}, dy.options());
+                    for (int bc = 0; bc < 4; ++bc) {
+                        const int b = bc >> 1;
+                        const int c = bc & 1;
+                        weight_grid::emit_spread_tiled8_pair(spread_st, grid_pair, bc, stream);
+                        if (bc == 3) spread_st.scratch.reset();
+                        weight_grid::pruned::transform_vertical_into<false>(
+                            grid_pair, mid_pair, v_roots, mo, 2 * mi, 1, stream);
+                        weight_grid::pruned_rows::dispatch_fwd_pair<float>(
+                            mid_pair, scales, h_roots, w_quad, no, ni, no / 4, true, bc, stream,
+                            /*packed_is_quad=*/true);
+                        auto dy_q = dy_hat.narrow(1, b * (no / 2), no / 2);
+                        auto dx_q = dx_buf.narrow(1, c * (ni / 2), ni / 2);
+                        guarded_mm_into(dy_q, w_quad, dx_q, prec, b ? 1.0f : 0.0f);
+                    }
+                    w_quad.reset();
+                    if (!need_dp) {
+                        dy_hat.reset();
+                        grid_pair.reset();
+                        mid_pair.reset();
+                        shared_prep.reset();
+                    }
+                }
+                launch_dx_ifft(dx_buf);
+                dx = std::move(dx_buf);
+            } else {
+                if (!need_dp) shared_prep.reset();
+                auto w_tmp = weight_grid::synthesize_weight<true>(
+                    p, no, ni, stream, dtype, /*spectral=*/true);
+                auto dx_buf = guarded_mm(dy_hat, w_tmp, prec, dy.scalar_type());
+                w_tmp.reset();
+                if (!need_dp) dy_hat.reset();
+                launch_dx_ifft(dx_buf);
+                dx = std::move(dx_buf);
             }
-            for (int bc = 0; bc < 4; ++bc) {
-                const int b = bc >> 1;
-                const int c = bc & 1;
-                auto dy_q = dy_hat.narrow(1, b * (no / 2), no / 2);
-                auto x_q = x_hat->narrow(1, c * (ni / 2), ni / 2);
-                auto dw_q = guarded_mm(dy_q.t(), x_q, prec, at::kFloat);
-                if (bc == 3) dy_hat.reset();
-                weight_grid::pruned_rows::dispatch_bwd_pair(
-                    dw_q, scales, h_roots, mid_pair, no, ni, no / 4, true, bc, stream, true);
-                dw_q.reset();
-                weight_grid::pruned::transform_vertical_into<true>(
-                    mid_pair, grid_pair, v_roots, mo, 2 * mi, 1, stream);
-                weight_grid::gather_order::gather_pair_with_order<true>(
-                    p, grid_pair, grad_p, g_st, bc, stream);
+        } else {
+            at::Tensor dx_buf;
+            if (w_hat) {
+                dx_buf = guarded_mm(dy_hat, *w_hat, prec, dy.scalar_type());
+            } else {
+                auto w_tmp = weight_grid::synthesize_weight<true>(
+                    p, no, ni, stream, dtype, /*spectral=*/true);
+                dx_buf = guarded_mm(dy_hat, w_tmp, prec, dy.scalar_type());
+                w_tmp.reset();
             }
-            dp = std::move(grad_p);
+            if (!need_dp) dy_hat.reset();
+            launch_dx_ifft(dx_buf);
+            dx = std::move(dx_buf);
         }
-        return std::make_tuple(std::move(dx), std::move(dp));
     }
 
-    if (need_dx) {
-        if (w_hat) {
-            dx = guarded_mm(dy_hat, *w_hat, prec, dy.scalar_type());
-        } else {
-            auto w_tmp = weight_grid::synthesize_weight<true>(
-                p, no, ni, stream, dtype, /*spectral=*/true);
-            dx = guarded_mm(dy_hat, w_tmp, prec, dy.scalar_type());
-            w_tmp.reset();
-        }
-        if (!need_dp) dy_hat.reset();
-        spectral_to_spatial(*dx, *dx, stream);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
     if (need_dp) {
         if (can_stream) {
             at::Tensor grad_p = at::empty_like(p);
-            const auto cplx_opts = p.options().dtype(at::kComplexFloat);
-            auto g_st =
-                weight_grid::gather_order::prepare_gather_order<true>(p, grad_p, no, ni, stream);
-            at::Tensor d_mid_pair = at::empty({no / 4, mi, 2}, cplx_opts);
-            at::Tensor grid_pair = at::empty({mo, mi, 2}, cplx_opts);
-            at::Tensor h_roots = weight_grid::pruned_rows::make_roots(ni, cplx_opts, stream);
-            at::Tensor v_roots = weight_grid::pruned::make_roots(mo, cplx_opts, stream);
-            at::Tensor scales =
-                weight_grid::compute_weight_grid_scales<true>(no, ni, p.options(), stream);
-            for (int bc = 0; bc < 4; ++bc) {
-                const int b = bc >> 1;
-                const int c = bc & 1;
-                auto dy_q = dy_hat.narrow(1, b * (no / 2), no / 2);
-                auto x_q = x_hat->narrow(1, c * (ni / 2), ni / 2);
-                auto dw_q = guarded_mm(dy_q.t(), x_q, prec, at::kFloat);
-                if (bc == 3) dy_hat.reset();
-                weight_grid::pruned_rows::dispatch_bwd_pair(
-                    dw_q, scales, h_roots, d_mid_pair, no, ni, no / 4, true, bc, stream, true);
-                dw_q.reset();
-                weight_grid::pruned::transform_vertical_into<true>(
-                    d_mid_pair, grid_pair, v_roots, mo, 2 * mi, 1, stream);
-                weight_grid::gather_order::gather_pair_with_order<true>(
-                    p, grid_pair, grad_p, g_st, bc, stream);
+            if (!v_roots.defined()) {
+                v_roots = weight_grid::pruned::make_roots(mo, cplx_opts, stream);
+                h_roots = weight_grid::pruned_rows::make_roots(ni, cplx_opts, stream);
+                scales = weight_grid::compute_weight_grid_scales<true>(no, ni, p.options(), stream);
+            }
+            if (use_full_dw_hat) {
+                auto dw_hat = guarded_mm(dy_hat.t(), *x_hat, prec, at::kFloat);
+                dy_hat.reset();
+                auto g_st = shared_prep.defined()
+                    ? weight_grid::gather_order::prepare_gather_order_with_prep<true>(
+                          p, &shared_prep, grad_p, no, ni, stream)
+                    : weight_grid::gather_order::prepare_gather_order<true>(
+                          p, grad_p, no, ni, stream);
+                if (!grid_pair.defined()) {
+                    mid_pair = at::empty({no / 4, mi, 2}, cplx_opts);
+                    grid_pair = at::empty({mo, mi, 2}, cplx_opts);
+                }
+                for (int bc = 0; bc < 4; ++bc) {
+                    weight_grid::pruned_rows::dispatch_bwd_pair(
+                        dw_hat, scales, h_roots, mid_pair, no, ni, no / 4, true, bc, stream,
+                        /*packed_is_quad=*/false);
+                    weight_grid::pruned::transform_vertical_into<true>(
+                        mid_pair, grid_pair, v_roots, mo, 2 * mi, 1, stream);
+                    weight_grid::gather_order::gather_pair_with_order<true>(
+                        p, grid_pair, grad_p, g_st, bc, stream);
+                }
+                dw_hat.reset();
+            } else {
+                auto g_st = shared_prep.defined()
+                    ? weight_grid::gather_order::prepare_gather_order_with_prep<true>(
+                          p, &shared_prep, grad_p, no, ni, stream)
+                    : weight_grid::gather_order::prepare_gather_order<true>(
+                          p, grad_p, no, ni, stream);
+                if (!grid_pair.defined()) {
+                    mid_pair = at::empty({no / 4, mi, 2}, cplx_opts);
+                    grid_pair = at::empty({mo, mi, 2}, cplx_opts);
+                }
+                for (int bc = 0; bc < 4; ++bc) {
+                    const int b = bc >> 1;
+                    const int c = bc & 1;
+                    auto dy_q = dy_hat.narrow(1, b * (no / 2), no / 2);
+                    auto x_q = x_hat->narrow(1, c * (ni / 2), ni / 2);
+                    auto dw_q = guarded_mm(dy_q.t(), x_q, prec, at::kFloat);
+                    if (bc == 3) dy_hat.reset();
+                    weight_grid::pruned_rows::dispatch_bwd_pair(
+                        dw_q, scales, h_roots, mid_pair, no, ni, no / 4, true, bc, stream,
+                        /*packed_is_quad=*/true);
+                    dw_q.reset();
+                    weight_grid::pruned::transform_vertical_into<true>(
+                        mid_pair, grid_pair, v_roots, mo, 2 * mi, 1, stream);
+                    weight_grid::gather_order::gather_pair_with_order<true>(
+                        p, grid_pair, grad_p, g_st, bc, stream);
+                }
             }
             dp = std::move(grad_p);
         } else {
@@ -1538,6 +1781,7 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> nufft_packed_bw
                 p, std::move(dw_hat), no, ni, stream, /*spectral=*/true);
         }
     }
+    dx_join.join_now();
     return std::make_tuple(std::move(dx), std::move(dp));
 }
 
@@ -2178,7 +2422,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "_nufft_packed_fwd",
         &nufft_packed_fwd,
         py::arg("x"), py::arg("p"), py::arg("no"), py::arg("ni"),
-        py::arg("prec_mode"), py::arg("return_weight") = true
+        py::arg("prec_mode"), py::arg("return_weight") = true,
+        py::arg("save_x_hat_transposed") = false
     );
     m.def(
         "_nufft_packed_bwd",
@@ -2187,7 +2432,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("prec_mode"), py::arg("x_hat"), py::arg("w_hat"),
         py::arg("compute_dx") = false,
         py::arg("x_scale") = std::nullopt,
-        py::arg("w_scale") = std::nullopt
+        py::arg("w_scale") = std::nullopt,
+        py::arg("x_hat_transposed") = false
     );
 
     m.def(

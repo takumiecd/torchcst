@@ -8,9 +8,25 @@ namespace torchcst::split_fourier::weight_grid_detail {
 // each warp gathers one complete Atom and writes to its original gradient row.
 namespace gather_order {
 using atom_detail::Axis;
-constexpr int kScanThreads = 512;
+constexpr int kScanBlockThreads = 256;
+constexpr int kScanItemsPerThread = 4;
+constexpr int kScanBlockElems = kScanBlockThreads * kScanItemsPerThread;
 constexpr int kMaxBuckets = 65536;
 constexpr int kMapThreads = 256;
+
+inline int64_t bucket_count_axis(int extent, int bits) {
+    return 1LL + ((extent - 1) >> bits);
+}
+
+inline int choose_bucket_bits(int extent_o, int extent_i, int64_t atoms) {
+    const int64_t fine = bucket_count_axis(extent_o, 3) * bucket_count_axis(extent_i, 3);
+    int bits = (fine <= kMaxBuckets && atoms >= 4 * fine) ? 3 : 4;
+    while (bits < 16 &&
+           bucket_count_axis(extent_o, bits) * bucket_count_axis(extent_i, bits) > kMaxBuckets) {
+        ++bits;
+    }
+    return bits;
+}
 
 __device__ __forceinline__ int cell(float center, Axis axis) {
     const double t = static_cast<double>(center) * axis.inv_n_speed;
@@ -61,31 +77,118 @@ __device__ __forceinline__ int inclusive(int value, int lane) {
     return value;
 }
 
-// One block computes exclusive bucket starts in place. Each warp owns an
-// independent contiguous stripe, rounded up to a multiple of 32 buckets.
-template <int Threads>
-static __global__ void prefix(int* counts, int n) {
-    static_assert(Threads % 32 == 0 && Threads <= 1024);
-    constexpr int warps = Threads / 32;
-    __shared__ int totals[warps];
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int stripe = ((n + Threads - 1) / Threads) * 32;
-    const int start = stripe * warp;
-    const int end = (start + stripe < n) ? start + stripe : n;
-    int subtotal = 0;
-    for (int j = start + lane; j < end; j += 32) subtotal += counts[j];
-    subtotal = inclusive(subtotal, lane);
-    if (lane == 31) totals[warp] = subtotal;
+// 2-pass parallel exclusive block-scan (1024 elements/CTA, up to 256 blocks = 262K buckets).
+// Eliminates the single-block stall of prefix<<<1, 512>>> on high-SM GPUs (B300/B200/H100).
+static __global__ __launch_bounds__(kScanBlockThreads) void scan_blocks_local(
+    int* __restrict__ counts, int* __restrict__ block_totals, int n) {
+    constexpr int warps = kScanBlockThreads / 32;
+    __shared__ int warp_sums[warps];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int base = blockIdx.x * kScanBlockElems + tid * kScanItemsPerThread;
+
+    int v0 = 0, v1 = 0, v2 = 0, v3 = 0;
+    if (base + 3 < n) {
+        const int4 pack = *reinterpret_cast<const int4*>(counts + base);
+        v0 = pack.x;
+        v1 = pack.y;
+        v2 = pack.z;
+        v3 = pack.w;
+    } else {
+        if (base + 0 < n) v0 = counts[base + 0];
+        if (base + 1 < n) v1 = counts[base + 1];
+        if (base + 2 < n) v2 = counts[base + 2];
+        if (base + 3 < n) v3 = counts[base + 3];
+    }
+    const int s01 = v0 + v1;
+    const int s012 = s01 + v2;
+    const int s = s012 + v3;
+
+    const int w_inc = inclusive(s, lane);
+    if (lane == 31) warp_sums[warp] = w_inc;
     __syncthreads();
-    const int prev = (lane > 0 && lane <= warps) ? totals[lane - 1] : 0;
-    int base = __shfl_sync(0xffffffffu, inclusive(prev, lane), warp);
-    for (int first = start; first < end; first += 32) {
-        const int j = first + lane;
-        const int v = j < end ? counts[j] : 0;
-        const int sum = inclusive(v, lane);
-        if (j < end) counts[j] = base + (sum - v);
-        base += __shfl_sync(0xffffffffu, sum, 31);
+    if (warp == 0) {
+        const int ws = (lane < warps) ? warp_sums[lane] : 0;
+        const int ws_inc = inclusive(ws, lane);
+        if (lane < warps) warp_sums[lane] = ws_inc;
+    }
+    __syncthreads();
+
+    const int warp_base = (warp > 0) ? warp_sums[warp - 1] : 0;
+    const int t_exc = warp_base + (w_inc - s);
+
+    if (base + 3 < n) {
+        *reinterpret_cast<int4*>(counts + base) =
+            make_int4(t_exc, t_exc + v0, t_exc + s01, t_exc + s012);
+    } else {
+        if (base + 0 < n) counts[base + 0] = t_exc;
+        if (base + 1 < n) counts[base + 1] = t_exc + v0;
+        if (base + 2 < n) counts[base + 2] = t_exc + s01;
+        if (base + 3 < n) counts[base + 3] = t_exc + s012;
+    }
+    if (block_totals != nullptr && tid == kScanBlockThreads - 1) {
+        block_totals[blockIdx.x] = warp_sums[warps - 1];
+    }
+}
+
+static __global__ __launch_bounds__(kScanBlockThreads) void scan_block_totals(
+    int* __restrict__ block_totals, int num_blocks) {
+    constexpr int warps = kScanBlockThreads / 32;
+    __shared__ int warp_sums[warps];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int v = (tid < num_blocks) ? block_totals[tid] : 0;
+    const int w_inc = inclusive(v, lane);
+    if (lane == 31) warp_sums[warp] = w_inc;
+    __syncthreads();
+    if (warp == 0) {
+        const int ws = (lane < warps) ? warp_sums[lane] : 0;
+        const int ws_inc = inclusive(ws, lane);
+        if (lane < warps) warp_sums[lane] = ws_inc;
+    }
+    __syncthreads();
+    if (tid < num_blocks) {
+        const int warp_base = (warp > 0) ? warp_sums[warp - 1] : 0;
+        block_totals[tid] = warp_base + (w_inc - v);
+    }
+}
+
+static __global__ __launch_bounds__(kScanBlockThreads) void add_block_offsets(
+    int* __restrict__ counts, const int* __restrict__ block_totals, int n) {
+    if (blockIdx.x == 0) return;
+    const int off = block_totals[blockIdx.x];
+    const int base = blockIdx.x * kScanBlockElems + threadIdx.x * kScanItemsPerThread;
+    if (base + 3 < n) {
+        int4 pack = *reinterpret_cast<const int4*>(counts + base);
+        pack.x += off;
+        pack.y += off;
+        pack.z += off;
+        pack.w += off;
+        *reinterpret_cast<int4*>(counts + base) = pack;
+    } else {
+        if (base + 0 < n) counts[base + 0] += off;
+        if (base + 1 < n) counts[base + 1] += off;
+        if (base + 2 < n) counts[base + 2] += off;
+        if (base + 3 < n) counts[base + 3] += off;
+    }
+}
+
+inline void launch_exclusive_scan(
+    int* counts, int* block_totals, int n, cudaStream_t stream) {
+    if (n <= 0) return;
+    const int num_blocks = (n + kScanBlockElems - 1) / kScanBlockElems;
+    TORCH_INTERNAL_ASSERT(
+        num_blocks <= kScanBlockThreads, "bucket count exceeds 2-pass parallel scan capacity");
+    scan_blocks_local<<<num_blocks, kScanBlockThreads, 0, stream>>>(
+        counts, num_blocks > 1 ? block_totals : nullptr, n);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (num_blocks > 1) {
+        scan_block_totals<<<1, kScanBlockThreads, 0, stream>>>(block_totals, num_blocks);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        add_block_offsets<<<num_blocks, kScanBlockThreads, 0, stream>>>(counts, block_totals, n);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 }
 
@@ -116,13 +219,11 @@ inline void gather_by_tile(
         gather<Compact>(p, grad_grid, grad_p, no, ni, stream);
         return;
     }
-    // Coarser bins reduce scan overhead at low occupancy. A single block
-    // scans at most 64K buckets. Bound the workspace for larger grids too.
-    const auto bucket_count = [](int extent, int bits) { return 1 + ((extent - 1) >> bits); };
-    const int64_t fine = 1LL * bucket_count(ao.extent, 3) * bucket_count(ai.extent, 3);
-    const int bits = fine <= kMaxBuckets && p.size(0) >= 4 * fine ? 3 : 4;
-    const int cols = bucket_count(ai.extent, bits);
-    const int64_t buckets = 1LL * bucket_count(ao.extent, bits) * cols;
+    // Dynamically pick smallest bits >= 3 keeping total buckets <= kMaxBuckets
+    // so large shapes such as 16384x16384 (bits=5 -> 36864 buckets) stay ordered.
+    const int bits = choose_bucket_bits(ao.extent, ai.extent, p.size(0));
+    const int cols = static_cast<int>(bucket_count_axis(ai.extent, bits));
+    const int64_t buckets = bucket_count_axis(ao.extent, bits) * cols;
     if (buckets > kMaxBuckets) {
         gather<Compact>(p, grad_grid, grad_p, no, ni, stream);
         return;
@@ -130,16 +231,19 @@ inline void gather_by_tile(
     const int n = static_cast<int>(buckets);
     const int atoms = static_cast<int>(p.size(0));
     const int blocks = (atoms + kMapThreads - 1) / kMapThreads;
-    auto storage = at::empty({buckets + atoms}, p.options().dtype(at::kInt));
+    const int scan_blocks = (n + kScanBlockElems - 1) / kScanBlockElems;
+    auto storage = at::empty(
+        {buckets + atoms + (scan_blocks > 1 ? scan_blocks : 0)},
+        p.options().dtype(at::kInt));
     int* counts = storage.data_ptr<int>();
     int* order = counts + n;
+    int* block_totals = (scan_blocks > 1) ? (order + atoms) : nullptr;
     float* dp = grad_p.data_ptr<float>();
     C10_CUDA_CHECK(cudaMemsetAsync(counts, 0, n * sizeof(int), stream));
     histogram<<<blocks, kMapThreads, 0, stream>>>(
         p.data_ptr<float>(), atoms, ao, ai, bits, cols, counts, dp);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    prefix<kScanThreads><<<1, kScanThreads, 0, stream>>>(counts, n);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    launch_exclusive_scan(counts, block_totals, n, stream);
     scatter<<<blocks, kMapThreads, 0, stream>>>(dp, atoms, counts, order);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     atom_detail::stencil<true, Compact, true>
@@ -182,20 +286,22 @@ inline GatherOrderState prepare_gather_order_with_prep(
     if (cells < min_cells || p.size(0) < 16384 || p.size(0) > (1LL << 30)) {
         return st;
     }
-    const auto bucket_count = [](int extent, int bits) { return 1 + ((extent - 1) >> bits); };
-    const int64_t fine = 1LL * bucket_count(st.ao.extent, 3) * bucket_count(st.ai.extent, 3);
-    const int bits = fine <= kMaxBuckets && p.size(0) >= 4 * fine ? 3 : 4;
-    const int cols = bucket_count(st.ai.extent, bits);
-    const int64_t buckets = 1LL * bucket_count(st.ao.extent, bits) * cols;
+    const int bits = choose_bucket_bits(st.ao.extent, st.ai.extent, p.size(0));
+    const int cols = static_cast<int>(bucket_count_axis(st.ai.extent, bits));
+    const int64_t buckets = bucket_count_axis(st.ao.extent, bits) * cols;
     if (buckets > kMaxBuckets) {
         return st;
     }
     const int n = static_cast<int>(buckets);
     const int atoms = static_cast<int>(p.size(0));
     const int blocks = (atoms + kMapThreads - 1) / kMapThreads;
-    st.storage = at::empty({buckets + atoms}, p.options().dtype(at::kInt));
+    const int scan_blocks = (n + kScanBlockElems - 1) / kScanBlockElems;
+    st.storage = at::empty(
+        {buckets + atoms + (scan_blocks > 1 ? scan_blocks : 0)},
+        p.options().dtype(at::kInt));
     int* counts = st.storage.data_ptr<int>();
     int* order = counts + n;
+    int* block_totals = (scan_blocks > 1) ? (order + atoms) : nullptr;
     float* dp = grad_p.data_ptr<float>();
     C10_CUDA_CHECK(cudaMemsetAsync(counts, 0, n * sizeof(int), stream));
     if constexpr (Compact) {
@@ -206,8 +312,7 @@ inline GatherOrderState prepare_gather_order_with_prep(
             p.data_ptr<float>(), atoms, st.ao, st.ai, bits, cols, counts, dp);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    prefix<kScanThreads><<<1, kScanThreads, 0, stream>>>(counts, n);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    launch_exclusive_scan(counts, block_totals, n, stream);
     scatter<<<blocks, kMapThreads, 0, stream>>>(dp, atoms, counts, order);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     st.order = order;

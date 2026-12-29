@@ -83,7 +83,7 @@ class Algorithm(ABC, Generic[RecipeT]):
         result = self.execute(state, inputs)
         owner = state.atom_state
         return (
-            owner.protect_tensor(result)
+            owner.guard_result(result)
             if owner is not None and isinstance(result, Tensor)
             else result
         )

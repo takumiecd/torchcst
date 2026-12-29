@@ -107,10 +107,10 @@ class _DictVersionGuard:
         group_records = self._group_records
         if len(groups) != len(group_records):
             return False
-        for group, (gid, gver, params_id, param_ids) in zip(groups, group_records):
-            if id(group) != gid or dv(group) != gver:
+        for group, (gid, params_id, param_ids) in zip(groups, group_records):
+            if id(group) != gid:
                 return False
-            params = group["params"]
+            params = group.get("params")
             if id(params) != params_id or tuple(map(id, params)) != param_ids:
                 return False
 
@@ -164,19 +164,62 @@ class _DictVersionGuard:
 
 
 class GroupValidation:
-    def __init__(self, guard, optimizer, groups, mapping):
+    def __init__(
+        self,
+        guard,
+        optimizer,
+        groups,
+        mapping,
+        *,
+        dv=None,
+        group_dict_versions=(),
+    ):
         self.guard = guard
         self.optimizer = optimizer
         self.groups = groups
         self.mapping = mapping
+        self._dv = dv
+        self._group_dict_versions = group_dict_versions
 
-    def current(self, optimizer, groups):
+    def structural_current(self, optimizer, groups):
+        """Check topology, ownership, callbacks, and param-list identity.
+
+        Invariant across live scalar updates (e.g. ``scheduler.step()`` mutating
+        ``group["lr"]`` or ``group["amplitude_weight_decay"]``).
+        """
         return (
-            optimizer is self.optimizer
+            self.guard is not None
+            and optimizer is self.optimizer
             and groups is self.groups
             and not torch._C._is_torch_function_mode_enabled()
             and not torch._C._len_torch_dispatch_stack()
             and self.guard.check(optimizer)
+        )
+
+    def current(self, optimizer, groups):
+        if not self.structural_current(optimizer, groups):
+            return False
+        dv = self._dv
+        versions = self._group_dict_versions
+        if dv is None or len(groups) != len(versions):
+            return False
+        for group, (gid, ver) in zip(groups, versions):
+            if id(group) != gid or dv(group) != ver:
+                return False
+        return True
+
+    def with_updated_group_versions(self, groups):
+        """Return a shallow clone sharing the structural guard with fresh group versions."""
+        dv = self._dv
+        if dv is None or self.guard is None:
+            return None
+        return GroupValidation(
+            self.guard,
+            self.optimizer,
+            self.groups,
+            self.mapping,
+            dv=dv,
+            group_dict_versions=tuple((id(g), dv(g)) for g in groups),
         )
 
     def __getstate__(self):
@@ -185,6 +228,19 @@ class GroupValidation:
 
     def __setstate__(self, state):
         self.guard = self.optimizer = self.groups = self.mapping = None
+        self._dv = None
+        self._group_dict_versions = ()
+
+
+def _is_standard_cst_linear(site, cst_linear_cls, cst_module_cls) -> bool:
+    cls = type(site)
+    if cls is cst_linear_cls:
+        return True
+    return (
+        isinstance(site, cst_linear_cls)
+        and cls.cst_charts is cst_linear_cls.cst_charts
+        and cls.atoms is cst_module_cls.atoms
+    )
 
 
 def _prepare(optimizer, groups, mapping):
@@ -211,8 +267,8 @@ def _prepare(optimizer, groups, mapping):
         return None
 
     api = guard_api()
-    dv = None if api is not None else _dict_version_fn()
-    if api is None and dv is None:
+    dv = _dict_version_fn()
+    if dv is None:
         return None
 
     validate_attr = "_groups_for_step" if is_adamw else "_validate_groups"
@@ -222,7 +278,10 @@ def _prepare(optimizer, groups, mapping):
         or type(groups) is not list
         or validate_attr in optimizer.__dict__
         or type(optimizer._sites) is not tuple
-        or not all(type(site) is CSTLinear for site in optimizer._sites)
+        or not all(
+            _is_standard_cst_linear(site, CSTLinear, CSTModule)
+            for site in optimizer._sites
+        )
         or any(
             not hasattr(torch._C, name)
             for name in ("_is_torch_function_mode_enabled", "_len_torch_dispatch_stack")
@@ -502,7 +561,6 @@ def _prepare(optimizer, groups, mapping):
         for index, group in enumerate(groups):
             node = gn.list_getitem_manager(index, "group", group, kind)
             same(node, group)
-            node.add_dict_version_guard(group, verbose, None)
             params = group["params"]
             pn = item(node, "params", params)
             same(pn, params)
@@ -538,8 +596,16 @@ def _prepare(optimizer, groups, mapping):
             guard.lambda_manager(
                 lambda _: namespace, "math callbacks", namespace, kind
             ).add_dict_version_guard(namespace, verbose, None)
+        group_versions = tuple((id(group), dv(group)) for group in groups)
         return (
-            GroupValidation(guard, optimizer, groups, mapping)
+            GroupValidation(
+                guard,
+                optimizer,
+                groups,
+                mapping,
+                dv=dv,
+                group_dict_versions=group_versions,
+            )
             if guard.check(optimizer)
             else None
         )
@@ -638,7 +704,6 @@ def _prepare_dict_version_guard(
     group_records = tuple(
         (
             id(group),
-            dv(group),
             id(group["params"]),
             tuple(map(id, group["params"])),
         )
@@ -704,8 +769,16 @@ def _prepare_dict_version_guard(
         m_param=tuple(m_param),
         m_chart=tuple(m_chart),
     )
+    group_versions = tuple((id(group), dv(group)) for group in groups)
     return (
-        GroupValidation(guard, optimizer, groups, mapping)
+        GroupValidation(
+            guard,
+            optimizer,
+            groups,
+            mapping,
+            dv=dv,
+            group_dict_versions=group_versions,
+        )
         if guard.check(optimizer)
         else None
     )

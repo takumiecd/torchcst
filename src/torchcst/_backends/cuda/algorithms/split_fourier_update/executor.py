@@ -1,6 +1,12 @@
 """Lazy CUDA extension loader and wrappers for fused Split Fourier Adam kernels."""
 
+from __future__ import annotations
+
 import hashlib
+import os
+import re
+import shutil
+import subprocess
 from functools import lru_cache
 from numbers import Real
 from pathlib import Path
@@ -26,6 +32,81 @@ _NVIDIA_LIB_WHEELS = (
 )
 
 
+@lru_cache(maxsize=1)
+def _nvcc_version() -> tuple[int, int]:
+    """Detect active nvcc (major, minor) version, falling back to torch.version.cuda."""
+    candidates = []
+    for env_var in ("CUDA_HOME", "CUDA_PATH"):
+        root = os.environ.get(env_var)
+        if root:
+            candidates.append(str(Path(root) / "bin" / "nvcc"))
+    try:
+        from torch.utils.cpp_extension import CUDA_HOME
+
+        if CUDA_HOME:
+            candidates.append(str(Path(CUDA_HOME) / "bin" / "nvcc"))
+    except (ImportError, OSError, AttributeError):
+        CUDA_HOME = None
+    which_nvcc = shutil.which("nvcc")
+    if which_nvcc:
+        candidates.append(which_nvcc)
+
+    for nvcc in candidates:
+        if not nvcc or not Path(nvcc).exists():
+            continue
+        try:
+            proc = subprocess.run(
+                [nvcc, "--version"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            match = re.search(r"release\s+(\d+)\.(\d+)", proc.stdout)
+            if match:
+                return int(match.group(1)), int(match.group(2))
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    import torch
+
+    cuda_str = getattr(torch.version, "cuda", None) or ""
+    match = re.match(r"(\d+)\.(\d+)", cuda_str)
+    if match:
+        return int(match.group(1)), int(match.group(2))
+    return (12, 0)
+
+
+def _select_arch_tag(
+    capability: tuple[int, int], nvcc_ver: tuple[int, int]
+) -> str:
+    """Choose optimal SM target tag (using accelerated 'a' variants on Hopper/Blackwell)."""
+    major, minor = capability
+    if (major, minor) == (9, 0):
+        return "90a" if nvcc_ver >= (12, 0) else "90"
+    if (major, minor) == (10, 0):
+        if nvcc_ver >= (12, 8):
+            return "100a"
+        return "90a" if nvcc_ver >= (12, 0) else "89"
+    if (major, minor) == (10, 3):
+        if nvcc_ver >= (12, 9):
+            return "103a"
+        if nvcc_ver >= (12, 8):
+            return "100a"
+        return "90a" if nvcc_ver >= (12, 0) else "89"
+    if (major, minor) == (12, 0):
+        if nvcc_ver >= (12, 8):
+            return "120a"
+        return "90a" if nvcc_ver >= (12, 0) else "89"
+    if (major, minor) == (12, 1):
+        if nvcc_ver >= (12, 9):
+            return "121a"
+        if nvcc_ver >= (12, 8):
+            return "120a"
+        return "90a" if nvcc_ver >= (12, 0) else "89"
+    return f"{major}{minor}"
+
+
 def _nvidia_wheel_include_paths() -> list[str]:
     """Include pip/conda nvidia library wheel headers without shadowing nvcc's own CRT/runtime headers."""
     import torch
@@ -42,22 +123,53 @@ def _nvidia_wheel_include_paths() -> list[str]:
     return paths
 
 
-@lru_cache(maxsize=1)
-def _extension():
-    """Compile fused_split_fourier_adam.cu lazily with content-hash caching."""
+@lru_cache(maxsize=8)
+def _load_extension_for_arch(arch_tag: str | None):
+    """Compile fused_split_fourier_adam.cu lazily with content+arch hash caching."""
     from torch.utils.cpp_extension import load
 
     directory = Path(__file__).parent
     source = directory / "fused_split_fourier_adam.cu"
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()[:12]
+    hasher = hashlib.sha256()
+    if arch_tag is not None:
+        hasher.update(arch_tag.encode("utf-8"))
+        hasher.update(b"\0")
+    hasher.update(source.read_bytes())
+    digest = hasher.hexdigest()[:12]
+
+    cuda_flags = ["-O3", "--ftz=false", "-std=c++17"]
+    if arch_tag is not None:
+        cuda_flags.append(f"-gencode=arch=compute_{arch_tag},code=sm_{arch_tag}")
+        name = f"torchcst_split_fourier_update_{digest}_sm{arch_tag}"
+    else:
+        name = f"torchcst_split_fourier_update_{digest}"
+
     return load(
-        name=f"torchcst_split_fourier_update_{digest}",
+        name=name,
         sources=[str(source)],
         extra_include_paths=_nvidia_wheel_include_paths(),
         extra_cflags=["-O3", "-std=c++17"],
-        extra_cuda_cflags=["-O3", "--ftz=false", "-std=c++17"],
+        extra_cuda_cflags=cuda_flags,
         verbose=False,
     )
+
+
+@lru_cache(maxsize=16)
+def _extension_for_device(device_index: int):
+    import torch
+
+    capability = torch.cuda.get_device_capability(device_index)
+    arch_tag = _select_arch_tag(capability, _nvcc_version())
+    return _load_extension_for_arch(arch_tag)
+
+
+def _extension():
+    """Return the compiled Split Fourier update extension for the active CUDA device."""
+    import torch
+
+    if torch.cuda.is_available():
+        return _extension_for_device(torch.cuda.current_device())
+    return _load_extension_for_arch(None)
 
 
 def _is_scalar_number(value) -> bool:

@@ -264,6 +264,15 @@ class SplitFourierCudaAlgorithm(Algorithm[SplitFourierCudaRecipe]):
                 )
         return SupportResult(tuple(reasons))
 
+    def prepare(self, state):
+        from torchcst.atoms._native_read_lease import prepare
+
+        prepare()
+        state.invalidate()
+        operator = state.binding.execution_declaration()
+        state.layout = (operator.out_features, operator.in_features)
+        state.mark_current()
+
     def execute(self, state, inputs):
         x, parameters, operator, _ = linear_execution(state, inputs)
         recipe = state.recipe
@@ -288,6 +297,11 @@ class SplitFourierCudaAlgorithm(Algorithm[SplitFourierCudaRecipe]):
             precision=recipe.precision,
             retain_weight=recipe.retain_weight if mode != "matrix_free" else False,
         )
+
+    def prepare_execution_program(self, dispatcher, cached, inputs, *, plan=None):
+        from .prepared import prepare_program
+
+        return prepare_program(dispatcher, cached, inputs, plan=plan)
 
 
 @dataclass(frozen=True)
@@ -369,6 +383,15 @@ class SplitFourierNufftAlgorithm(Algorithm[SplitFourierNufftRecipe]):
                 )
         return SupportResult(tuple(reasons))
 
+    def prepare(self, state):
+        from torchcst.atoms._native_read_lease import prepare
+
+        prepare()
+        state.invalidate()
+        operator = state.binding.execution_declaration()
+        state.layout = (operator.out_features, operator.in_features)
+        state.mark_current()
+
     def execute(self, state, inputs):
         x, parameters, operator, _ = linear_execution(state, inputs)
         recipe = state.recipe
@@ -383,6 +406,11 @@ class SplitFourierNufftAlgorithm(Algorithm[SplitFourierNufftRecipe]):
             precision=recipe.precision,
             retain_weight=recipe.retain_weight,
         )
+
+    def prepare_execution_program(self, dispatcher, cached, inputs, *, plan=None):
+        from .prepared import prepare_program
+
+        return prepare_program(dispatcher, cached, inputs, plan=plan)
 
 
 _seal_functions(globals())

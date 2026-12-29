@@ -338,7 +338,116 @@ class CSTLinear(CSTModule):
             self.execution_declaration(), inputs.x, self.atoms.p, cache_owner=self
         )
 
+    def _compile_plan(self):
+        """Inspect selector for a static plan without invoking Dispatcher/data_ptr."""
+        selector = self.selector
+        if selector is None:
+            return None
+        plan = getattr(selector, "_plan", None)
+        if plan is not None:
+            return plan
+        plans = getattr(selector, "_plans", None)
+        if plans:
+            return plans[0]
+        return None
+
+    def _forward_compiling(self, inputs: Tensor) -> Tensor:
+        if inputs.ndim < 1 or inputs.shape[-1] != self.in_features:
+            raise ValueError(
+                f"expected input shape [..., {self.in_features}], "
+                f"got {tuple(inputs.shape)}"
+            )
+        if not self.atom_state._usable:
+            raise RuntimeError("AtomState is invalid after an interrupted relayout")
+        _ = self.atom_state.layout_version
+
+        flat = inputs.reshape(-1, self.in_features).contiguous()
+        parameters = self.atoms.p
+        if len(parameters) == 0 or len(flat) == 0:
+            result = (
+                flat.new_zeros((len(flat), self.out_features))
+                + flat.reshape(-1)[:1].mul(0).sum()
+                + parameters.reshape(-1)[:1].mul(0).sum().to(flat.dtype)
+            )
+            return result.reshape(*inputs.shape[:-1], self.out_features)
+
+        from torchcst.kernels.parameterizations import SplitFourierSpec
+
+        plan = self._compile_plan()
+        p_c = parameters.contiguous()
+        if (
+            plan is not None
+            and plan.algorithm_id in ("cuda_split_fourier", "cuda_split_fourier_nufft")
+            and p_c.is_cuda
+            and flat.is_cuda
+            and p_c.dtype == torch.float32
+            and flat.dtype in (torch.float32, torch.bfloat16)
+            and type(self.kernel.spec.parameterization) is SplitFourierSpec
+        ):
+            recipe = plan.recipe
+            no, ni = self.out_features, self.in_features
+            cuda_eligible = False
+            if plan.algorithm_id == "cuda_split_fourier" or recipe.mode == "nufft":
+                cuda_eligible = no >= 8 and no % 4 == 0 and ni >= 8 and ni % 4 == 0
+            elif recipe.mode in ("nufft_weight_compact", "nufft_weight_packed"):
+                cuda_eligible = (
+                    no >= 512 and no % 64 == 0 and ni >= 512 and ni % 64 == 0
+                )
+            else:
+                cuda_eligible = no >= 16 and no % 8 == 0 and ni >= 16 and ni % 8 == 0
+
+            if cuda_eligible:
+                from torchcst._backends.cuda.algorithms.linear.split_fourier.algorithm import (
+                    resolve_exact_mode,
+                )
+                from torchcst._backends.cuda.algorithms.linear.split_fourier.executor import (
+                    execute_split_fourier_cuda,
+                )
+
+                if plan.algorithm_id == "cuda_split_fourier":
+                    mode = resolve_exact_mode(no, ni, flat.shape[0], recipe, None)
+                    retain_weight = (
+                        recipe.retain_weight if mode != "matrix_free" else False
+                    )
+                else:
+                    mode = recipe.mode
+                    retain_weight = recipe.retain_weight
+                result = execute_split_fourier_cuda(
+                    x=flat,
+                    parameters=p_c,
+                    out_features=no,
+                    in_features=ni,
+                    mode=mode,
+                    precision=recipe.precision,
+                    retain_weight=retain_weight,
+                )
+                return result.reshape(*inputs.shape[:-1], self.out_features)
+
+        if plan is not None and plan.algorithm_id == "torch_materialized":
+            algorithm = "materialized"
+        elif plan is not None and plan.algorithm_id == "torch_factored":
+            algorithm = "factored"
+        else:
+            charts = self.cst_charts()
+            if (
+                len(charts) == 2
+                and self.kernel.spec.composition == "separable"
+                and (
+                    type(self.kernel.spec.parameterization) is SplitFourierSpec
+                    or self.atom_count * (self.in_features + self.out_features)
+                    <= self.in_features * self.out_features
+                )
+            ):
+                algorithm = "factored"
+            else:
+                algorithm = "materialized"
+        result = self.operator.apply(flat, p_c, algorithm=algorithm)
+        return result.reshape(*inputs.shape[:-1], self.out_features)
+
     def forward(self, inputs: Tensor) -> Tensor:
+        if torch.compiler.is_compiling():
+            return self._forward_compiling(inputs)
+
         program = self.__dict__.get("_execution_program")
         if program is not None:
             result = program.forward(self, inputs)
@@ -359,14 +468,14 @@ class CSTLinear(CSTModule):
                 + flat.reshape(-1)[:1].mul(0).sum()
                 + parameters.reshape(-1)[:1].mul(0).sum().to(flat.dtype)
             )
-        else:
-            selector = (
-                self.selector if self.selector is not None else _default_selector()
+            return self.atom_state.guard_result(
+                result.reshape(*inputs.shape[:-1], self.out_features)
             )
-            result = Dispatcher(selector=selector).run(self, LinearInputs(flat))
-        return self.atom_state.guard_result(
-            result.reshape(*inputs.shape[:-1], self.out_features)
+        selector = (
+            self.selector if self.selector is not None else _default_selector()
         )
+        result = Dispatcher(selector=selector).run(self, LinearInputs(flat))
+        return result.reshape(*inputs.shape[:-1], self.out_features)
 
     def extra_repr(self) -> str:
         return (

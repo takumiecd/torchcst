@@ -45,7 +45,7 @@ struct ArchTraits {
     static constexpr int kL2SwizzleGroupM = 12;
 };
 #elif defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ == 1000) || (__CUDA_ARCH__ == 1010) || (__CUDA_ARCH__ == 1030))
-// SM100a / SM101a / SM103a: Datacenter Blackwell (B200 / GB200).
+// SM100a / SM101a / SM103a: Datacenter Blackwell (B200 / GB200 / B300).
 // 228 KB SMEM/SM, 2048 threads/SM, TMA + 5th-gen tcgen05/TMEM.
 struct ArchTraits {
     static constexpr int kArch = __CUDA_ARCH__;
@@ -256,12 +256,75 @@ inline int sm_l2_swizzle_group_m(int sm) {
     return 4;
 }
 
+// Per-device cached max opt-in dynamic shared memory size (bytes).
+inline int current_max_optin_smem_bytes(int device_index = -1) {
+    if (device_index < 0) {
+        if (cudaGetDevice(&device_index) != cudaSuccess) {
+            return 49152;
+        }
+    }
+    constexpr int kMaxCachedDevices = 64;
+    static std::atomic<int> cached_optin[kMaxCachedDevices];
+    if (device_index >= 0 && device_index < kMaxCachedDevices) {
+        int val = cached_optin[device_index].load(std::memory_order_relaxed);
+        if (val > 0) {
+            return val;
+        }
+    }
+    int optin = 0;
+    if (cudaDeviceGetAttribute(
+            &optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device_index) != cudaSuccess ||
+        optin <= 0) {
+        optin = 49152;
+    }
+    if (device_index >= 0 && device_index < kMaxCachedDevices) {
+        cached_optin[device_index].store(optin, std::memory_order_relaxed);
+    }
+    return optin;
+}
+
+// Per-device atomic bitmask guard for cudaFuncSetAttribute(MaxDynamicSharedMemorySize).
+// Each kernel specialization owns its own static std::atomic<uint64_t> mask so
+// after the first launch on a device, zero cudaFuncGetAttributes/SetAttribute
+// driver calls execute on the hot path.
+template <typename KernelFn>
+inline cudaError_t ensure_dynamic_smem_bitmask(
+    std::atomic<uint64_t>& configured_mask,
+    KernelFn* kernel_ptr,
+    int bytes,
+    int device_index = -1) {
+    if (bytes <= 48 * 1024) {
+        return cudaSuccess;
+    }
+    if (device_index < 0) {
+        cudaError_t dev_err = cudaGetDevice(&device_index);
+        if (dev_err != cudaSuccess) {
+            return dev_err;
+        }
+    }
+    if (device_index >= 0 && device_index < 64) {
+        const uint64_t bit = 1ULL << static_cast<unsigned>(device_index);
+        if ((configured_mask.load(std::memory_order_acquire) & bit) != 0ULL) {
+            return cudaSuccess;
+        }
+        cudaError_t err = cudaFuncSetAttribute(
+            kernel_ptr, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        if (err == cudaSuccess) {
+            configured_mask.fetch_or(bit, std::memory_order_release);
+        }
+        return err;
+    }
+    return cudaFuncSetAttribute(
+        kernel_ptr, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+}
+
 // Safe L2-resident Split-K partial workspace budget (bytes) to keep reduction
 // entirely inside L2 cache across Ada L4 (48 MiB), A100 (40 MiB), H100 (50 MiB),
-// B200 / RTX PRO 6000 (96-128 MiB), and Ampere consumer (4-6 MiB).
+// B200 / B300 (128+ MiB), RTX PRO 6000 (96-128 MiB), and Ampere consumer (4-6 MiB).
 inline int64_t sm_l2_workspace_budget_bytes(int sm) {
     int n = normalize_sm_arch(sm);
-    if (n >= 1200) return 24LL << 20;
+    if (n >= 1200) return 48LL << 20;
+    if (n >= 1000) return 64LL << 20;
     if (n >= 900) return 24LL << 20;
     if (n == 890) return 16LL << 20;
     if (n == 800) return 16LL << 20;

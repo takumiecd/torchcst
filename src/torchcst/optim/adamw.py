@@ -19,6 +19,7 @@ from ._coordinate_step import (
     finish_atom_steps,
     prepare_atom_steps,
     run_fused_fourier_steps,
+    try_run_fused_fourier_fast_path,
 )
 from ._fourier_options import FourierOptions
 from .binding import bind_atom_states, field_specs, validate_binding
@@ -162,56 +163,133 @@ class CSTAdamW(AdamW):
             default_lr=self._field_default_lr,
         )
 
+    def _validate_group_scalars(self, group, *, has_atoms: bool) -> None:
+        if group.get("differentiable", self.defaults["differentiable"]):
+            raise ValueError(
+                "CSTAdamW does not support differentiable optimizer steps"
+            )
+        if "amplitude_weight_decay" in group:
+            if not has_atoms:
+                raise ValueError("amplitude_weight_decay requires an atom group")
+            decay = group["amplitude_weight_decay"]
+            self._validate_decay(decay)
+            rate = group.get("lr", self.defaults["lr"])
+            if (
+                type(rate) not in (int, float)
+                or not math.isfinite(rate)
+                or rate < 0
+                or rate * decay > 1
+            ):
+                raise ValueError(
+                    "lr * amplitude_weight_decay must be in [0, 1] with finite Python lr"
+                )
+        if has_atoms:
+            raw_decay = group.get("weight_decay", self.defaults["weight_decay"])
+            if type(raw_decay) not in (int, float) or raw_decay != 0:
+                raise ValueError(
+                    "managed atoms require raw weight_decay=0; use amplitude_weight_decay"
+                )
+
     def _groups_for_step(self, groups=None):
         """Read current group scalars; never walk the whole model per step."""
+        is_live = groups is None or groups is self.param_groups
         groups = self.param_groups if groups is None else groups
         _field_lrs.validate_groups(self, groups)
-        atom_ids = {id(p) for p in self._bound_parameters.values()}
+        if is_live:
+            cached = self.__dict__.get("_step_groups_cache")
+            if cached is not None:
+                (
+                    cached_groups,
+                    cached_model_ids,
+                    cached_bound,
+                    cached_atom_tuple,
+                    cached_records,
+                    cached_mapping,
+                ) = cached
+                if (
+                    groups is cached_groups
+                    and self._model_parameter_ids is cached_model_ids
+                    and self._bound_parameters is cached_bound
+                    and len(groups) == len(cached_records)
+                    and tuple(map(id, self._bound_parameters.values()))
+                    == cached_atom_tuple
+                ):
+                    struct_ok = True
+                    for group, (gid, pid, param_ids, param_shapes, _) in zip(
+                        groups, cached_records
+                    ):
+                        params = group.get("params")
+                        if (
+                            id(group) != gid
+                            or id(params) != pid
+                            or len(params) != len(param_ids)
+                            or tuple(map(id, params)) != param_ids
+                            or any(
+                                p.shape != shape
+                                for p, shape in zip(params, param_shapes)
+                            )
+                        ):
+                            struct_ok = False
+                            break
+                    if struct_ok:
+                        for group, (_, _, _, _, has_atoms) in zip(
+                            groups, cached_records
+                        ):
+                            self._validate_group_scalars(group, has_atoms=has_atoms)
+                        return cached_mapping
+            self.__dict__.pop("_step_groups_cache", None)
+
+        atom_tuple = tuple(map(id, self._bound_parameters.values()))
+        atom_ids = set(atom_tuple)
         mapping = {}
         seen = set()
+        records = []
         for group in groups:
-            if group.get("differentiable", self.defaults["differentiable"]):
-                raise ValueError(
-                    "CSTAdamW does not support differentiable optimizer steps"
-                )
             has_atoms = False
-            for point in group["params"]:
+            params = group["params"]
+            param_ids = []
+            param_shapes = []
+            for point in params:
                 key = id(point)
                 if key not in self._model_parameter_ids:
                     raise ValueError("optimizer parameter is not owned by model")
                 if key in seen:
                     raise ValueError("optimizer parameters must be unique")
                 seen.add(key)
+                param_ids.append(key)
+                param_shapes.append(point.shape)
                 if key in atom_ids:
                     has_atoms = True
                     mapping[key] = group
-            if "amplitude_weight_decay" in group:
-                if not has_atoms:
-                    raise ValueError("amplitude_weight_decay requires an atom group")
-                decay = group["amplitude_weight_decay"]
-                self._validate_decay(decay)
-                rate = group.get("lr", self.defaults["lr"])
-                if (
-                    type(rate) not in (int, float)
-                    or not math.isfinite(rate)
-                    or rate < 0
-                    or rate * decay > 1
-                ):
-                    raise ValueError(
-                        "lr * amplitude_weight_decay must be in [0, 1] with finite Python lr"
+            self._validate_group_scalars(group, has_atoms=has_atoms)
+            if is_live:
+                records.append(
+                    (
+                        id(group),
+                        id(params),
+                        tuple(param_ids),
+                        tuple(param_shapes),
+                        has_atoms,
                     )
-            if has_atoms:
-                raw_decay = group.get("weight_decay", self.defaults["weight_decay"])
-                if type(raw_decay) not in (int, float) or raw_decay != 0:
-                    raise ValueError(
-                        "managed atoms require raw weight_decay=0; use amplitude_weight_decay"
-                    )
+                )
+        if is_live:
+            self.__dict__["_step_groups_cache"] = (
+                groups,
+                self._model_parameter_ids,
+                self._bound_parameters,
+                atom_tuple,
+                tuple(records),
+                mapping,
+            )
         return mapping
 
     def _refresh_structure(self, *, restored=False):
         """Topology validation belongs to construction/add-group/load boundaries."""
         from torchcst.geometry.spec import EuclideanGeometrySpec
 
+        self.__dict__.pop("_step_groups_cache", None)
+        self.__dict__.pop("_fused_fourier_cache", None)
+        self.__dict__.pop("_group_validation", None)
         points = list(self._bound_parameters.values())
         if len({id(p) for p in points}) != len(points):
             raise ValueError("an atom table cannot have multiple CST policy owners")
@@ -258,6 +336,13 @@ class CSTAdamW(AdamW):
             with torch.enable_grad():
                 loss = closure()
         with finite.checking(self.check_finite):
+            if self.check_finite is False and try_run_fused_fourier_fast_path(
+                self,
+                self.param_groups,
+                is_rmsprop=False,
+                require_all_params=True,
+            ):
+                return loss
             groups = self._groups_for_step()
             fused_fourier = []
             prepared = prepare_atom_steps(
@@ -266,15 +351,80 @@ class CSTAdamW(AdamW):
                 param_groups=self.param_groups,
                 fused_fourier=fused_fourier,
             )
-            skip_ids = (
-                {id(item.point) for item in fused_fourier} if fused_fourier else None
-            )
+            if fused_fourier:
+                cache = self.__dict__.get("_fused_fourier_cache")
+                if cache is not None and cache.pending_token is fused_fourier:
+                    skip_ids = cache.fused_point_ids
+                else:
+                    skip_ids = {id(item.point) for item in fused_fourier}
+            else:
+                skip_ids = None
             self._adamw_proposal(skip_param_ids=skip_ids)
             if prepared:
                 finish_atom_steps(self, prepared)
             if fused_fourier:
                 run_fused_fourier_steps(self, fused_fourier, is_rmsprop=False)
         return loss
+
+    def _should_auto_fuse_cuda_group(self, group) -> bool:
+        if (
+            group["fused"] is not None
+            or group["foreach"] is not None
+            or group["differentiable"]
+        ):
+            return False
+        amsgrad = group["amsgrad"]
+        has_active = False
+        for p in group["params"]:
+            grad = p.grad
+            if grad is None:
+                continue
+            has_active = True
+            if (
+                not p.is_cuda
+                or not p.is_contiguous()
+                or p.dtype not in (torch.float32, torch.bfloat16)
+                or p.is_complex()
+                or not grad.is_cuda
+                or not grad.is_contiguous()
+                or grad.is_sparse
+                or grad.dtype != p.dtype
+                or grad.device != p.device
+            ):
+                return False
+            st = self.state.get(p)
+            if st:
+                step = st.get("step")
+                m = st.get("exp_avg")
+                v = st.get("exp_avg_sq")
+                if (
+                    not isinstance(step, torch.Tensor)
+                    or not step.is_cuda
+                    or step.device != p.device
+                    or step.dtype != torch.float32
+                    or not isinstance(m, torch.Tensor)
+                    or not m.is_cuda
+                    or not m.is_contiguous()
+                    or m.dtype != p.dtype
+                    or m.device != p.device
+                    or not isinstance(v, torch.Tensor)
+                    or not v.is_cuda
+                    or not v.is_contiguous()
+                    or v.dtype != p.dtype
+                    or v.device != p.device
+                ):
+                    return False
+                if amsgrad:
+                    vmax = st.get("max_exp_avg_sq")
+                    if (
+                        not isinstance(vmax, torch.Tensor)
+                        or not vmax.is_cuda
+                        or not vmax.is_contiguous()
+                        or vmax.dtype != p.dtype
+                        or vmax.device != p.device
+                    ):
+                        return False
+        return has_active
 
     def _adamw_proposal(self, *, skip_param_ids=None):
         """Keep PyTorch's lazy state creation and AdamW numerical implementation.
@@ -296,15 +446,19 @@ class CSTAdamW(AdamW):
                 )
             else:
                 target_group = group
+            auto_fused = self._should_auto_fuse_cuda_group(target_group)
+            init_group = (
+                {**target_group, "fused": True} if auto_fused else target_group
+            )
             params, grads, means, squares, maxima, clocks = [], [], [], [], [], []
             if _INIT_GROUP_HAS_AMSGRAD:
                 # Torch 2.6 passes amsgrad explicitly; newer AdamW reads it
                 # from the group. Keep the functional proposal unchanged.
                 has_complex = self._init_group(
-                    target_group,
+                    init_group,
                     params,
                     grads,
-                    target_group["amsgrad"],
+                    init_group["amsgrad"],
                     means,
                     squares,
                     maxima,
@@ -312,9 +466,9 @@ class CSTAdamW(AdamW):
                 )
             else:
                 has_complex = self._init_group(
-                    target_group, params, grads, means, squares, maxima, clocks
+                    init_group, params, grads, means, squares, maxima, clocks
                 )
-            beta1, beta2 = target_group["betas"]
+            beta1, beta2 = init_group["betas"]
             adamw(
                 params,
                 grads,
@@ -322,17 +476,17 @@ class CSTAdamW(AdamW):
                 squares,
                 maxima,
                 clocks,
-                foreach=target_group["foreach"],
-                capturable=target_group["capturable"],
-                differentiable=target_group["differentiable"],
-                fused=target_group["fused"],
-                amsgrad=target_group["amsgrad"],
+                foreach=init_group["foreach"],
+                capturable=init_group["capturable"],
+                differentiable=init_group["differentiable"],
+                fused=init_group["fused"],
+                amsgrad=init_group["amsgrad"],
                 beta1=beta1,
                 beta2=beta2,
-                lr=target_group["lr"],
-                weight_decay=target_group["weight_decay"],
-                eps=target_group["eps"],
-                maximize=target_group["maximize"],
+                lr=init_group["lr"],
+                weight_decay=init_group["weight_decay"],
+                eps=init_group["eps"],
+                maximize=init_group["maximize"],
                 has_complex=has_complex,
             )
 
@@ -353,7 +507,9 @@ class CSTAdamW(AdamW):
                 (
                     names[id(site.atoms.p)],
                     kernel_manifest(site.kernel.declaration()),
-                    tuple(site.atom_state.row_to_id.cpu().tolist()),
+                    tuple(range(site.atoms.count))
+                    if site.atom_state.has_identity_layout
+                    else tuple(site.atom_state.row_to_id.cpu().tolist()),
                 )
                 for site in self._sites
             ],
