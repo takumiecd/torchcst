@@ -24,7 +24,6 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torchcst import CSTLinear, FixedSelector, chart_presets, kernels
 from torchcst._backends.catalog import REGISTRY
 from torchcst._backends.cuda.algorithms.linear import split_fourier as sf
-from torchcst._backends.torch.kernels.split_fourier import speed as sf_speed
 
 _SF_DIR = Path(sf.__file__).resolve().parent
 
@@ -64,40 +63,15 @@ def _fp64_factored_oracle(
     x: torch.Tensor, p: torch.Tensor, no: int, ni: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Memory-efficient exact FP64 Split-Fourier oracle (O(A*(no+ni)), never materializes [no, ni])."""
+    from torchcst._backends.torch.kernels.split_fourier import _wave
+
     device = x.device
     x64 = x.detach().to(torch.float64).requires_grad_(True)
     p64 = p.detach().to(torch.float64).requires_grad_(True)
 
-    amp = p64[:, 0]
-    zo, theta_o, zi, theta_i = p64[:, 1], p64[:, 2], p64[:, 3], p64[:, 4]
-
-    def _wave(z: torch.Tensor, theta: torch.Tensor, n: int) -> torch.Tensor:
-        half = n // 2
-        idx = torch.arange(n, device=device, dtype=torch.float64)
-        k = torch.arange(half, device=device, dtype=torch.float64)
-        freq = (2.0 * k + 1.0) * (math.pi / n)
-        c = z / sf_speed(n)
-        # phase[a, k] = freq[k] * c[a]
-        phase = c[:, None] * freq[None, :]
-        # band gain: cos(theta) +/- sin(theta)
-        ct = torch.cos(theta)[:, None]
-        st = torch.sin(theta)[:, None]
-        g_lo = math.sqrt(2.0 / n) * (ct + st)
-        g_hi = math.sqrt(2.0 / n) * (ct - st)
-        gain = torch.where(k[None, :] < (n // 4), g_lo, g_hi)
-        # Spatial half-bin basis: U[2k, j] = sqrt(2/n) cos(freq[k]*(j+0.5)),
-        #                         U[2k+1, j] = sqrt(2/n) sin(freq[k]*(j+0.5))
-        grid = (idx + 0.5)[None, :] * freq[:, None]  # [half, n]
-        u_cos = math.sqrt(2.0 / n) * torch.cos(grid)
-        u_sin = math.sqrt(2.0 / n) * torch.sin(grid)
-        # F[a, j] = sum_k gain[a, k] * (cos(phase[a, k]) * u_cos[k, j] + sin(phase[a, k]) * u_sin[k, j])
-        w_cos = gain * torch.cos(phase)  # [A, half]
-        w_sin = gain * torch.sin(phase)  # [A, half]
-        return w_cos @ u_cos + w_sin @ u_sin  # [A, n]
-
-    f_in = _wave(zi, theta_i, ni)  # [A, ni]
-    f_out = _wave(zo, theta_o, no)  # [A, no]
-    h = (x64 @ f_in.t()) * amp[None, :]  # [B, A]
+    f_out = _wave(p64[:, 1:3], no)  # [A, no]
+    f_in = _wave(p64[:, 3:5], ni)  # [A, ni]
+    h = (x64 @ f_in.t()) * p64[:, 0][None, :]  # [B, A]
     y64 = h @ f_out  # [B, no]
 
     gen = torch.Generator(device=device)
