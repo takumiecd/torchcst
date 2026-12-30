@@ -86,6 +86,77 @@ def _collapse_field_ratios(ratios_list):
     return None if first == _UNIT_FIELD_RATIOS else first
 
 
+def _dtensor_types():
+    try:
+        from torch.distributed.tensor import DTensor, Replicate, Shard
+    except ImportError:
+        return None, None, None
+    return DTensor, Replicate, Shard
+
+
+def _is_row_sharded_dtensor(tensor) -> bool:
+    if (
+        type(tensor) in (torch.Tensor, torch.nn.Parameter)
+        and not hasattr(tensor, "placements")
+    ):
+        return False
+    if not (hasattr(tensor, "placements") and hasattr(tensor, "device_mesh")):
+        return False
+    DTensor, Replicate, Shard = _dtensor_types()
+    if DTensor is None or not isinstance(tensor, DTensor):
+        return False
+    has_shard0 = False
+    for placement in tensor.placements:
+        if isinstance(placement, Shard):
+            if placement.dim != 0:
+                return False
+            has_shard0 = True
+        elif not isinstance(placement, Replicate):
+            return False
+    return has_shard0
+
+
+def _matching_dtensor_spec(ref, other) -> bool:
+    DTensor, _, _ = _dtensor_types()
+    if DTensor is None or not isinstance(other, DTensor):
+        return False
+    return other.device_mesh == ref.device_mesh and other.placements == ref.placements
+
+
+def _unwrap_shard0_local_tensors(p, g, m, v, *, is_rmsprop: bool):
+    if not _is_row_sharded_dtensor(p):
+        return p, g, m, v
+    if not _matching_dtensor_spec(p, g):
+        raise ValueError(
+            "Shard(0) DTensor gradient must match parameter device_mesh and placements"
+        )
+    if v is not None and not _matching_dtensor_spec(p, v):
+        raise ValueError(
+            "Shard(0) DTensor second moment must match parameter device_mesh and placements"
+        )
+    if not is_rmsprop and m is not None and not _matching_dtensor_spec(p, m):
+        raise ValueError(
+            "Shard(0) DTensor first moment must match parameter device_mesh and placements"
+        )
+    p_local = p.to_local()
+    g_local = g.to_local()
+    m_local = None if m is None else m.to_local()
+    v_local = None if v is None else v.to_local()
+    if p_local.ndim != 2 or p_local.shape[1] != 5:
+        raise ValueError(
+            "Shard(0) DTensor local atom shard must have shape [A_local, 5]"
+        )
+    return p_local, g_local, m_local, v_local
+
+
+def _group_static_items(group) -> frozenset:
+    return frozenset(
+        (key, type(value), value)
+        for key, value in group.items()
+        if key not in ("lr", "amplitude_weight_decay", "params", "field_lrs")
+    )
+
+
 def _group_values_immutable(group, *, is_rmsprop: bool) -> bool:
     for key in (
         "lr",
@@ -97,7 +168,14 @@ def _group_values_immutable(group, *, is_rmsprop: bool) -> bool:
     ):
         if key in group and type(group[key]) not in (int, float):
             return False
-    for key in ("capturable", "fused", "amsgrad", "maximize", "centered", "differentiable"):
+    for key in (
+        "capturable",
+        "fused",
+        "amsgrad",
+        "maximize",
+        "centered",
+        "differentiable",
+    ):
         if key in group and type(group[key]) not in (bool, type(None)):
             return False
     if not is_rmsprop:
@@ -109,14 +187,27 @@ def _group_values_immutable(group, *, is_rmsprop: bool) -> bool:
             or type(betas[1]) not in (int, float)
         ):
             return False
+    for key, value in group.items():
+        if key in ("lr", "amplitude_weight_decay", "params", "field_lrs"):
+            continue
+        if type(value) in (int, float, bool, str, type(None)):
+            continue
+        if type(value) is tuple and all(
+            type(elem) in (int, float, bool, str, type(None)) for elem in value
+        ):
+            continue
+        return False
     return True
 
 
 class _FusedFourierFastCache:
     """Cached per-table metadata for zero-overhead eager fused Split Fourier steps.
 
-    Invalidated automatically whenever GroupValidation, state dict versions,
-    parameter/gradient metadata, or live options change. Dropped on serialization.
+    Structural topology validation is decoupled from live ``lr`` and
+    ``amplitude_weight_decay`` scalar reads so LR schedulers hit the cache on
+    every step without rebuilding. Invalidated automatically whenever structural
+    topology, non-scalar group options, state dict versions, or tensor metadata
+    change. Dropped on serialization.
     """
 
     def __init__(
@@ -128,6 +219,8 @@ class _FusedFourierFastCache:
         param_groups,
         is_rmsprop: bool,
         all_params_fused: bool,
+        group_records,
+        item_group_indices,
         field_lr_checks,
         items,
         table_checks,
@@ -165,9 +258,13 @@ class _FusedFourierFastCache:
         self.param_groups = param_groups
         self.is_rmsprop = is_rmsprop
         self.all_params_fused = all_params_fused
+        # Each entry: [group, saved_dv, static_items, has_amp_wd, saved_field_lrs, field_lr_ref, live_lr, live_wd]
+        self.group_records = group_records
+        self.item_group_indices = item_group_indices
         self.field_lr_checks = field_lr_checks
         self.items = items
         self.count = len(items)
+        self.fused_point_ids = frozenset(id(p) for p in p_list)
         self.table_checks = table_checks
         self.p_list = p_list
         self.m_list = m_list
@@ -202,6 +299,82 @@ class _FusedFourierFastCache:
         self.pending_grads = None
         self.pending_token = None
 
+    def _refresh_live_scalars(self) -> bool:
+        dv = self.dv
+        is_rmsprop = self.is_rmsprop
+        any_changed = False
+        for rec in self.group_records:
+            group = rec[0]
+            cur_ver = dv(group)
+            if cur_ver == rec[1]:
+                continue
+            any_changed = True
+            static_items = rec[2]
+            has_amp_wd = rec[3]
+            saved_field_lrs = rec[4]
+            field_lr_ref = rec[5]
+            if (
+                "params" not in group
+                or ("amplitude_weight_decay" in group) != has_amp_wd
+                or ("field_lrs" in group) != (saved_field_lrs is not None)
+                or (
+                    saved_field_lrs is not None
+                    and group.get("field_lrs") != saved_field_lrs
+                )
+            ):
+                return False
+            # Verify all keys other than live lr / amplitude_weight_decay are unchanged.
+            matched = 0
+            for key, value in group.items():
+                if key in ("lr", "amplitude_weight_decay", "params", "field_lrs"):
+                    continue
+                if (key, type(value), value) not in static_items:
+                    return False
+                matched += 1
+            if matched != len(static_items):
+                return False
+            lr = group.get("lr")
+            if type(lr) not in (int, float) or not math.isfinite(lr) or lr < 0:
+                return False
+            wd = group.get("amplitude_weight_decay", 0.0)
+            if type(wd) not in (int, float) or not math.isfinite(wd) or wd < 0:
+                return False
+            if has_amp_wd:
+                if is_rmsprop and wd != 0:
+                    return False
+                if lr * wd > 1:
+                    return False
+            if saved_field_lrs:
+                if (
+                    type(field_lr_ref) not in (int, float)
+                    or not math.isfinite(field_lr_ref)
+                    or field_lr_ref <= 0
+                ):
+                    return False
+                for rate in saved_field_lrs.values():
+                    if not math.isfinite((rate / field_lr_ref) * lr):
+                        return False
+            rec[1] = cur_ver
+            rec[6] = float(lr)
+            rec[7] = float(wd)
+
+        if any_changed:
+            records = self.group_records
+            if self.count == 1:
+                rec = records[self.item_group_indices[0]]
+                self.lrs = rec[6]
+                if not is_rmsprop:
+                    self.amp_decays = rec[7]
+            else:
+                self.lrs = _collapse_uniform(
+                    [records[gi][6] for gi in self.item_group_indices]
+                )
+                if not is_rmsprop:
+                    self.amp_decays = _collapse_uniform(
+                        [records[gi][7] for gi in self.item_group_indices]
+                    )
+        return True
+
     def try_collect_grads(self, optimizer, param_groups, *, is_rmsprop: bool):
         if (
             not self.valid
@@ -213,7 +386,7 @@ class _FusedFourierFastCache:
             or optimizer._fourier_widths is not self.fourier_widths
             or optimizer._bound_parameters is not self.bound_parameters
             or len(self.bound_parameters) != self.count
-            or not self.gv.current(optimizer, param_groups)
+            or not self.gv.structural_current(optimizer, param_groups)
         ):
             return None
         field_lr_checks = self.field_lr_checks
@@ -221,6 +394,8 @@ class _FusedFourierFastCache:
             for group, saved_fields in field_lr_checks:
                 if group.get("field_lrs") != saved_fields:
                     return None
+        if not self._refresh_live_scalars():
+            return None
         dv = self.dv
         strided = torch.strided
         scalar_shape = _SCALAR_SHAPE
@@ -431,30 +606,49 @@ def _maybe_build_fused_fourier_cache(
     if optimizer.__dict__.get("_fused_fourier_cache_skip_groups") == id(param_groups):
         return
     gv = optimizer.__dict__.get("_group_validation")
-    if gv is None or not gv.current(optimizer, param_groups):
+    if gv is None or not gv.structural_current(optimizer, param_groups):
         mapping = {id(p): group for group in param_groups for p in group["params"]}
         gv = _group_validation.prepare(optimizer, param_groups, mapping)
-        if gv is None or not gv.current(optimizer, param_groups):
+        if gv is None or not gv.structural_current(optimizer, param_groups):
             optimizer.__dict__["_fused_fourier_cache_skip_groups"] = id(param_groups)
             return
         optimizer.__dict__["_group_validation"] = gv
 
-    seen_group_ids = set()
+    seen_group_ids = {}
+    group_records = []
+    param_to_group_idx = {}
     field_lr_checks = []
     total_params = 0
     for group in param_groups:
         total_params += len(group["params"])
         gid = id(group)
-        if gid in seen_group_ids:
-            continue
-        seen_group_ids.add(gid)
-        if not _group_values_immutable(group, is_rmsprop=is_rmsprop):
-            return
-        if "field_lrs" in group:
-            field_lr_checks.append((group, dict(group["field_lrs"])))
+        gidx = seen_group_ids.get(gid)
+        if gidx is None:
+            if not _group_values_immutable(group, is_rmsprop=is_rmsprop):
+                return
+            gidx = len(group_records)
+            seen_group_ids[gid] = gidx
+            saved_fields = dict(group["field_lrs"]) if "field_lrs" in group else None
+            if saved_fields is not None:
+                field_lr_checks.append((group, saved_fields))
+            group_records.append(
+                [
+                    group,
+                    dv(group),
+                    _group_static_items(group),
+                    "amplitude_weight_decay" in group,
+                    saved_fields,
+                    group.get("_cst_field_lr_reference"),
+                    float(group["lr"]),
+                    float(group.get("amplitude_weight_decay", 0.0)),
+                ]
+            )
+        for p in group["params"]:
+            param_to_group_idx[id(p)] = gidx
 
     state = optimizer.state
     table_checks = []
+    item_group_indices = []
     p_list = []
     m_list = None if is_rmsprop else []
     v_list = []
@@ -475,8 +669,16 @@ def _maybe_build_fused_fourier_cache(
 
     for item in fused_steps:
         p = item.point
-        if not p.is_cuda or not p.is_contiguous():
+        if (
+            _is_row_sharded_dtensor(p)
+            or not p.is_cuda
+            or not p.is_contiguous()
+        ):
             return
+        gidx = param_to_group_idx.get(id(p))
+        if gidx is None:
+            return
+        item_group_indices.append(gidx)
         st = state.get(p)
         if not st:
             return
@@ -560,6 +762,8 @@ def _maybe_build_fused_fourier_cache(
         param_groups=param_groups,
         is_rmsprop=is_rmsprop,
         all_params_fused=(total_params == count),
+        group_records=tuple(group_records),
+        item_group_indices=tuple(item_group_indices),
         field_lr_checks=tuple(field_lr_checks),
         items=tuple(fused_steps),
         table_checks=tuple(table_checks),
@@ -654,6 +858,8 @@ def _state_cuda_ready_fourier(point, state, group, *, is_rmsprop: bool) -> bool:
     )
     if len(st) != len(expected_keys) or not expected_keys.issuperset(st.keys()):
         return False
+    is_dtensor = _is_row_sharded_dtensor(point)
+    p_check = point.to_local() if is_dtensor else point
     step = st.get("step")
     if (
         not isinstance(step, torch.Tensor)
@@ -662,19 +868,26 @@ def _state_cuda_ready_fourier(point, state, group, *, is_rmsprop: bool) -> bool:
     ):
         return False
     if step.is_cuda:
-        if step.device != point.device or step.dtype not in _VALID_STEP_DTYPES:
+        if step.device != p_check.device or step.dtype not in _VALID_STEP_DTYPES:
             return False
     elif group.get("capturable", False):
         return False
     keys = ("square_avg",) if is_rmsprop else ("exp_avg", "exp_avg_sq")
     for key in keys:
         buf = st.get(key)
+        if not isinstance(buf, torch.Tensor):
+            return False
+        if is_dtensor:
+            if not _matching_dtensor_spec(point, buf):
+                return False
+            buf_check = buf.to_local()
+        else:
+            buf_check = buf
         if (
-            not isinstance(buf, torch.Tensor)
-            or not buf.is_contiguous()
-            or buf.device != point.device
-            or buf.dtype != point.dtype
-            or buf.shape != point.shape
+            not buf_check.is_contiguous()
+            or buf_check.device != p_check.device
+            or buf_check.dtype != p_check.dtype
+            or buf_check.shape != p_check.shape
         ):
             return False
     return True
@@ -694,26 +907,39 @@ def _can_use_fused_fourier_cuda(
         return False
     if is_rmsprop and options.orthonormal_frame:
         return False
+    grad = point.grad
+    if grad is None or grad.is_sparse:
+        return False
+    is_dtensor = _is_row_sharded_dtensor(point)
+    if is_dtensor:
+        is_row_independent = (not is_rmsprop) and (
+            options.orthonormal_frame
+            or not (options.transport_first or options.transport_second)
+        )
+        if not is_row_independent or not _matching_dtensor_spec(point, grad):
+            return False
+        p_check = point.to_local()
+        g_check = grad.to_local()
+    else:
+        p_check = point
+        g_check = grad
     if (
-        not point.is_cuda
-        or not point.is_contiguous()
-        or point.dtype not in (torch.float32, torch.float64)
-        or point.ndim != 2
-        or point.shape[1] != 5
+        not p_check.is_cuda
+        or not p_check.is_contiguous()
+        or p_check.dtype not in (torch.float32, torch.float64)
+        or p_check.ndim != 2
+        or p_check.shape[1] != 5
         or widths[0] < 8
         or widths[0] % 4 != 0
         or widths[1] < 8
         or widths[1] % 4 != 0
     ):
         return False
-    grad = point.grad
     if (
-        grad is None
-        or grad.is_sparse
-        or grad.layout != torch.strided
-        or grad.device != point.device
-        or grad.dtype != point.dtype
-        or grad.shape != point.shape
+        g_check.layout != torch.strided
+        or g_check.device != p_check.device
+        or g_check.dtype != p_check.dtype
+        or g_check.shape != p_check.shape
     ):
         return False
     if not _is_default_fourier_adapter(optimizer, is_rmsprop=is_rmsprop):
@@ -1066,20 +1292,20 @@ def finish_atom_steps(optimizer, prepared):
         if step.fourier_skip_retraction:
             if finite.first_nonfinite((step.point,)) is not None:
                 raise FloatingPointError("non-finite CST parameter update")
-            if optimizer.check_finite:
-                if (
-                    finite.first_nonfinite(
-                        [
-                            state[k]
-                            for k in ("exp_avg", "exp_avg_sq", "square_avg")
-                            if k in state
-                        ]
-                    )
-                    is not None
-                ):
-                    raise FloatingPointError(
-                        "non-finite Split Fourier optimizer state"
-                    )
+            if (
+                optimizer.check_finite
+                and finite.first_nonfinite(
+                    [
+                        state[k]
+                        for k in ("exp_avg", "exp_avg_sq", "square_avg")
+                        if k in state
+                    ]
+                )
+                is not None
+            ):
+                raise FloatingPointError(
+                    "non-finite Split Fourier optimizer state"
+                )
             continue
         # Only the certified path reuses its private, frozen inputs. Generic
         # callbacks keep fresh input construction after Adam and user hooks.
@@ -1184,21 +1410,60 @@ def run_fused_fourier_steps(optimizer, fused_steps, *, is_rmsprop: bool) -> None
         for item in torch_ref_steps:
             p = item.point
             st = optimizer.state[p]
-            fourier_moments.step_orthonormal_frame(
-                p,
-                item.grad,
-                st,
-                lr=item.lr,
-                betas=(item.beta1, item.beta2),
-                eps=item.eps,
-                movement_penalty=penalty,
-                amplitude_weight_decay=item.amplitude_weight_decay,
-                widths=item.widths,
-                transport_first=transport_first,
-                field_ratios=item.field_ratios,
-                capturable=item.capturable,
-                fused=item.fused,
-            )
+            if _is_row_sharded_dtensor(p):
+                if len(st) == 0:
+                    p_loc_init = p.to_local()
+                    on_device = (item.capturable or item.fused) and p_loc_init.is_cuda
+                    st["step"] = (
+                        torch.zeros((), dtype=torch.float32, device=p_loc_init.device)
+                        if on_device
+                        else torch.zeros((), dtype=torch.float32)
+                    )
+                    st["exp_avg"] = torch.zeros_like(
+                        p, memory_format=torch.preserve_format
+                    )
+                    st["exp_avg_sq"] = torch.zeros_like(
+                        p, memory_format=torch.preserve_format
+                    )
+                p_loc, g_loc, m_loc, v_loc = _unwrap_shard0_local_tensors(
+                    p, item.grad, st["exp_avg"], st["exp_avg_sq"], is_rmsprop=False
+                )
+                local_st = {
+                    "step": st["step"],
+                    "exp_avg": m_loc,
+                    "exp_avg_sq": v_loc,
+                }
+                fourier_moments.step_orthonormal_frame(
+                    p_loc,
+                    g_loc,
+                    local_st,
+                    lr=item.lr,
+                    betas=(item.beta1, item.beta2),
+                    eps=item.eps,
+                    movement_penalty=penalty,
+                    amplitude_weight_decay=item.amplitude_weight_decay,
+                    widths=item.widths,
+                    transport_first=transport_first,
+                    field_ratios=item.field_ratios,
+                    capturable=item.capturable,
+                    fused=item.fused,
+                )
+            else:
+                fourier_moments.step_orthonormal_frame(
+                    p,
+                    item.grad,
+                    st,
+                    lr=item.lr,
+                    betas=(item.beta1, item.beta2),
+                    eps=item.eps,
+                    movement_penalty=penalty,
+                    amplitude_weight_decay=item.amplitude_weight_decay,
+                    widths=item.widths,
+                    transport_first=transport_first,
+                    field_ratios=item.field_ratios,
+                    capturable=item.capturable,
+                    fused=item.fused,
+                )
             if check_finite:
                 ref_states.append(st["exp_avg"])
                 ref_states.append(st["exp_avg_sq"])
@@ -1221,10 +1486,12 @@ def run_fused_fourier_steps(optimizer, fused_steps, *, is_rmsprop: bool) -> None
     for item in cuda_steps:
         p = item.point
         st = optimizer.state[p]
+        is_dtensor = _is_row_sharded_dtensor(p)
         if len(st) == 0:
+            dev = p.to_local().device if is_dtensor else p.device
             on_device = item.capturable or item.fused
             st["step"] = (
-                torch.zeros((), dtype=torch.float32, device=p.device)
+                torch.zeros((), dtype=torch.float32, device=dev)
                 if on_device
                 else torch.zeros((), dtype=torch.float32)
             )
@@ -1248,8 +1515,23 @@ def run_fused_fourier_steps(optimizer, fused_steps, *, is_rmsprop: bool) -> None
             step.add_(1)
             step_tensor = None
             step_val = float(step.item())
-        g = item.grad if item.grad.is_contiguous() else item.grad.contiguous()
-        entries.append((item, p, g, st, step_tensor, step_val))
+        if is_dtensor:
+            if is_rmsprop:
+                p_loc, g_loc, _, v_loc = _unwrap_shard0_local_tensors(
+                    p, item.grad, None, st["square_avg"], is_rmsprop=True
+                )
+                m_loc = None
+            else:
+                p_loc, g_loc, m_loc, v_loc = _unwrap_shard0_local_tensors(
+                    p, item.grad, st["exp_avg"], st["exp_avg_sq"], is_rmsprop=False
+                )
+            g_loc = g_loc if g_loc.is_contiguous() else g_loc.contiguous()
+            entries.append((item, p_loc, g_loc, m_loc, v_loc, step_tensor, step_val))
+        else:
+            g = item.grad if item.grad.is_contiguous() else item.grad.contiguous()
+            m_t = None if is_rmsprop else st["exp_avg"]
+            v_t = st["square_avg"] if is_rmsprop else st["exp_avg_sq"]
+            entries.append((item, p, g, m_t, v_t, step_tensor, step_val))
         if check_finite:
             if is_rmsprop:
                 state_tensors.append(st["square_avg"])
@@ -1258,12 +1540,12 @@ def run_fused_fourier_steps(optimizer, fused_steps, *, is_rmsprop: bool) -> None
                 state_tensors.append(st["exp_avg_sq"])
 
     if len(entries) == 1:
-        item, p, g, st, step_tensor, step_val = entries[0]
+        item, p, g, m_t, v_t, step_tensor, step_val = entries[0]
         if is_rmsprop:
             _fourier_cuda_executor.fused_cst_rmsprop_step(
                 p,
                 g,
-                st["square_avg"],
+                v_t,
                 step_tensor,
                 step_val=step_val,
                 lr=item.lr,
@@ -1279,8 +1561,8 @@ def run_fused_fourier_steps(optimizer, fused_steps, *, is_rmsprop: bool) -> None
             _fourier_cuda_executor.fused_cst_adam_step(
                 p,
                 g,
-                st["exp_avg"],
-                st["exp_avg_sq"],
+                m_t,
+                v_t,
                 step_tensor,
                 step_val=step_val,
                 lr=item.lr,
@@ -1297,14 +1579,16 @@ def run_fused_fourier_steps(optimizer, fused_steps, *, is_rmsprop: bool) -> None
                 orthonormal_frame=orthonormal_frame,
             )
     else:
-        p_list = [p for _, p, _, _, _, _ in entries]
-        g_list = [g for _, _, g, _, _, _ in entries]
+        p_list = [p for _, p, _, _, _, _, _ in entries]
+        g_list = [g for _, _, g, _, _, _, _ in entries]
         step_tensors = (
-            [step_tensor for _, _, _, _, step_tensor, _ in entries]
+            [step_tensor for _, _, _, _, _, step_tensor, _ in entries]
             if any_cuda_step
             else None
         )
-        step_vals = _collapse_uniform([step_val for _, _, _, _, _, step_val in entries])
+        step_vals = _collapse_uniform(
+            [step_val for _, _, _, _, _, _, step_val in entries]
+        )
         lrs = _collapse_uniform([item.lr for item, *_ in entries])
         epses = _collapse_uniform([item.eps for item, *_ in entries])
         n_outs = _collapse_uniform([item.widths[0] for item, *_ in entries])
@@ -1314,7 +1598,7 @@ def run_fused_fourier_steps(optimizer, fused_steps, *, is_rmsprop: bool) -> None
         )
 
         if is_rmsprop:
-            v_list = [st["square_avg"] for _, _, _, st, _, _ in entries]
+            v_list = [v_t for _, _, _, _, v_t, _, _ in entries]
             alphas = _collapse_uniform([item.alpha for item, *_ in entries])
             _fourier_cuda_executor.fused_cst_rmsprop_foreach_step(
                 p_list,
@@ -1332,8 +1616,8 @@ def run_fused_fourier_steps(optimizer, fused_steps, *, is_rmsprop: bool) -> None
                 field_ratios_list=field_ratios_arg,
             )
         else:
-            m_list = [st["exp_avg"] for _, _, _, st, _, _ in entries]
-            v_list = [st["exp_avg_sq"] for _, _, _, st, _, _ in entries]
+            m_list = [m_t for _, _, _, m_t, _, _, _ in entries]
+            v_list = [v_t for _, _, _, _, v_t, _, _ in entries]
             beta1s = _collapse_uniform([item.beta1 for item, *_ in entries])
             beta2s = _collapse_uniform([item.beta2 for item, *_ in entries])
             amp_decays = _collapse_uniform(

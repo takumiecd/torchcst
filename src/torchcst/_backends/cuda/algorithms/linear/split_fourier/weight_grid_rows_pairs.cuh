@@ -5,6 +5,8 @@
 #include <c10/cuda/CUDAException.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
+
 #include "arch_traits.cuh"
 #include "half_bin_transform.cuh"
 #include "weight_grid_columns.cuh"
@@ -215,28 +217,12 @@ __global__ void __launch_bounds__(C::Threads)
     }
 }
 
-__device__ __forceinline__ Z load_bwd_freq(
-    const float* cos_row,
-    const float* sin_row,
-    int i_off,
-    int ki,
-    float so,
-    const float* si,
-    int plane) {
-    const float sc = so * si[ki];
-    const float2 cr = detail::load_pair_as_float2<float>(cos_row, i_off + ki);
-    const float2 sr = detail::load_pair_as_float2<float>(sin_row, i_off + ki);
-    if (plane == 0) {
-        return {(cr.x - sr.y) * sc, (sr.x + cr.y) * sc};
-    }
-    // conj(d_minus)
-    return {(cr.x + sr.y) * sc, (cr.y - sr.x) * sc};
-}
-
 // Fused adjoint pair unpacking + deconvolution scaling + pruned horizontal -sign DFT.
-// Only two __syncthreads() per CTA; writes contiguous [8, rows, mi] (bc_offset < 0)
-// or [2, rows, mi] (bc_offset >= 0) directly. When packed_is_quad is true, packed is
-// the contiguous [no/2, ni/2] (b, c) quadrant rather than the full [no, ni] matrix.
+// Loads (cos_row, sin_row) ONCE per pair across all threads and feeds both planes
+// through SMEM, cutting packed/dw_q global read traffic in half while writing
+// contiguous [8, rows, mi] (bc_offset < 0) or interleaved [rows, mi, 2] (bc_offset >= 0).
+// When packed_is_quad is true, packed is the contiguous [no/2, ni/2] (b, c) quadrant
+// rather than the full [no, ni] matrix.
 template <class C>
 __global__ void __launch_bounds__(C::Threads)
     fused_rows_pairs_bwd(
@@ -261,26 +247,32 @@ __global__ void __launch_bounds__(C::Threads)
     const int t = threadIdx.x - plane * C::THalf;
     Z* sm_p = sm + plane * C::PlaneSize;
 
-    if (t < C::K) {
-        const int a = t % C::kB;
-        const int bb = t / C::kB;
-        Z* base = sm_p + a * C::Stride + bb * C::kR;
-        constexpr float h = 0.8660254037844386468f;
-        const int o = packed_is_quad ? ko : (b * (no / 4) + ko);
-        const int i_off = packed_is_quad ? 0 : (c * (ni / 4));
-        const int row_stride = packed_is_quad ? (ni / 2) : ni;
-        const float so = scales[ko];
-        const float* si = scales + no / 4;
-        const float* cos_row = packed + static_cast<int64_t>(2 * o) * row_stride;
-        const float* sin_row = packed + static_cast<int64_t>(2 * o + 1) * row_stride;
-        const Z* wt = w + C::N + C::J;
+    const int o = packed_is_quad ? ko : (b * (no / 4) + ko);
+    const int i_off = packed_is_quad ? 0 : (c * (ni / 4));
+    const int row_stride = packed_is_quad ? (ni / 2) : ni;
+    const float so = scales[ko];
+    const float* si = scales + no / 4;
+    const float* cos_row = packed + static_cast<int64_t>(2 * o) * row_stride;
+    const float* sin_row = packed + static_cast<int64_t>(2 * o + 1) * row_stride;
 
-        Z x[3][C::U];
+    for (int k = threadIdx.x; k < C::Out; k += C::Threads) {
+        const float sc = so * si[k];
+        const float2 cr = detail::load_pair_as_float2<float>(cos_row, i_off + k);
+        const float2 sr = detail::load_pair_as_float2<float>(sin_row, i_off + k);
+        sm[k] = {(cr.x - sr.y) * sc, (sr.x + cr.y) * sc};
+        sm[C::PlaneSize + k] = {(cr.x + sr.y) * sc, (cr.y - sr.x) * sc};
+    }
+    __syncthreads();
+
+    Z x[3][C::U];
+    if (t < C::K) {
+        constexpr float h = 0.8660254037844386468f;
+        const Z* wt = w + C::N + C::J;
 #pragma unroll
         for (int f = 0; f < C::U; ++f) {
             const int k = t + C::K * f;
-            const Z high = load_bwd_freq(cos_row, sin_row, i_off, k, so, si, plane);
-            const Z low = load_bwd_freq(cos_row, sin_row, i_off, k + C::N / 3, so, si, plane);
+            const Z high = sm_p[k];
+            const Z low = sm_p[k + C::N / 3];
             x[0][f] = pruned::add(low, high);
             const Z u = {fmaf(-0.5f, high.x, low.x), fmaf(-0.5f, high.y, low.y)};
             const Z v = pruned::rotate<1>(high);
@@ -291,6 +283,12 @@ __global__ void __launch_bounds__(C::Threads)
         }
 #pragma unroll
         for (int s = 0; s < 3; ++s) pruned::small<C::U, -1>(x[s]);
+    }
+    __syncthreads();
+    if (t < C::K) {
+        const int a = t % C::kB;
+        const int bb = t / C::kB;
+        Z* base = sm_p + a * C::Stride + bb * C::kR;
 #pragma unroll
         for (int s = 0; s < 3; ++s) {
 #pragma unroll
@@ -334,14 +332,9 @@ inline void launch_fwd_with_roots(
     constexpr int bytes = sizeof(Z) * C::TotalSmem;
     static_assert(bytes <= 99 * 1024);
     if constexpr (bytes > 48 * 1024) {
-        cudaFuncAttributes attrs{};
-        C10_CUDA_CHECK(cudaFuncGetAttributes(&attrs, fused_rows_pairs_fwd<C, OutT>));
-        if (attrs.maxDynamicSharedSizeBytes < bytes) {
-            C10_CUDA_CHECK(cudaFuncSetAttribute(
-                fused_rows_pairs_fwd<C, OutT>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                bytes));
-        }
+        static std::atomic<uint64_t> smem_configured{0ULL};
+        C10_CUDA_CHECK(ensure_dynamic_smem_bitmask(
+            smem_configured, fused_rows_pairs_fwd<C, OutT>, bytes, mid.device().index()));
     }
     const auto* w = reinterpret_cast<const Z*>(roots.data_ptr<c10::complex<float>>());
     const dim3 blocks(no / 4, bc_offset >= 0 ? 1 : 4);
@@ -391,14 +384,9 @@ inline void launch_bwd_with_roots(
     constexpr int bytes = sizeof(Z) * C::TotalSmem;
     static_assert(bytes <= 99 * 1024);
     if constexpr (bytes > 48 * 1024) {
-        cudaFuncAttributes attrs{};
-        C10_CUDA_CHECK(cudaFuncGetAttributes(&attrs, fused_rows_pairs_bwd<C>));
-        if (attrs.maxDynamicSharedSizeBytes < bytes) {
-            C10_CUDA_CHECK(cudaFuncSetAttribute(
-                fused_rows_pairs_bwd<C>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                bytes));
-        }
+        static std::atomic<uint64_t> smem_configured{0ULL};
+        C10_CUDA_CHECK(ensure_dynamic_smem_bitmask(
+            smem_configured, fused_rows_pairs_bwd<C>, bytes, packed.device().index()));
     }
     const auto* w = reinterpret_cast<const Z*>(roots.data_ptr<c10::complex<float>>());
     const dim3 blocks(no / 4, bc_offset >= 0 ? 1 : 4);
@@ -450,7 +438,7 @@ inline int required_smem_bytes(int ni) {
 inline bool enabled(int ni) {
     const int bytes = required_smem_bytes(ni);
     if (bytes == 0) return false;
-    return at::cuda::getCurrentDeviceProperties()->sharedMemPerBlockOptin >= bytes;
+    return current_max_optin_smem_bytes() >= bytes;
 }
 
 template <class OutT>

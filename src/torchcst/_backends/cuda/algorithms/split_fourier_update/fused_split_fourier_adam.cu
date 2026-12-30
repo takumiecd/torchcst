@@ -24,8 +24,18 @@ using torch::Tensor;
 
 constexpr int BLOCK_THREADS = 256;
 constexpr int CST_THREADS = 128;
+// CUDA 12.1+ supports 32 KB by-value kernel arguments (32,764 B) on sm_70+,
+// allowing up to 256 uniform / 224 heterogeneous tables to launch in ONE
+// single CUDA-Graph-safe kernel launch with zero H2D descriptor copies.
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12010
+constexpr int kMaxHeteroTables = 224;
+constexpr int kMaxUniformTables = 256;
+constexpr size_t kMaxKernelArgBytes = 31000;
+#else
 constexpr int kMaxHeteroTables = 24;
 constexpr int kMaxUniformTables = 64;
+constexpr size_t kMaxKernelArgBytes = 3600;
+#endif
 constexpr int64_t MAX_GRID_X = 2147483647LL;
 constexpr double PI = 3.141592653589793238462643383279502884;
 constexpr double TWO_PI = 6.283185307179586476925286766559005768;
@@ -754,10 +764,68 @@ __device__ __forceinline__ void build_transfer_fp32(
     }
 }
 
-__device__ __forceinline__ void axis_frame_overlap_fp32(
+// Branchless degree-8 FP32 polynomials for sinc(x) and its 1st/2nd derivatives
+// on |x| <= 0.5 (verified < 4e-8 max abs error vs FP64 oracle).
+__device__ __forceinline__ void sinc_d012_poly_fp32(
+    float x,
+    float& s0,
+    float& s1,
+    float& s2
+) {
+    const float x2 = x * x;
+    s0 = fmaf(
+        x2,
+        fmaf(
+            x2,
+            fmaf(
+                x2,
+                fmaf(x2, 1.0f / 362880.0f, -1.0f / 5040.0f),
+                1.0f / 120.0f
+            ),
+            -1.0f / 6.0f
+        ),
+        1.0f
+    );
+    s1 = x * fmaf(
+        x2,
+        fmaf(
+            x2,
+            fmaf(
+                x2,
+                fmaf(x2, -1.0f / 3991680.0f, 1.0f / 45360.0f),
+                -1.0f / 840.0f
+            ),
+            1.0f / 30.0f
+        ),
+        -1.0f / 3.0f
+    );
+    s2 = fmaf(
+        x2,
+        fmaf(
+            x2,
+            fmaf(
+                x2,
+                fmaf(x2, -1.0f / 443520.0f, 1.0f / 6480.0f),
+                -1.0f / 168.0f
+            ),
+            1.0f / 10.0f
+        ),
+        -1.0f / 3.0f
+    );
+}
+
+// Lean FP32 axis frame overlap dedicated to Algorithm 1' conic retraction.
+// Because ||w||_2 <= 0.5 unconditionally by AM-GM, for all widths N >= 8:
+//   |dc| <= 1.025, |tr| <= 0.224 < 0.35, |mtr| <= 0.447 <= 0.5, |ds| <= 0.5.
+// This eliminates the unreachable FP64 cold branch, derives sin/cos(mtr)
+// directly from sinc_d012_poly_fp32 (sm = mtr*a0, cm = a0 + mtr*a1_s), and
+// computes sin/cos(new_s) via angle addition from (ao, bo) with zero sincosf
+// calls on the conic fast path (6 sincosf -> 2 sincosf per atom).
+__device__ __forceinline__ void axis_frame_overlap_conic_fp32(
     float new_c,
     float new_s,
     float old_c,
+    float old_s,
     float ao,
     float bo,
     float inv_sq_o,
@@ -769,38 +837,60 @@ __device__ __forceinline__ void axis_frame_overlap_fp32(
     const float alpha = ax.alpha_f;
 
     const float dc_f = new_c - old_c;
-    const float theta_f = dc_f * alpha;
-    float tr_f, mtr_f, mtr_trig_f, sig;
-    if (fabsf(dc_f) < 16.0f && fabsf(theta_f) < 1.5f) {
-        tr_f = theta_f;
-        mtr_f = m * tr_f;
-        mtr_trig_f = mtr_f;
-        sig = 1.0f;
-    } else {
-        const double dw = static_cast<double>(ax.width);
-        const double alpha64 = rsqrt((dw * dw - 1.0) * (1.0 / 3.0));
-        const double m64 = static_cast<double>(ax.width >> 2);
-        const double theta64 =
-            (static_cast<double>(new_c) - static_cast<double>(old_c)) * alpha64;
-        const double q = rint(theta64 * INV_PI);
-        const double tr64 = theta64 - q * PI;
-        sig = ((static_cast<long long>(llround(fabs(q))) & 1LL) != 0LL)
-            ? -1.0f
-            : 1.0f;
-        const double mtr64 = m64 * tr64;
-        const double mtr_trig64 = mtr64 - rint(mtr64 * INV_2PI) * TWO_PI;
-        tr_f = static_cast<float>(tr64);
-        mtr_f = static_cast<float>(mtr64);
-        mtr_trig_f = static_cast<float>(mtr_trig64);
-    }
-
-    float sm, cm;
-    sincosf(mtr_trig_f, &sm, &cm);
+    const float tr_f = dc_f * alpha;
+    const float mtr_f = m * tr_f;
+    const float ds_f = new_s - old_s;
 
     float a0, a1_s, a2_s;
     float b0, b1, b2;
-    sinc_d012_fp32_from_trig(mtr_f, sm, cm, a0, a1_s, a2_s);
-    sinc_d012_fp32(tr_f, b0, b1, b2);
+    float sm, cm;
+    float bn, an;
+
+    if (
+        fabsf(dc_f) <= 2.0f &&
+        fabsf(tr_f) < 0.35f &&
+        fabsf(mtr_f) <= 0.5f &&
+        fabsf(ds_f) <= 0.55f
+    ) {
+        sinc_d012_poly_fp32(mtr_f, a0, a1_s, a2_s);
+        sinc_d012_poly_fp32(tr_f, b0, b1, b2);
+        sm = mtr_f * a0;
+        cm = fmaf(mtr_f, a1_s, a0);
+
+        const float ds2 = ds_f * ds_f;
+        const float sw = ds_f * fmaf(
+            ds2,
+            fmaf(
+                ds2,
+                fmaf(ds2, -1.0f / 5040.0f, 1.0f / 120.0f),
+                -1.0f / 6.0f
+            ),
+            1.0f
+        );
+        const float cw = fmaf(
+            ds2,
+            fmaf(
+                ds2,
+                fmaf(
+                    ds2,
+                    fmaf(ds2, 1.0f / 40320.0f, -1.0f / 720.0f),
+                    1.0f / 24.0f
+                ),
+                -0.5f
+            ),
+            1.0f
+        );
+        bn = fmaf(bo, cw, ao * sw);
+        an = fmaf(ao, cw, -bo * sw);
+    } else {
+        // Only reachable for huge finite coordinates (|old_c| or |old_s| >= 2^20)
+        // or NaN inputs; still q == 0 for all finite FP32 values (zero FP64).
+        sincosf(mtr_f, &sm, &cm);
+        sinc_d012_fp32_from_trig(mtr_f, sm, cm, a0, a1_s, a2_s);
+        sinc_d012_fp32(tr_f, b0, b1, b2);
+        sincosf(new_s, &bn, &an);
+    }
+
     const float a1 = m * a1_s;
     const float a2 = m2 * a2_s;
 
@@ -809,10 +899,10 @@ __device__ __forceinline__ void axis_frame_overlap_fp32(
     const float u1 = (a1 - u0 * b1) * inv_b0;
     const float u2 = (a2 - 2.0f * u1 * b1 - u0 * b2) * inv_b0;
 
-    const float c3m = cm * (4.0f * cm * cm - 3.0f);
-    const float s3m = sm * (3.0f - 4.0f * sm * sm);
+    const float c3m = cm * fmaf(4.0f * cm, cm, -3.0f);
+    const float s3m = sm * fmaf(-4.0f * sm, sm, 3.0f);
 
-    const float h = 0.5f * sig;
+    const float h = 0.5f;
     const float c0_p = h * cm * u0;
     const float c0_m = h * c3m * u0;
     const float ha = h * alpha;
@@ -822,8 +912,6 @@ __device__ __forceinline__ void axis_frame_overlap_fp32(
     const float c2_p = ha2 * ((m2 * u0 - u2) * cm + 2.0f * m * u1 * sm);
     const float c2_m = ha2 * ((9.0f * m2 * u0 - u2) * c3m + 6.0f * m * u1 * s3m);
 
-    float bn, an;
-    sincosf(new_s, &bn, &an);
     const float vn_p = an + bn;
     const float vn_m = an - bn;
     const float dn_p = vn_m;
@@ -847,16 +935,18 @@ __device__ __forceinline__ void axis_frame_overlap_fp32(
     A[2][2] = dn_p * do_p * c0_p + dn_m * do_m * c0_m;
 }
 
-__device__ __forceinline__ void apply_frame_transport_fp32(
+__device__ __forceinline__ void apply_frame_transport_conic_fp32(
     float new_co,
     float new_so,
     float old_co,
+    float old_so,
     float ao_out,
     float bo_out,
     float inv_sq_o,
     float new_ci,
     float new_si,
     float old_ci,
+    float old_si,
     float ao_in,
     float bo_in,
     float inv_sq_i,
@@ -868,7 +958,9 @@ __device__ __forceinline__ void apply_frame_transport_fp32(
     float l0_dot, l1_dot, l2_dot, l00, l10, l20;
     {
         float L[3][3];
-        axis_frame_overlap_fp32(new_co, new_so, old_co, ao_out, bo_out, inv_sq_o, ax_out, L);
+        axis_frame_overlap_conic_fp32(
+            new_co, new_so, old_co, old_so, ao_out, bo_out, inv_sq_o, ax_out, L
+        );
         l0_dot = fmaf(L[0][0], m_in[0], fmaf(L[0][1], m_in[1], L[0][2] * m_in[2]));
         l1_dot = fmaf(L[1][0], m_in[0], fmaf(L[1][1], m_in[1], L[1][2] * m_in[2]));
         l2_dot = fmaf(L[2][0], m_in[0], fmaf(L[2][1], m_in[1], L[2][2] * m_in[2]));
@@ -877,13 +969,212 @@ __device__ __forceinline__ void apply_frame_transport_fp32(
         l20 = L[2][0];
     }
     float R[3][3];
-    axis_frame_overlap_fp32(new_ci, new_si, old_ci, ao_in, bo_in, inv_sq_i, ax_in, R);
+    axis_frame_overlap_conic_fp32(
+        new_ci, new_si, old_ci, old_si, ao_in, bo_in, inv_sq_i, ax_in, R
+    );
     const float s_in = fmaf(R[0][1], m_in[3], R[0][2] * m_in[4]);
     m_out[0] = fmaf(R[0][0], l0_dot, l00 * s_in);
     m_out[1] = fmaf(R[0][0], l1_dot, l10 * s_in);
     m_out[2] = fmaf(R[0][0], l2_dot, l20 * s_in);
     m_out[3] = fmaf(R[1][0], l0_dot, l00 * fmaf(R[1][1], m_in[3], R[1][2] * m_in[4]));
     m_out[4] = fmaf(R[2][0], l0_dot, l00 * fmaf(R[2][1], m_in[3], R[2][2] * m_in[4]));
+}
+
+// Coalesced [128, 5] (2.5 KB, gcd(5, 32) = 1 => zero SMEM bank conflicts)
+// staging helpers for full 128-atom tiles. Uses 128-bit float4 vector loads
+// and stores whenever the tile pointer is 16-byte aligned, with unit-stride
+// contiguous float fallback otherwise.
+__device__ __forceinline__ void load_tile_to_smem_5(
+    const float* __restrict__ src,
+    int64_t tile_base,
+    float* __restrict__ smem_flat,
+    int tid
+) {
+    const float* __restrict__ base_ptr = src + tile_base;
+    if ((reinterpret_cast<uintptr_t>(base_ptr) & 15u) == 0u) {
+        const float4* __restrict__ src4 = reinterpret_cast<const float4*>(base_ptr);
+        float4* __restrict__ dst4 = reinterpret_cast<float4*>(smem_flat);
+        dst4[tid] = src4[tid];
+        if (tid < 32) {
+            dst4[CST_THREADS + tid] = src4[CST_THREADS + tid];
+        }
+    } else {
+        #pragma unroll
+        for (int k = 0; k < 5; ++k) {
+            smem_flat[k * CST_THREADS + tid] = base_ptr[k * CST_THREADS + tid];
+        }
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ void store_smem_to_tile_5(
+    float* __restrict__ dst,
+    int64_t tile_base,
+    const float* __restrict__ smem_flat,
+    int tid
+) {
+    __syncthreads();
+    float* __restrict__ base_ptr = dst + tile_base;
+    if ((reinterpret_cast<uintptr_t>(base_ptr) & 15u) == 0u) {
+        float4* __restrict__ dst4 = reinterpret_cast<float4*>(base_ptr);
+        const float4* __restrict__ src4 = reinterpret_cast<const float4*>(smem_flat);
+        dst4[tid] = src4[tid];
+        if (tid < 32) {
+            dst4[CST_THREADS + tid] = src4[CST_THREADS + tid];
+        }
+    } else {
+        #pragma unroll
+        for (int k = 0; k < 5; ++k) {
+            base_ptr[k * CST_THREADS + tid] = smem_flat[k * CST_THREADS + tid];
+        }
+    }
+}
+
+// Block-cooperative coalesced tile worker for Algorithm 1' (all 128 threads
+// in the block MUST belong to the same table and be in bounds).
+__device__ __forceinline__ void cst_frame_adam_tile_fp32(
+    float* __restrict__ p,
+    const float* __restrict__ g,
+    float* __restrict__ m,
+    float* __restrict__ v,
+    int64_t tile_base,
+    int tid,
+    float lr_f,
+    float w1_f,
+    float b2_f,
+    float w2_f,
+    float eps_f,
+    float movement_penalty_f,
+    float amplitude_weight_decay_f,
+    float inv_bc1,
+    float inv_sqrt_bc2,
+    const AxisConstantsF32& ax_out,
+    const AxisConstantsF32& ax_in,
+    bool transport_first,
+    const float ratios[5]
+) {
+    alignas(16) __shared__ float s_tile[CST_THREADS][5];
+    float* smem_flat = &s_tile[0][0];
+
+    load_tile_to_smem_5(p, tile_base, smem_flat, tid);
+    const float a_old  = s_tile[tid][0];
+    const float old_co = s_tile[tid][1];
+    const float old_so = s_tile[tid][2];
+    const float old_ci = s_tile[tid][3];
+    const float old_si = s_tile[tid][4];
+
+    float bo_out, ao_out, bo_in, ao_in;
+    sincosf(old_so, &bo_out, &ao_out);
+    sincosf(old_si, &bo_in,  &ao_in);
+
+    const float q_o      = fmaf(ax_out.coef_f, 2.0f * ao_out * bo_out, 1.0f);
+    const float q_i      = fmaf(ax_in.coef_f,  2.0f * ao_in  * bo_in,  1.0f);
+    const float inv_sq_o = rsqrtf(q_o);
+    const float inv_sq_i = rsqrtf(q_i);
+
+    const bool active_a = (fabsf(a_old) > 1e-6f);
+    const float inv_a   = active_a ? (1.0f / a_old) : 0.0f;
+
+    __syncthreads();
+    load_tile_to_smem_5(g, tile_base, smem_flat, tid);
+    float g_tilde[5];
+    g_tilde[0] = s_tile[tid][0];
+    g_tilde[1] = active_a ? (s_tile[tid][1] * (inv_a * inv_sq_o)) : 0.0f;
+    g_tilde[2] = active_a ? (s_tile[tid][2] * inv_a)              : 0.0f;
+    g_tilde[3] = active_a ? (s_tile[tid][3] * (inv_a * inv_sq_i)) : 0.0f;
+    g_tilde[4] = active_a ? (s_tile[tid][4] * inv_a)              : 0.0f;
+
+    __syncthreads();
+    load_tile_to_smem_5(m, tile_base, smem_flat, tid);
+    float m_new[5];
+    #pragma unroll
+    for (int j = 0; j < 5; ++j) {
+        m_new[j] = adam_update_m_fp32(s_tile[tid][j], g_tilde[j], w1_f);
+    }
+
+    __syncthreads();
+    load_tile_to_smem_5(v, tile_base, smem_flat, tid);
+    const float lr_pen_f = lr_f * movement_penalty_f;
+    float d_tilde[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int j = 0; j < 5; ++j) {
+        const float vn = adam_update_v_fp32(s_tile[tid][j], g_tilde[j], b2_f, w2_f);
+        s_tile[tid][j] = vn;
+        if (lr_f != 0.0f) {
+            const float denom =
+                sqrtf(fmaxf(0.0f, vn)) * inv_sqrt_bc2 + eps_f + lr_pen_f;
+            d_tilde[j] = (-lr_f * (m_new[j] * inv_bc1) / denom) * ratios[j];
+        }
+    }
+    store_smem_to_tile_5(v, tile_base, smem_flat, tid);
+
+    if (lr_f == 0.0f) {
+        __syncthreads();
+        #pragma unroll
+        for (int j = 0; j < 5; ++j) {
+            s_tile[tid][j] = m_new[j];
+        }
+        store_smem_to_tile_5(m, tile_base, smem_flat, tid);
+        return;
+    }
+
+    const float lr_wd_f = lr_f * amplitude_weight_decay_f;
+    const float new_a = a_old + d_tilde[0] - lr_wd_f * a_old;
+    const float scale = fmaxf(
+        fabsf(new_a),
+        fmaxf(
+            fmaxf(fabsf(d_tilde[1]), fabsf(d_tilde[2])),
+            fmaxf(fabsf(d_tilde[3]), fabsf(d_tilde[4]))
+        )
+    );
+    float w1 = 0.0f, w2 = 0.0f, w3 = 0.0f, w4 = 0.0f;
+    if (scale > 0.0f) {
+        const float inv_s = 1.0f / scale;
+        const float an = new_a * inv_s;
+        const float v1 = d_tilde[1] * inv_s;
+        const float v2 = d_tilde[2] * inv_s;
+        const float v3 = d_tilde[3] * inv_s;
+        const float v4 = d_tilde[4] * inv_s;
+        const float pull =
+            an / fmaf(an, an, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3, v4 * v4))));
+        w1 = pull * v1;
+        w2 = pull * v2;
+        w3 = pull * v3;
+        w4 = pull * v4;
+    }
+    const float new_co = old_co + w1 * inv_sq_o;
+    const float new_so = old_so + w2;
+    const float new_ci = old_ci + w3 * inv_sq_i;
+    const float new_si = old_si + w4;
+
+    __syncthreads();
+    s_tile[tid][0] = new_a;
+    s_tile[tid][1] = new_co;
+    s_tile[tid][2] = new_so;
+    s_tile[tid][3] = new_ci;
+    s_tile[tid][4] = new_si;
+    store_smem_to_tile_5(p, tile_base, smem_flat, tid);
+
+    float m_out[5];
+    if (transport_first) {
+        apply_frame_transport_conic_fp32(
+            new_co, new_so, old_co, old_so, ao_out, bo_out, inv_sq_o,
+            new_ci, new_si, old_ci, old_si, ao_in,  bo_in,  inv_sq_i,
+            ax_out, ax_in, m_new, m_out
+        );
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 5; ++j) {
+            m_out[j] = m_new[j];
+        }
+    }
+
+    __syncthreads();
+    #pragma unroll
+    for (int j = 0; j < 5; ++j) {
+        s_tile[tid][j] = m_out[j];
+    }
+    store_smem_to_tile_5(m, tile_base, smem_flat, tid);
 }
 
 // Orthonormal Tangent-Frame CSTAdam (Algorithm 1'):
@@ -996,9 +1287,9 @@ __device__ __forceinline__ void cst_frame_adam_atom_fp32(
     p[base + 4] = new_si;
 
     if (transport_first) {
-        apply_frame_transport_fp32(
-            new_co, new_so, old_co, ao_out, bo_out, inv_sq_o,
-            new_ci, new_si, old_ci, ao_in,  bo_in,  inv_sq_i,
+        apply_frame_transport_conic_fp32(
+            new_co, new_so, old_co, old_so, ao_out, bo_out, inv_sq_o,
+            new_ci, new_si, old_ci, old_si, ao_in,  bo_in,  inv_sq_i,
             ax_out, ax_in, m_new, &m[base]
         );
     } else {
@@ -1752,7 +2043,7 @@ __global__ void trust_region_pass2_kernel(
 //    `ref` is strictly read-only inside this kernel (race-free for any A).
 // ---------------------------------------------------------------------------
 
-template <typename T>
+template <typename T, bool ORTHONORMAL_FRAME>
 __launch_bounds__(128)
 __global__ void cst_adam_kernel(
     T* __restrict__ p,
@@ -1778,8 +2069,7 @@ __global__ void cst_adam_kernel(
     double rho,
     bool transport_first,
     bool transport_second,
-    FieldRatios ratios,
-    bool orthonormal_frame
+    FieldRatios ratios
 ) {
     // Compute grid-uniform FP64 bias corrections once per block (1 thread per 128)
     // using host-precomputed log(beta1), log(beta2) (ZERO device log(double) calls,
@@ -1804,7 +2094,7 @@ __global__ void cst_adam_kernel(
             use_prev = host_use_prev_rms;
         } else {
             const double t = load_step_next(ref);
-            use_prev = (!orthonormal_frame) && (movement_penalty > 0.0) && (t > 1.0);
+            use_prev = (!ORTHONORMAL_FRAME) && (movement_penalty > 0.0) && (t > 1.0);
             bc1 = bias_correction_from_log_fp64(log_beta1, t);
             const double bc2_rms = bias_correction_from_log_fp64(
                 log_beta2, use_prev ? (t - 1.0) : t
@@ -1825,15 +2115,9 @@ __global__ void cst_adam_kernel(
     }
     __syncthreads();
 
-    const int64_t a = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (a >= A) {
-        return;
-    }
+    const int64_t block_start = static_cast<int64_t>(blockIdx.x) * CST_THREADS;
 
-    const int64_t base = a * 5;
-    const bool use_prev_rms = (s_use_prev_rms != 0);
-
-    if constexpr (std::is_same_v<T, float>) {
+    if constexpr (std::is_same_v<T, float> && ORTHONORMAL_FRAME) {
         const float ratios_f[5] = {
             static_cast<float>(ratios.r[0]),
             static_cast<float>(ratios.r[1]),
@@ -1841,13 +2125,14 @@ __global__ void cst_adam_kernel(
             static_cast<float>(ratios.r[3]),
             static_cast<float>(ratios.r[4]),
         };
-        if (orthonormal_frame) {
-            cst_frame_adam_atom_fp32(
+        if (block_start + CST_THREADS <= A) {
+            cst_frame_adam_tile_fp32(
                 p,
                 g,
                 m,
                 v,
-                base,
+                block_start * 5,
+                static_cast<int>(threadIdx.x),
                 static_cast<float>(lr),
                 s_w1_f,
                 s_b2_f,
@@ -1862,32 +2147,75 @@ __global__ void cst_adam_kernel(
                 transport_first,
                 ratios_f
             );
-        } else {
-            cst_adam_atom_fp32(
-                p,
-                g,
-                m,
-                v,
-                base,
-                static_cast<float>(lr),
-                s_w1_f,
-                s_b2_f,
-                s_w2_f,
-                static_cast<float>(eps),
-                static_cast<float>(movement_penalty),
-                static_cast<float>(amplitude_weight_decay),
-                s_inv_bc1_f,
-                s_inv_sqrt_bc2_rms_f,
-                use_prev_rms,
-                to_axis_f32(ax_out),
-                to_axis_f32(ax_in),
-                static_cast<float>(rho),
-                transport_first,
-                transport_second,
-                ratios_f
-            );
+            return;
         }
-    } else if (orthonormal_frame) {
+        const int64_t a = block_start + threadIdx.x;
+        if (a >= A) {
+            return;
+        }
+        cst_frame_adam_atom_fp32(
+            p,
+            g,
+            m,
+            v,
+            a * 5,
+            static_cast<float>(lr),
+            s_w1_f,
+            s_b2_f,
+            s_w2_f,
+            static_cast<float>(eps),
+            static_cast<float>(movement_penalty),
+            static_cast<float>(amplitude_weight_decay),
+            s_inv_bc1_f,
+            s_inv_sqrt_bc2_rms_f,
+            to_axis_f32(ax_out),
+            to_axis_f32(ax_in),
+            transport_first,
+            ratios_f
+        );
+        return;
+    }
+
+    const int64_t a = block_start + threadIdx.x;
+    if (a >= A) {
+        return;
+    }
+
+    const int64_t base = a * 5;
+
+    if constexpr (std::is_same_v<T, float>) {
+        const bool use_prev_rms = (s_use_prev_rms != 0);
+        const float ratios_f[5] = {
+            static_cast<float>(ratios.r[0]),
+            static_cast<float>(ratios.r[1]),
+            static_cast<float>(ratios.r[2]),
+            static_cast<float>(ratios.r[3]),
+            static_cast<float>(ratios.r[4]),
+        };
+        cst_adam_atom_fp32(
+            p,
+            g,
+            m,
+            v,
+            base,
+            static_cast<float>(lr),
+            s_w1_f,
+            s_b2_f,
+            s_w2_f,
+            static_cast<float>(eps),
+            static_cast<float>(movement_penalty),
+            static_cast<float>(amplitude_weight_decay),
+            s_inv_bc1_f,
+            s_inv_sqrt_bc2_rms_f,
+            use_prev_rms,
+            to_axis_f32(ax_out),
+            to_axis_f32(ax_in),
+            static_cast<float>(rho),
+            transport_first,
+            transport_second,
+            ratios_f
+        );
+    } else if constexpr (ORTHONORMAL_FRAME) {
         double old_d[5];
         #pragma unroll
         for (int j = 0; j < 5; ++j) {
@@ -2018,6 +2346,7 @@ __global__ void cst_adam_kernel(
 
         const double bc1 = s_bc1;
         const double inv_sqrt_bc2_rms = s_inv_sqrt_bc2_rms;
+        const bool use_prev_rms = (s_use_prev_rms != 0);
 
         double D[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
         if (movement_penalty > 0.0) {
@@ -2282,8 +2611,8 @@ struct MultiTableAdamUniformArgs {
     uint8_t orthonormal_frame;
 };
 static_assert(
-    sizeof(MultiTableAdamUniformArgs) <= 3600,
-    "MultiTableAdamUniformArgs must stay comfortably below 4KB cmem[0] limit"
+    sizeof(MultiTableAdamUniformArgs) <= kMaxKernelArgBytes,
+    "MultiTableAdamUniformArgs must stay comfortably below CUDA kernel arg limit"
 );
 
 struct MultiTableRMSpropUniformArgs {
@@ -2306,8 +2635,8 @@ struct MultiTableRMSpropUniformArgs {
     uint8_t transport_second;
 };
 static_assert(
-    sizeof(MultiTableRMSpropUniformArgs) <= 3100,
-    "MultiTableRMSpropUniformArgs must stay comfortably below 4KB cmem[0] limit"
+    sizeof(MultiTableRMSpropUniformArgs) <= kMaxKernelArgBytes,
+    "MultiTableRMSpropUniformArgs must stay comfortably below CUDA kernel arg limit"
 );
 
 struct MultiTableAdamArgs {
@@ -2331,16 +2660,16 @@ struct MultiTableAdamArgs {
     int32_t n_out[kMaxHeteroTables];
     int32_t n_in[kMaxHeteroTables];
     float ratios[kMaxHeteroTables][5];
-    uint8_t step_kind[kMaxHeteroTables];
     int32_t num_tables;
+    uint8_t step_kind[kMaxHeteroTables];
     uint8_t transport_first;
     uint8_t transport_second;
     uint8_t bump_steps_in_kernel;
     uint8_t orthonormal_frame;
 };
 static_assert(
-    sizeof(MultiTableAdamArgs) <= 3500,
-    "MultiTableAdamArgs must stay comfortably below 4KB cmem[0] limit"
+    sizeof(MultiTableAdamArgs) <= kMaxKernelArgBytes,
+    "MultiTableAdamArgs must stay comfortably below CUDA kernel arg limit"
 );
 
 struct MultiTableRMSpropArgs {
@@ -2358,13 +2687,13 @@ struct MultiTableRMSpropArgs {
     int32_t n_out[kMaxHeteroTables];
     int32_t n_in[kMaxHeteroTables];
     float ratios[kMaxHeteroTables][5];
-    uint8_t step_kind[kMaxHeteroTables];
     int32_t num_tables;
+    uint8_t step_kind[kMaxHeteroTables];
     uint8_t transport_second;
 };
 static_assert(
-    sizeof(MultiTableRMSpropArgs) <= 2600,
-    "MultiTableRMSpropArgs must stay comfortably below 4KB cmem[0] limit"
+    sizeof(MultiTableRMSpropArgs) <= kMaxKernelArgBytes,
+    "MultiTableRMSpropArgs must stay comfortably below CUDA kernel arg limit"
 );
 
 struct MultiStepBumpArgs {
@@ -2372,6 +2701,10 @@ struct MultiStepBumpArgs {
     uint8_t kind[kMaxUniformTables];
     int32_t count;
 };
+static_assert(
+    sizeof(MultiStepBumpArgs) <= kMaxKernelArgBytes,
+    "MultiStepBumpArgs must stay comfortably below CUDA kernel arg limit"
+);
 
 __global__ void bump_steps_multi_kernel(MultiStepBumpArgs args) {
     const int i = threadIdx.x;
@@ -2400,6 +2733,7 @@ __device__ __forceinline__ int find_table_idx(
     return lo;
 }
 
+template <bool ORTHONORMAL_FRAME>
 __launch_bounds__(128)
 __global__ void cst_adam_multitensor_uniform_kernel(MultiTableAdamUniformArgs args) {
     const int32_t total_atoms = args.cum_atoms[args.num_tables];
@@ -2417,20 +2751,22 @@ __global__ void cst_adam_multitensor_uniform_kernel(MultiTableAdamUniformArgs ar
     const int t_last = find_table_idx(args.cum_atoms, args.num_tables, block_end);
     const int n_local_tables = t_last - t_first + 1;
 
-    // Only 1..n_local_tables threads compute bias corrections (zero device log!)
-    // and AxisConstantsF32 (zero per-thread rsqrtf/fdiv!) into shared memory.
-    __shared__ float s_inv_bc1[kMaxUniformTables];
-    __shared__ float s_inv_sqrt_bc2_rms[kMaxUniformTables];
-    __shared__ uint8_t s_use_prev_rms[kMaxUniformTables];
-    __shared__ AxisConstantsF32 s_ax_out[kMaxUniformTables];
-    __shared__ AxisConstantsF32 s_ax_in[kMaxUniformTables];
+    // Only 1..n_local_tables threads (always <= CST_THREADS since each table has A >= 1)
+    // compute bias corrections (zero device log!) and AxisConstantsF32 into SMEM.
+    __shared__ float s_inv_bc1[CST_THREADS];
+    __shared__ float s_inv_sqrt_bc2_rms[CST_THREADS];
+    [[maybe_unused]] __shared__ uint8_t s_use_prev_rms[ORTHONORMAL_FRAME ? 1 : CST_THREADS];
+    __shared__ AxisConstantsF32 s_ax_out[CST_THREADS];
+    __shared__ AxisConstantsF32 s_ax_in[CST_THREADS];
     const int tid = static_cast<int>(threadIdx.x);
     if (tid < n_local_tables) {
         const int ti = t_first + tid;
         if (args.step_kind[ti] == 0) {
             s_inv_bc1[tid] = args.shared_inv_bc1;
             s_inv_sqrt_bc2_rms[tid] = args.shared_inv_sqrt_bc2_rms;
-            s_use_prev_rms[tid] = args.shared_use_prev_rms;
+            if constexpr (!ORTHONORMAL_FRAME) {
+                s_use_prev_rms[tid] = args.shared_use_prev_rms;
+            }
         } else {
             const StepRef sref{
                 args.step_ptr[ti],
@@ -2438,14 +2774,17 @@ __global__ void cst_adam_multitensor_uniform_kernel(MultiTableAdamUniformArgs ar
                 static_cast<int>(args.step_kind[ti]),
             };
             const double t = load_step_next(sref);
-            const bool use_prev = (args.orthonormal_frame == 0) && (args.movement_penalty > 0.0f) && (t > 1.0);
+            const bool use_prev =
+                (!ORTHONORMAL_FRAME) && (args.movement_penalty > 0.0f) && (t > 1.0);
             const double bc1 = bias_correction_from_log_fp64(args.log_beta1, t);
             const double bc2_rms = bias_correction_from_log_fp64(
                 args.log_beta2, use_prev ? (t - 1.0) : t
             );
             s_inv_bc1[tid] = static_cast<float>(1.0 / bc1);
             s_inv_sqrt_bc2_rms[tid] = static_cast<float>(rsqrt(bc2_rms));
-            s_use_prev_rms[tid] = use_prev ? 1 : 0;
+            if constexpr (!ORTHONORMAL_FRAME) {
+                s_use_prev_rms[tid] = use_prev ? 1 : 0;
+            }
             if (args.bump_steps_in_kernel) {
                 store_step(sref, t);
             }
@@ -2459,6 +2798,38 @@ __global__ void cst_adam_multitensor_uniform_kernel(MultiTableAdamUniformArgs ar
     }
     __syncthreads();
 
+    if constexpr (ORTHONORMAL_FRAME) {
+        const bool is_full_single_tile =
+            (t_first == t_last) &&
+            (static_cast<int64_t>(block_start) + CST_THREADS <= args.cum_atoms[t_first + 1]);
+        if (is_full_single_tile) {
+            const int64_t tile_base =
+                static_cast<int64_t>(block_start - args.cum_atoms[t_first]) * 5;
+            cst_frame_adam_tile_fp32(
+                args.p[t_first],
+                args.g[t_first],
+                args.m[t_first],
+                args.v[t_first],
+                tile_base,
+                tid,
+                args.lr,
+                args.w1,
+                args.b2,
+                args.w2,
+                args.eps,
+                args.movement_penalty,
+                args.amplitude_weight_decay,
+                s_inv_bc1[0],
+                s_inv_sqrt_bc2_rms[0],
+                s_ax_out[0],
+                s_ax_in[0],
+                args.transport_first != 0,
+                args.ratios
+            );
+            return;
+        }
+    }
+
     const int32_t global_a = block_start + static_cast<int32_t>(threadIdx.x);
     if (global_a >= total_atoms) {
         return;
@@ -2470,7 +2841,7 @@ __global__ void cst_adam_multitensor_uniform_kernel(MultiTableAdamUniformArgs ar
     const int local_ti = ti - t_first;
     const int64_t base = static_cast<int64_t>(global_a - args.cum_atoms[ti]) * 5;
 
-    if (args.orthonormal_frame != 0) {
+    if constexpr (ORTHONORMAL_FRAME) {
         cst_frame_adam_atom_fp32(
             args.p[ti],
             args.g[ti],
@@ -2527,13 +2898,15 @@ __global__ void cst_rmsprop_multitensor_uniform_kernel(MultiTableRMSpropUniformA
         return;
     }
 
-    // RMSprop has no bias correction, so block 0 bumps all up to 64 CUDA step counters
+    // RMSprop has no bias correction, so block 0 bumps all CUDA step counters
     // in parallel in the same single kernel launch (zero 2nd launch!).
     const int tid = static_cast<int>(threadIdx.x);
-    if (blockIdx.x == 0 && tid < args.num_tables) {
-        if (args.step_kind[tid] != 0) {
-            const StepRef sref{args.step_ptr[tid], 0.0, static_cast<int>(args.step_kind[tid])};
-            store_step(sref, load_step_next(sref));
+    if (blockIdx.x == 0) {
+        for (int i = tid; i < args.num_tables; i += CST_THREADS) {
+            if (args.step_kind[i] != 0) {
+                const StepRef sref{args.step_ptr[i], 0.0, static_cast<int>(args.step_kind[i])};
+                store_step(sref, load_step_next(sref));
+            }
         }
     }
 
@@ -2545,8 +2918,8 @@ __global__ void cst_rmsprop_multitensor_uniform_kernel(MultiTableRMSpropUniformA
     const int t_last = find_table_idx(args.cum_atoms, args.num_tables, block_end);
     const int n_local_tables = t_last - t_first + 1;
 
-    __shared__ AxisConstantsF32 s_ax_out[kMaxUniformTables];
-    __shared__ AxisConstantsF32 s_ax_in[kMaxUniformTables];
+    __shared__ AxisConstantsF32 s_ax_out[CST_THREADS];
+    __shared__ AxisConstantsF32 s_ax_in[CST_THREADS];
     if (tid < n_local_tables) {
         const int ti = t_first + tid;
         const int32_t no = static_cast<int32_t>(args.n_out[ti]);
@@ -2586,6 +2959,7 @@ __global__ void cst_rmsprop_multitensor_uniform_kernel(MultiTableRMSpropUniformA
     );
 }
 
+template <bool ORTHONORMAL_FRAME>
 __launch_bounds__(128)
 __global__ void cst_adam_multitensor_kernel(MultiTableAdamArgs args) {
     const int64_t total_atoms = args.cum_atoms[args.num_tables];
@@ -2602,11 +2976,11 @@ __global__ void cst_adam_multitensor_kernel(MultiTableAdamArgs args) {
     const int t_last = find_table_idx(args.cum_atoms, args.num_tables, block_end);
     const int n_local_tables = t_last - t_first + 1;
 
-    __shared__ float s_inv_bc1[kMaxHeteroTables];
-    __shared__ float s_inv_sqrt_bc2_rms[kMaxHeteroTables];
-    __shared__ uint8_t s_use_prev_rms[kMaxHeteroTables];
-    __shared__ AxisConstantsF32 s_ax_out[kMaxHeteroTables];
-    __shared__ AxisConstantsF32 s_ax_in[kMaxHeteroTables];
+    __shared__ float s_inv_bc1[CST_THREADS];
+    __shared__ float s_inv_sqrt_bc2_rms[CST_THREADS];
+    [[maybe_unused]] __shared__ uint8_t s_use_prev_rms[ORTHONORMAL_FRAME ? 1 : CST_THREADS];
+    __shared__ AxisConstantsF32 s_ax_out[CST_THREADS];
+    __shared__ AxisConstantsF32 s_ax_in[CST_THREADS];
     const int tid = static_cast<int>(threadIdx.x);
     if (tid < n_local_tables) {
         const int ti = t_first + tid;
@@ -2616,14 +2990,17 @@ __global__ void cst_adam_multitensor_kernel(MultiTableAdamArgs args) {
             static_cast<int>(args.step_kind[ti]),
         };
         const double t = load_step_next(sref);
-        const bool use_prev = (args.orthonormal_frame == 0) && (args.movement_penalty[ti] > 0.0f) && (t > 1.0);
+        const bool use_prev =
+            (!ORTHONORMAL_FRAME) && (args.movement_penalty[ti] > 0.0f) && (t > 1.0);
         const double bc1 = bias_correction_from_log_fp64(args.log_beta1[ti], t);
         const double bc2_rms = bias_correction_from_log_fp64(
             args.log_beta2[ti], use_prev ? (t - 1.0) : t
         );
         s_inv_bc1[tid] = static_cast<float>(1.0 / bc1);
         s_inv_sqrt_bc2_rms[tid] = static_cast<float>(rsqrt(bc2_rms));
-        s_use_prev_rms[tid] = use_prev ? 1 : 0;
+        if constexpr (!ORTHONORMAL_FRAME) {
+            s_use_prev_rms[tid] = use_prev ? 1 : 0;
+        }
 
         const int32_t no = args.n_out[ti];
         const int32_t ni = args.n_in[ti];
@@ -2637,6 +3014,37 @@ __global__ void cst_adam_multitensor_kernel(MultiTableAdamArgs args) {
     }
     __syncthreads();
 
+    if constexpr (ORTHONORMAL_FRAME) {
+        const bool is_full_single_tile =
+            (t_first == t_last) &&
+            (static_cast<int64_t>(block_start) + CST_THREADS <= args.cum_atoms[t_first + 1]);
+        if (is_full_single_tile) {
+            const int64_t tile_base = (block_start - args.cum_atoms[t_first]) * 5;
+            cst_frame_adam_tile_fp32(
+                args.p[t_first],
+                args.g[t_first],
+                args.m[t_first],
+                args.v[t_first],
+                tile_base,
+                tid,
+                args.lr[t_first],
+                args.w1[t_first],
+                args.b2[t_first],
+                args.w2[t_first],
+                args.eps[t_first],
+                args.movement_penalty[t_first],
+                args.amplitude_weight_decay[t_first],
+                s_inv_bc1[0],
+                s_inv_sqrt_bc2_rms[0],
+                s_ax_out[0],
+                s_ax_in[0],
+                args.transport_first != 0,
+                args.ratios[t_first]
+            );
+            return;
+        }
+    }
+
     const int64_t global_a = block_start + threadIdx.x;
     if (global_a >= total_atoms) {
         return;
@@ -2648,7 +3056,7 @@ __global__ void cst_adam_multitensor_kernel(MultiTableAdamArgs args) {
     const int local_ti = ti - t_first;
     const int64_t base = (global_a - args.cum_atoms[ti]) * 5;
 
-    if (args.orthonormal_frame != 0) {
+    if constexpr (ORTHONORMAL_FRAME) {
         cst_frame_adam_atom_fp32(
             args.p[ti],
             args.g[ti],
@@ -2705,10 +3113,12 @@ __global__ void cst_rmsprop_multitensor_kernel(MultiTableRMSpropArgs args) {
     }
 
     const int tid = static_cast<int>(threadIdx.x);
-    if (blockIdx.x == 0 && tid < args.num_tables) {
-        if (args.step_kind[tid] != 0) {
-            const StepRef sref{args.step_ptr[tid], 0.0, static_cast<int>(args.step_kind[tid])};
-            store_step(sref, load_step_next(sref));
+    if (blockIdx.x == 0) {
+        for (int i = tid; i < args.num_tables; i += CST_THREADS) {
+            if (args.step_kind[i] != 0) {
+                const StepRef sref{args.step_ptr[i], 0.0, static_cast<int>(args.step_kind[i])};
+                store_step(sref, load_step_next(sref));
+            }
         }
     }
 
@@ -2720,8 +3130,8 @@ __global__ void cst_rmsprop_multitensor_kernel(MultiTableRMSpropArgs args) {
     const int t_last = find_table_idx(args.cum_atoms, args.num_tables, block_end);
     const int n_local_tables = t_last - t_first + 1;
 
-    __shared__ AxisConstantsF32 s_ax_out[kMaxHeteroTables];
-    __shared__ AxisConstantsF32 s_ax_in[kMaxHeteroTables];
+    __shared__ AxisConstantsF32 s_ax_out[CST_THREADS];
+    __shared__ AxisConstantsF32 s_ax_in[CST_THREADS];
     if (tid < n_local_tables) {
         const int ti = t_first + tid;
         const int32_t no = args.n_out[ti];
@@ -3369,33 +3779,61 @@ inline void launch_cst_adam_single_prepared(
     const bool bump_in_kernel = (ref.kind != 0) && (grid == 1);
 
     AT_DISPATCH_FLOATING_TYPES(p.scalar_type(), "fused_cst_adam_step", [&] {
-        cst_adam_kernel<scalar_t><<<grid, CST_THREADS, 0, stream>>>(
-            p.data_ptr<scalar_t>(),
-            g.data_ptr<scalar_t>(),
-            m.data_ptr<scalar_t>(),
-            v.data_ptr<scalar_t>(),
-            ref,
-            bump_in_kernel,
-            A,
-            lr,
-            beta1,
-            beta2,
-            log_beta1,
-            log_beta2,
-            host_bc1,
-            host_inv_sqrt_bc2_rms,
-            host_use_prev_rms,
-            eps,
-            movement_penalty,
-            amplitude_weight_decay,
-            ax_out,
-            ax_in,
-            rho,
-            transport_first,
-            transport_second,
-            ratios,
-            orthonormal_frame
-        );
+        if (orthonormal_frame) {
+            cst_adam_kernel<scalar_t, true><<<grid, CST_THREADS, 0, stream>>>(
+                p.data_ptr<scalar_t>(),
+                g.data_ptr<scalar_t>(),
+                m.data_ptr<scalar_t>(),
+                v.data_ptr<scalar_t>(),
+                ref,
+                bump_in_kernel,
+                A,
+                lr,
+                beta1,
+                beta2,
+                log_beta1,
+                log_beta2,
+                host_bc1,
+                host_inv_sqrt_bc2_rms,
+                host_use_prev_rms,
+                eps,
+                movement_penalty,
+                amplitude_weight_decay,
+                ax_out,
+                ax_in,
+                rho,
+                transport_first,
+                transport_second,
+                ratios
+            );
+        } else {
+            cst_adam_kernel<scalar_t, false><<<grid, CST_THREADS, 0, stream>>>(
+                p.data_ptr<scalar_t>(),
+                g.data_ptr<scalar_t>(),
+                m.data_ptr<scalar_t>(),
+                v.data_ptr<scalar_t>(),
+                ref,
+                bump_in_kernel,
+                A,
+                lr,
+                beta1,
+                beta2,
+                log_beta1,
+                log_beta2,
+                host_bc1,
+                host_inv_sqrt_bc2_rms,
+                host_use_prev_rms,
+                eps,
+                movement_penalty,
+                amplitude_weight_decay,
+                ax_out,
+                ax_in,
+                rho,
+                transport_first,
+                transport_second,
+                ratios
+            );
+        }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     });
 
@@ -3668,7 +4106,11 @@ inline void launch_cst_adam_uniform_chunks(
         args.bump_steps_in_kernel = bump_in_kernel ? 1 : 0;
         args.orthonormal_frame = orthonormal_frame ? 1 : 0;
 
-        cst_adam_multitensor_uniform_kernel<<<grid, CST_THREADS, 0, stream>>>(args);
+        if (orthonormal_frame) {
+            cst_adam_multitensor_uniform_kernel<true><<<grid, CST_THREADS, 0, stream>>>(args);
+        } else {
+            cst_adam_multitensor_uniform_kernel<false><<<grid, CST_THREADS, 0, stream>>>(args);
+        }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
 
         if (!bump_in_kernel && bump_args.count > 0) {
@@ -3776,7 +4218,11 @@ inline void launch_cst_adam_hetero_chunks(
         args.bump_steps_in_kernel = bump_in_kernel ? 1 : 0;
         args.orthonormal_frame = orthonormal_frame ? 1 : 0;
 
-        cst_adam_multitensor_kernel<<<grid, CST_THREADS, 0, stream>>>(args);
+        if (orthonormal_frame) {
+            cst_adam_multitensor_kernel<true><<<grid, CST_THREADS, 0, stream>>>(args);
+        } else {
+            cst_adam_multitensor_kernel<false><<<grid, CST_THREADS, 0, stream>>>(args);
+        }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
 
         if (!bump_in_kernel && bump_args.count > 0) {

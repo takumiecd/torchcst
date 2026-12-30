@@ -119,8 +119,47 @@ class CSTOptimizer(Optimizer):
     def _validate_groups(self, groups):
         _field_lrs.validate_groups(self, groups)
         cached = self.__dict__.get("_group_validation")
-        if cached is not None and cached.current(self, groups):
-            return cached.mapping
+        if cached is not None:
+            if cached.current(self, groups):
+                return cached.mapping
+            if cached.structural_current(self, groups):
+                atom_ids = None
+                all_valid = True
+                for group in groups:
+                    if (
+                        type(group) is not dict
+                        or any(type(key) is not str for key in group)
+                        or type(group.get("differentiable", False)) is not bool
+                        or group.get("differentiable", False)
+                    ):
+                        all_valid = False
+                        break
+                    if "amplitude_weight_decay" in group:
+                        decay = group["amplitude_weight_decay"]
+                        raw_decay = group.get("weight_decay", 0)
+                        rate = group.get("lr")
+                        if atom_ids is None:
+                            atom_ids = {id(site.atoms.p) for site in self._sites}
+                        if (
+                            not self._allows_amplitude_decay
+                            or type(decay) not in (int, float)
+                            or not math.isfinite(decay)
+                            or decay < 0
+                            or not any(id(p) in atom_ids for p in group["params"])
+                            or type(raw_decay) not in (int, float)
+                            or raw_decay != 0
+                            or type(rate) not in (int, float)
+                            or not math.isfinite(rate)
+                            or rate < 0
+                            or rate * decay > 1
+                        ):
+                            all_valid = False
+                            break
+                if all_valid:
+                    refreshed = cached.with_updated_group_versions(groups)
+                    if refreshed is not None:
+                        self._group_validation = refreshed
+                        return refreshed.mapping
         names = {id(p): name for name, p in self.model.named_parameters()}
         atom_ids = {id(site.atoms.p) for site in self._sites}
         # Build the live lookup while checking ownership and uniqueness. It is
@@ -503,7 +542,9 @@ class CSTOptimizer(Optimizer):
                 (
                     names[id(site.atoms.p)],
                     kernel_manifest(site.kernel.declaration()),
-                    tuple(site.atom_state.row_to_id.cpu().tolist()),
+                    tuple(range(site.atoms.count))
+                    if site.atom_state.has_identity_layout
+                    else tuple(site.atom_state.row_to_id.cpu().tolist()),
                 )
                 for site in self._sites
             ],

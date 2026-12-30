@@ -7,7 +7,10 @@
 #include <c10/cuda/CUDAException.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
+#include <mutex>
 #include <optional>
+#include <unordered_map>
 
 #include "arch_traits.cuh"
 
@@ -116,15 +119,17 @@ template <int N, int S> __device__ __forceinline__ void small(Z* x) {
 
 // N = R*B*B. Input row n=j+RB*u, j=r+R*v. Output row q=a+B*b+B²*c.
 // Cols=4 columns per CTA give a full 32-byte sector at every visited row for
-// widths <= 8192; Cols=2 keeps 12288 (72.3 KiB) and 16384 (96.3 KiB) inside
-// SM89/SM120a 99 KiB opt-in shared memory in a single pass.
+// widths <= 8192; on >= 200 KiB opt-in SMEM GPUs (B300/B200/H100), Cols=4
+// extends to 12288 (144.5 KiB) and 16384 (192.5 KiB) while Cols=8 covers 4096
+// (97.0 KiB) and 6144 (145.0 KiB). On <= 99 KiB GPUs (SM89/SM120a), Cols=2
+// keeps 12288 (72.3 KiB) and 16384 (96.3 KiB) single-pass.
 // Shared storage is [a][j][lane]. A padding row per a avoids bank
 // conflicts at fixed (r,b) while traversing a in the last stage.
 template <int R, int B, bool Adj, int Cols = 4> struct Column {
     static_assert(
         (R == 3 || R == 6 || R == 9 || R == 12 || R == 18 || R == 24) &&
         (B == 8 || B == 16));
-    static_assert(Cols == 2 || Cols == 4);
+    static_assert(Cols == 2 || Cols == 4 || Cols == 8);
     static constexpr int kCols = Cols;
     static constexpr int N = R * B * B, U = R / 3, J = R * B, K = B * B;
     static constexpr int Sign = Adj ? -1 : 1;
@@ -132,8 +137,10 @@ template <int R, int B, bool Adj, int Cols = 4> struct Column {
     static constexpr int Size = Cols * (J + 1) * B;
     static constexpr int Torig = Cols * J, Tcrop = Cols * K;
     static constexpr int Threads =
-        B == 8 ? (Torig > Tcrop ? Torig : Tcrop) : (Torig > Tcrop / 2 ? Torig : Tcrop / 2);
-    static_assert(Threads % 32 == 0 && Threads <= 768 && Threads * 2 >= Tcrop);
+        (Torig <= 768 && Cols <= 4)
+            ? (B == 8 ? (Torig > Tcrop ? Torig : Tcrop) : (Torig > Tcrop / 2 ? Torig : Tcrop / 2))
+            : (Torig == 1152 ? 576 : 512);
+    static_assert(Threads % 32 == 0 && Threads <= 768);
 
     __device__ __forceinline__ static void outer(const Z* src, Z* dst, const Z* w, Z* sm,
                                                  int stride, int t) {
@@ -244,23 +251,57 @@ __global__ void __launch_bounds__(C::Threads)
     Z* out = dst + static_cast<int64_t>(blockIdx.y) * C::Out * cols + C::kCols * blockIdx.x;
     const int t = threadIdx.x;
     if constexpr (Adj) {
-        C::edge(in, out, w, sm, cols, t);
-        if constexpr (C::Threads < C::Tcrop) C::edge(in, out, w, sm, cols, t + C::Threads);
-    } else
-        C::outer(in, out, w, sm, cols, t);
+        if constexpr (C::Threads >= C::Tcrop) {
+            C::edge(in, out, w, sm, cols, t);
+        } else {
+#pragma unroll
+            for (int i = t; i < C::Tcrop; i += C::Threads) {
+                C::edge(in, out, w, sm, cols, i);
+            }
+        }
+    } else {
+        if constexpr (C::Threads >= C::Torig) {
+            C::outer(in, out, w, sm, cols, t);
+        } else {
+#pragma unroll
+            for (int i = t; i < C::Torig; i += C::Threads) {
+                C::outer(in, out, w, sm, cols, i);
+            }
+        }
+    }
     __syncthreads();
-    C::middle(w, sm, t);
+    if constexpr (C::Threads >= C::Torig) {
+        C::middle(w, sm, t);
+    } else {
+#pragma unroll
+        for (int i = t; i < C::Torig; i += C::Threads) {
+            C::middle(w, sm, i);
+        }
+    }
     __syncthreads();
-    if constexpr (Adj)
-        C::outer(in, out, w, sm, cols, t);
-    else {
-        C::edge(in, out, w, sm, cols, t);
-        if constexpr (C::Threads < C::Tcrop) C::edge(in, out, w, sm, cols, t + C::Threads);
+    if constexpr (Adj) {
+        if constexpr (C::Threads >= C::Torig) {
+            C::outer(in, out, w, sm, cols, t);
+        } else {
+#pragma unroll
+            for (int i = t; i < C::Torig; i += C::Threads) {
+                C::outer(in, out, w, sm, cols, i);
+            }
+        }
+    } else {
+        if constexpr (C::Threads >= C::Tcrop) {
+            C::edge(in, out, w, sm, cols, t);
+        } else {
+#pragma unroll
+            for (int i = t; i < C::Tcrop; i += C::Threads) {
+                C::edge(in, out, w, sm, cols, i);
+            }
+        }
     }
 }
 
-// Regenerate N + RB + 2R/3 roots on the current stream. This small table
-// belongs to the invocation, including when it is captured in a CUDA graph.
+// Compute N + RB + 2R/3 roots on stream. Cached per (device, rows) outside
+// CUDA Graph capture so zero FP64 sincos kernels run after first warmup.
 static __global__ void phases(Z* out, int n, int j, int r) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int u = r / 3;
@@ -277,8 +318,67 @@ static __global__ void phases(Z* out, int n, int j, int r) {
     out[i] = {static_cast<float>(c), static_cast<float>(s)};
 }
 
+struct PrunedRootsKey {
+    int dev_idx;
+    int rows;
+    bool operator==(const PrunedRootsKey& o) const {
+        return dev_idx == o.dev_idx && rows == o.rows;
+    }
+};
+
+struct PrunedRootsKeyHash {
+    size_t operator()(const PrunedRootsKey& k) const {
+        return (static_cast<size_t>(k.dev_idx) * 1315423911ULL) ^
+               static_cast<size_t>(k.rows);
+    }
+};
+
+struct PrunedRootsEntry {
+    at::Tensor tensor;
+    cudaStream_t creator_stream = nullptr;
+    cudaEvent_t ready_event = nullptr;
+    bool is_ready = false;
+};
+
+struct PrunedRootsCache {
+    std::mutex mu;
+    std::unordered_map<PrunedRootsKey, PrunedRootsEntry, PrunedRootsKeyHash> entries;
+};
+
 inline at::Tensor make_roots(
     int rows, const at::TensorOptions& options, cudaStream_t stream) {
+    static PrunedRootsCache* cache = new PrunedRootsCache();
+    int dev_idx = options.device().index();
+    if (dev_idx < 0) {
+        C10_CUDA_CHECK(cudaGetDevice(&dev_idx));
+    }
+    const PrunedRootsKey key{dev_idx, rows};
+
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool is_capturing =
+        (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess) &&
+        (cap_status != cudaStreamCaptureStatusNone);
+
+    {
+        std::lock_guard<std::mutex> lock(cache->mu);
+        auto it = cache->entries.find(key);
+        if (it != cache->entries.end()) {
+            PrunedRootsEntry& entry = it->second;
+            if (!entry.is_ready && !is_capturing && entry.ready_event != nullptr) {
+                if (cudaEventQuery(entry.ready_event) == cudaSuccess) {
+                    entry.is_ready = true;
+                    cudaEventDestroy(entry.ready_event);
+                    entry.ready_event = nullptr;
+                } else if (stream != entry.creator_stream) {
+                    C10_CUDA_CHECK(cudaStreamWaitEvent(stream, entry.ready_event, 0));
+                }
+            }
+            if (entry.is_ready || stream == entry.creator_stream || !is_capturing) {
+                return entry.tensor;
+            }
+        }
+    }
+
     int r = 0, b = 0;
     switch (rows) {
         case 192:  r = 3;  b = 8;  break;
@@ -302,6 +402,26 @@ inline at::Tensor make_roots(
     auto* w = reinterpret_cast<Z*>(roots.data_ptr<c10::complex<float>>());
     phases<<<(length + 127) / 128, 128, 0, stream>>>(w, n, j, r);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    if (!is_capturing) {
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess) {
+            if (cudaEventRecord(ev, stream) != cudaSuccess) {
+                cudaEventDestroy(ev);
+                ev = nullptr;
+            }
+        }
+        std::lock_guard<std::mutex> lock(cache->mu);
+        if (cache->entries.size() < 256) {
+            const bool inserted = cache->entries.emplace(
+                key, PrunedRootsEntry{roots, stream, ev, ev == nullptr}).second;
+            if (!inserted && ev != nullptr) {
+                cudaEventDestroy(ev);
+            }
+        } else if (ev != nullptr) {
+            cudaEventDestroy(ev);
+        }
+    }
     return roots;
 }
 
@@ -315,16 +435,11 @@ inline void launch_planes(
     cudaStream_t stream) {
     using C = Column<R, B, Adj, Cols>;
     constexpr int bytes = sizeof(Z) * C::Size;
-    static_assert(bytes <= 99 * 1024);
+    static_assert(bytes <= 228 * 1024);
     if constexpr (bytes > 48 * 1024) {
-        // A function specialization has one fixed workspace size. Inspect
-        // the active device's function attributes, not a process-global flag.
-        cudaFuncAttributes attrs{};
-        C10_CUDA_CHECK(cudaFuncGetAttributes(&attrs, columns<C, Adj>));
-        if (attrs.maxDynamicSharedSizeBytes < bytes) {
-            C10_CUDA_CHECK(cudaFuncSetAttribute(
-                columns<C, Adj>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-        }
+        static std::atomic<uint64_t> smem_configured{0ULL};
+        C10_CUDA_CHECK(ensure_dynamic_smem_bitmask(
+            smem_configured, columns<C, Adj>, bytes, x.device().index()));
     }
     const auto* w = reinterpret_cast<const Z*>(roots.data_ptr<c10::complex<float>>());
     const auto* src = reinterpret_cast<const Z*>(x.data_ptr<c10::complex<float>>());
@@ -370,7 +485,7 @@ inline bool enabled(int no, int ni) {
     if (!supported_dim(no) || !supported_dim(ni) || current_sm_arch() < 800) return false;
     const int bytes = required_smem_bytes(no);
     if (bytes == 0) return false;
-    return at::cuda::getCurrentDeviceProperties()->sharedMemPerBlockOptin >= bytes;
+    return current_max_optin_smem_bytes() >= bytes;
 }
 
 template <bool Adj>
@@ -382,6 +497,8 @@ inline void transform_vertical_into(
     int cols,
     int num_planes,
     cudaStream_t stream) {
+    const int optin_smem = current_max_optin_smem_bytes(input.device().index());
+    const bool wide_smem = (optin_smem >= 200 * 1024);
     switch (rows) {
         case 192:
             launch_planes<3, 8, Adj, 4>(input, output, roots, cols, num_planes, stream);
@@ -399,19 +516,35 @@ inline void transform_vertical_into(
             launch_planes<18, 8, Adj, 4>(input, output, roots, cols, num_planes, stream);
             break;
         case 1536:
-            launch_planes<6, 16, Adj, 4>(input, output, roots, cols, num_planes, stream);
+            if (wide_smem && (cols % 8) == 0) {
+                launch_planes<6, 16, Adj, 8>(input, output, roots, cols, num_planes, stream);
+            } else {
+                launch_planes<6, 16, Adj, 4>(input, output, roots, cols, num_planes, stream);
+            }
             break;
         case 2304:
-            launch_planes<9, 16, Adj, 4>(input, output, roots, cols, num_planes, stream);
+            if (wide_smem && (cols % 8) == 0) {
+                launch_planes<9, 16, Adj, 8>(input, output, roots, cols, num_planes, stream);
+            } else {
+                launch_planes<9, 16, Adj, 4>(input, output, roots, cols, num_planes, stream);
+            }
             break;
         case 3072:
             launch_planes<12, 16, Adj, 4>(input, output, roots, cols, num_planes, stream);
             break;
         case 4608:
-            launch_planes<18, 16, Adj, 2>(input, output, roots, cols, num_planes, stream);
+            if (wide_smem && (cols % 4) == 0) {
+                launch_planes<18, 16, Adj, 4>(input, output, roots, cols, num_planes, stream);
+            } else {
+                launch_planes<18, 16, Adj, 2>(input, output, roots, cols, num_planes, stream);
+            }
             break;
         case 6144:
-            launch_planes<24, 16, Adj, 2>(input, output, roots, cols, num_planes, stream);
+            if (wide_smem && (cols % 4) == 0) {
+                launch_planes<24, 16, Adj, 4>(input, output, roots, cols, num_planes, stream);
+            } else {
+                launch_planes<24, 16, Adj, 2>(input, output, roots, cols, num_planes, stream);
+            }
             break;
         default:
             TORCH_INTERNAL_ASSERT(false, "unsupported compact FFT column length");

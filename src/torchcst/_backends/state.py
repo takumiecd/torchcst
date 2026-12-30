@@ -9,13 +9,39 @@ from torchcst._builtin_callbacks import seal_functions as _seal_functions
 def tensor_signature(tensor):
     if not isinstance(tensor, Tensor) or tensor.layout != torch.strided:
         return None
+    if type(tensor) not in (Tensor, torch.nn.Parameter):
+        if hasattr(tensor, "_local_tensor"):
+            try:
+                local = tensor._local_tensor
+                return (
+                    id(tensor),
+                    type(tensor),
+                    tensor.device,
+                    tensor.dtype,
+                    tensor.shape,
+                    tensor.stride(),
+                    tensor_signature(local),
+                )
+            except RuntimeError:
+                return None
+        try:
+            from torch._subclasses.fake_tensor import FakeTensor
+
+            if isinstance(tensor, FakeTensor):
+                return None
+        except ImportError:
+            pass
+    try:
+        ptr = tensor.data_ptr()
+    except RuntimeError:
+        return None
     return (
         id(tensor),
         tensor.device,
         tensor.dtype,
         tensor.shape,
         tensor.stride(),
-        tensor.data_ptr(),
+        ptr,
     )
 
 

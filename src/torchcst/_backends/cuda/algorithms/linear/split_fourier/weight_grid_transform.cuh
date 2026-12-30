@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <utility>
 
 #include "half_bin_transform.cuh"
@@ -118,15 +120,104 @@ __global__ void weight_grid_pairs(
     }
 }
 
+struct WeightGridScalesKey {
+    int dev_idx;
+    int compact;
+    int no;
+    int ni;
+    bool operator==(const WeightGridScalesKey& o) const {
+        return dev_idx == o.dev_idx && compact == o.compact && no == o.no && ni == o.ni;
+    }
+};
+
+struct WeightGridScalesKeyHash {
+    size_t operator()(const WeightGridScalesKey& k) const {
+        size_t h = static_cast<size_t>(k.dev_idx) * 0x9e3779b97f4a7c15ULL;
+        h ^= static_cast<size_t>(k.compact) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(k.no) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(k.ni) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct WeightGridScalesEntry {
+    at::Tensor tensor;
+    cudaStream_t creator_stream = nullptr;
+    cudaEvent_t ready_event = nullptr;
+    bool is_ready = false;
+};
+
+struct WeightGridScalesCache {
+    std::mutex mu;
+    std::unordered_map<WeightGridScalesKey, WeightGridScalesEntry, WeightGridScalesKeyHash> entries;
+};
+
+inline WeightGridScalesCache& weight_grid_scales_cache() {
+    static WeightGridScalesCache* cache = new WeightGridScalesCache();
+    return *cache;
+}
+
 template <bool Compact>
 inline at::Tensor compute_weight_grid_scales(
     int no, int ni, const at::TensorOptions& options, cudaStream_t stream) {
+    WeightGridScalesCache* cache = &weight_grid_scales_cache();
+    int dev_idx = options.device().index();
+    if (dev_idx < 0) {
+        C10_CUDA_CHECK(cudaGetDevice(&dev_idx));
+    }
+    const WeightGridScalesKey key{dev_idx, Compact ? 1 : 0, no, ni};
+
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool is_capturing =
+        (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess) &&
+        (cap_status != cudaStreamCaptureStatusNone);
+
+    {
+        std::lock_guard<std::mutex> lock(cache->mu);
+        auto it = cache->entries.find(key);
+        if (it != cache->entries.end()) {
+            WeightGridScalesEntry& entry = it->second;
+            if (!entry.is_ready && !is_capturing && entry.ready_event != nullptr) {
+                if (cudaEventQuery(entry.ready_event) == cudaSuccess) {
+                    entry.is_ready = true;
+                    cudaEventDestroy(entry.ready_event);
+                    entry.ready_event = nullptr;
+                } else if (stream != entry.creator_stream) {
+                    C10_CUDA_CHECK(cudaStreamWaitEvent(stream, entry.ready_event, 0));
+                }
+            }
+            if (entry.is_ready || stream == entry.creator_stream || !is_capturing) {
+                return entry.tensor;
+            }
+        }
+    }
+
     constexpr int threads = 128;
     const int count = no / 4 + ni / 4;
     auto scales = at::empty({count}, options.dtype(at::kFloat));
     weight_grid_scales<Compact><<<(count + threads - 1) / threads, threads, 0, stream>>>(
         scales.data_ptr<float>(), no, ni);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    if (!is_capturing) {
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess) {
+            if (cudaEventRecord(ev, stream) != cudaSuccess) {
+                cudaEventDestroy(ev);
+                ev = nullptr;
+            }
+        }
+        std::lock_guard<std::mutex> lock(cache->mu);
+        if (cache->entries.size() < 256) {
+            const bool inserted = cache->entries.emplace(
+                key, WeightGridScalesEntry{scales, stream, ev, ev == nullptr}).second;
+            if (!inserted && ev != nullptr) {
+                cudaEventDestroy(ev);
+            }
+        } else if (ev != nullptr) {
+            cudaEventDestroy(ev);
+        }
+    }
     return scales;
 }
 
