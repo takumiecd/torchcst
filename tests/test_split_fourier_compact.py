@@ -32,11 +32,16 @@ PACKED_NO_RETAIN = (
     sf.SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_TF32,
     sf.SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_BF16,
 )
+PACKED_FP8 = (
+    sf.SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_FP8,
+    sf.SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_FP8,
+)
 # Match the original nufft_weight tolerances for Y/dX and each dP column.
 TOLERANCES = {
     "fp32_exact": (1e-4, 2e-4),
     "tf32": (1e-3, 2e-3),
     "bf16": (6e-3, 1e-2),
+    "fp8": (6e-2, 8e-2),
 }
 
 
@@ -399,6 +404,164 @@ def test_native_bf16_activation_io_graph_replay(plan, no, ni):
             y = layer(x)
             dx, dp = torch.autograd.grad(y, (x, p), dy)
         for scale in (1.0, -0.5):
+            with torch.no_grad():
+                x.normal_()
+                if scale < 0:
+                    p[:80, 0].uniform_(0.25, 1)
+                    p[:80, 1:].normal_(std=0.08)
+            y64, dx64, dp64, cotangent = bench._reference_linear_fp64(x, p, no, ni)
+            dy.copy_((cotangent * scale).to(torch.bfloat16))
+            graph.replay()
+            assert y.dtype == torch.bfloat16 and dx.dtype == torch.bfloat16
+            assert dp.shape == p.shape and dp.dtype == torch.float32
+            assert bench._rel_l2(y, y64) <= tol
+            assert bench._rel_l2(dx, dx64 * scale) <= tol
+            _check_dp(dp, dp64 * scale, grad_tol)
+    stream.synchronize()
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "plan,no,ni,io_dtype",
+    [
+        pytest.param(PACKED_NO_RETAIN[0], 3072, 3072, torch.float32, id="fp32-3072x3072"),
+        pytest.param(PACKED_NO_RETAIN[0], 12288, 4096, torch.float32, id="fp32-12288x4096"),
+        pytest.param(PACKED_NO_RETAIN[0], 4096, 12288, torch.float32, id="fp32-4096x12288"),
+        pytest.param(PACKED_NO_RETAIN[0], 16384, 4096, torch.float32, id="fp32-16384x4096"),
+        pytest.param(PACKED_NO_RETAIN[0], 4096, 16384, torch.float32, id="fp32-4096x16384"),
+        pytest.param(PACKED_NO_RETAIN[2], 3072, 3072, torch.bfloat16, id="bf16io-3072x3072"),
+        pytest.param(PACKED_NO_RETAIN[2], 12288, 4096, torch.bfloat16, id="bf16io-12288x4096"),
+        pytest.param(PACKED_NO_RETAIN[2], 16384, 4096, torch.bfloat16, id="bf16io-16384x4096"),
+        pytest.param(PACKED_NO_RETAIN[2], 4096, 16384, torch.bfloat16, id="bf16io-4096x16384"),
+    ],
+)
+def test_wide_3b_8b_pruned_shapes_oracle_and_graph(plan, no, ni, io_dtype):
+    """Verify 1-pass SMEM pruned vertical/horizontal FFT & half-bin at 3B/8B widths."""
+    tol, grad_tol = TOLERANCES[plan.recipe.precision]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        torch.manual_seed(8831)
+        layer = _layer(plan, no, ni, 129)
+        p = layer.atoms.p
+        x = torch.randn(16, ni, device="cuda", dtype=io_dtype, requires_grad=True)
+        dy = torch.zeros(16, no, device="cuda", dtype=io_dtype)
+        for _ in range(2):
+            torch.autograd.grad(layer(x), (x, p), dy)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            y = layer(x)
+            dx, dp = torch.autograd.grad(y, (x, p), dy)
+        with torch.no_grad():
+            x.normal_()
+        y64, dx64, dp64, cotangent = bench._reference_linear_fp64(x, p, no, ni)
+        dy.copy_(cotangent.to(io_dtype))
+        graph.replay()
+        assert y.dtype == io_dtype and dx.dtype == io_dtype
+        assert dp.shape == p.shape and dp.dtype == torch.float32
+        assert bench._rel_l2(y, y64) <= tol
+        assert bench._rel_l2(dx, dx64) <= tol
+        _check_dp(dp, dp64, grad_tol)
+    stream.synchronize()
+
+
+@pytest.mark.parametrize(
+    "plan,no,ni,batch,io_dtype,req_x,req_p",
+    [
+        pytest.param(PACKED_FP8[0], 576, 640, 10, torch.float32, True, True, id="fp8-noretain-576x640-b10-f32"),
+        pytest.param(PACKED_FP8[1], 576, 640, 16, torch.bfloat16, True, True, id="fp8-retain-576x640-b16-bf16"),
+        pytest.param(PACKED_FP8[0], 2048, 512, 16, torch.bfloat16, True, True, id="fp8-noretain-2048x512-bf16"),
+        pytest.param(PACKED_FP8[1], 512, 2048, 16, torch.float32, True, True, id="fp8-retain-512x2048-f32"),
+        pytest.param(PACKED_FP8[0], 2048, 512, 12, torch.bfloat16, True, False, id="fp8-noretain-dx-b12"),
+        pytest.param(PACKED_FP8[0], 2048, 512, 12, torch.bfloat16, False, True, id="fp8-noretain-dp-b12"),
+        pytest.param(PACKED_FP8[1], 2048, 512, 16, torch.bfloat16, True, False, id="fp8-retain-dx"),
+        pytest.param(PACKED_FP8[1], 2048, 512, 16, torch.bfloat16, False, True, id="fp8-retain-dp"),
+        pytest.param(PACKED_FP8[0], 8192, 2048, 32, torch.bfloat16, True, True, marks=pytest.mark.slow, id="fp8-noretain-8192x2048"),
+        pytest.param(PACKED_FP8[0], 12288, 4096, 32, torch.bfloat16, True, True, marks=pytest.mark.slow, id="fp8-noretain-12288x4096"),
+        pytest.param(PACKED_FP8[0], 16384, 4096, 32, torch.bfloat16, True, True, marks=pytest.mark.slow, id="fp8-noretain-16384x4096"),
+    ],
+)
+def test_packed_fp8_oracle_and_saved_state(plan, no, ni, batch, io_dtype, req_x, req_p):
+    """Dynamic-scaled FP8 E4M3 spectral GEMM oracle, 1-byte saved x_hat, and FP32 dP."""
+    if torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8 requires CUDA compute capability >= 8.9")
+    torch.manual_seed(9311)
+    tol, grad_tol = TOLERANCES["fp8"]
+    retain = plan.recipe.retain_weight
+    layer = _layer(plan, no, ni, 129)
+    p = layer.atoms.p.requires_grad_(req_p)
+    with torch.no_grad():
+        p[:, 1:].add_(0.3 * torch.randn_like(p[:, 1:]))
+        p[0, 0] = 0
+        p[1, 1], p[1, 3] = -1e6, 1e6
+        p[2, 2], p[2, 4] = math.pi / 4, -math.pi / 4
+
+    x = torch.randn(batch, ni, device="cuda", dtype=io_dtype, requires_grad=req_x)
+    y64, dx64, dp64, dy64 = bench._reference_linear_fp64(x, p, no, ni)
+    dy = dy64.to(io_dtype)
+    saved_weights = []
+    saved_inputs = []
+
+    def pack(tensor):
+        if tensor.shape == (no, ni):
+            saved_weights.append(tensor.detach())
+        elif tensor.shape == (batch, ni):
+            saved_inputs.append(tensor.dtype)
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        y = layer(x)
+
+    assert y.shape == (batch, no) and y.dtype == io_dtype
+    assert bench._rel_l2(y, y64) <= tol
+    assert len(saved_weights) == int(req_x and retain)
+    if req_x and retain:
+        assert saved_weights[0].dtype == torch.float8_e4m3fn
+    assert saved_inputs == ([torch.float8_e4m3fn] if req_p else [])
+
+    y.backward(dy)
+    if req_x:
+        assert x.grad is not None and x.grad.shape == x.shape and x.grad.dtype == io_dtype
+        assert bench._rel_l2(x.grad, dx64) <= tol
+    else:
+        assert x.grad is None
+    if req_p:
+        assert p.grad is not None and p.grad.shape == p.shape and p.grad.dtype == torch.float32
+        _check_dp(p.grad, dp64, grad_tol)
+        assert torch.count_nonzero(p.grad[0, 1:]) == 0 and p.grad[0, 0] != 0
+    else:
+        assert p.grad is None
+
+
+@pytest.mark.parametrize(
+    "plan,no,ni",
+    [
+        pytest.param(PACKED_FP8[0], 576, 640, id="fp8-noretain-576x640-graph"),
+        pytest.param(PACKED_FP8[1], 2048, 512, id="fp8-retain-2048x512-graph"),
+        pytest.param(PACKED_FP8[0], 2048, 512, id="fp8-noretain-2048x512-graph"),
+        pytest.param(PACKED_FP8[0], 8192, 2048, marks=pytest.mark.slow, id="fp8-noretain-8192x2048-graph"),
+    ],
+)
+def test_packed_fp8_graph_replay(plan, no, ni):
+    """Verify CUDA Graph capture & multi-replay with dynamic per-tensor FP8 scaling."""
+    if torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8 requires CUDA compute capability >= 8.9")
+    tol, grad_tol = TOLERANCES["fp8"]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        torch.manual_seed(9733)
+        layer = _layer(plan, no, ni, 193)
+        p = layer.atoms.p
+        x = torch.randn(32, ni, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        dy = torch.zeros(32, no, device="cuda", dtype=torch.bfloat16)
+        for _ in range(3):
+            torch.autograd.grad(layer(x), (x, p), dy)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            y = layer(x)
+            dx, dp = torch.autograd.grad(y, (x, p), dy)
+        for scale in (1.0, -0.5, 4.0):
             with torch.no_grad():
                 x.normal_()
                 if scale < 0:

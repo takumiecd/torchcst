@@ -14,6 +14,7 @@ enum class PrecisionMode : int {
     FP32_EXACT = 0,
     TF32 = 1,
     BF16 = 2,
+    FP8 = 3,
 };
 
 // -----------------------------------------------------------------------------
@@ -204,6 +205,10 @@ inline bool sm_supports_tf32(int sm) {
 
 inline bool sm_supports_bf16(int sm) {
     return normalize_sm_arch(sm) >= 800;
+}
+
+inline bool sm_supports_fp8(int sm) {
+    return normalize_sm_arch(sm) >= 890;
 }
 
 inline bool sm_supports_tma(int sm) {

@@ -15,15 +15,17 @@ from torchcst.operators.execution import LinearInputs, linear_execution
 
 from .recipe import (
     EXACT_MODES,
+    EXACT_PRECISIONS,
     NUFFT_MODES,
+    PACKED_PRECISIONS,
     REDUCED_GRID_MODES,
-    VALID_PRECISIONS,
     SplitFourierCudaRecipe,
     SplitFourierNufftRecipe,
 )
 
 _AUTO_WEIGHT_MAX_ELEMS = 512 * 512
 _MIN_COMPUTE_CAPABILITY = (8, 0)
+_MIN_FP8_COMPUTE_CAPABILITY = (8, 9)
 
 
 def _extract_split_fourier_dims(operator) -> tuple[int, int]:
@@ -136,6 +138,13 @@ def _common_supports(context, recipe) -> tuple[list[str], tuple[int, int] | None
         reasons.append(
             "split_fourier CUDA requires compute capability >= (8, 0) (Ampere or newer)"
         )
+    elif (
+        recipe.precision == "fp8"
+        and context.device.compute_capability < _MIN_FP8_COMPUTE_CAPABILITY
+    ):
+        reasons.append(
+            "split_fourier fp8 requires compute capability >= (8, 9) (Ada Lovelace or newer)"
+        )
     if context.resolved_parameter_dtype != torch.float32:
         reasons.append("split_fourier CUDA requires float32 atom parameters")
     if context.execution_mode not in ("eager", "cuda_graph"):
@@ -162,10 +171,13 @@ def _common_supports(context, recipe) -> tuple[list[str], tuple[int, int] | None
         if context.precision.autocast:
             reasons.append("split_fourier tf32 does not support autocast")
     else:
-        # precision == "bf16" explicitly supports both float32 and native bfloat16
-        # inputs (with float32 atom parameters), with autocast=True or autocast=False.
+        # precision in ("bf16", "fp8") explicitly supports both float32 and
+        # native bfloat16 inputs (with float32 atom parameters), with
+        # autocast=True or autocast=False.
         if context.dtype not in (torch.float32, torch.bfloat16):
-            reasons.append("split_fourier bf16 requires float32 or bfloat16 input")
+            reasons.append(
+                f"split_fourier {recipe.precision} requires float32 or bfloat16 input"
+            )
 
     return reasons, (no, ni)
 
@@ -192,10 +204,10 @@ class SplitFourierCudaAlgorithm(Algorithm[SplitFourierCudaRecipe]):
             raise ValueError(
                 f"invalid split_fourier mode {recipe.mode!r}; expected one of {EXACT_MODES}"
             )
-        if type(recipe.precision) is not str or recipe.precision not in VALID_PRECISIONS:
+        if type(recipe.precision) is not str or recipe.precision not in EXACT_PRECISIONS:
             raise ValueError(
                 f"invalid split_fourier precision {recipe.precision!r}; "
-                f"expected one of {VALID_PRECISIONS}"
+                f"expected one of {EXACT_PRECISIONS}"
             )
         if type(recipe.retain_weight) is not bool:
             raise ValueError("retain_weight must be a bool")
@@ -297,10 +309,13 @@ class SplitFourierNufftAlgorithm(Algorithm[SplitFourierNufftRecipe]):
                 f"invalid split_fourier_nufft mode {recipe.mode!r}; "
                 f"expected one of {NUFFT_MODES}"
             )
-        if type(recipe.precision) is not str or recipe.precision not in VALID_PRECISIONS:
+        allowed_precisions = (
+            PACKED_PRECISIONS if recipe.mode == "nufft_weight_packed" else EXACT_PRECISIONS
+        )
+        if type(recipe.precision) is not str or recipe.precision not in allowed_precisions:
             raise ValueError(
                 f"invalid split_fourier_nufft precision {recipe.precision!r}; "
-                f"expected one of {VALID_PRECISIONS}"
+                f"expected one of {allowed_precisions}"
             )
         if type(recipe.retain_weight) is not bool:
             raise ValueError("retain_weight must be a bool")

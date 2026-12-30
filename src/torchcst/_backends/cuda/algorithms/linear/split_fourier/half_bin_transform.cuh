@@ -1466,7 +1466,20 @@ inline void launch_spatial_to_spectral_typed(
         case 8192:
             large_hb::launch_half_bin_large<16, 16, true, InT, OutT>(x, x_hat, B, stream);
             return;
-        default: {
+        case 12288:
+            if (large_hb::launch_half_bin_large<24, 16, true, InT, OutT>(x, x_hat, B, stream)) {
+                return;
+            }
+            break;
+        case 16384:
+            if (large_hb::launch_half_bin_large<32, 16, true, InT, OutT>(x, x_hat, B, stream)) {
+                return;
+            }
+            break;
+        default:
+            break;
+    }
+    {
             int64_t M = N >> 1;
             ScopedStreamBind bind(x.device().index(), stream);
             auto z = at::empty({B, M}, x_hat.options().dtype(at::kComplexFloat));
@@ -1481,7 +1494,6 @@ inline void launch_spatial_to_spectral_typed(
                 reinterpret_cast<const float2*>(A.data_ptr<c10::complex<float>>()), out_ptr, B, N);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
-        }
     }
 }
 
@@ -1572,7 +1584,20 @@ inline void launch_spectral_to_spatial_typed(
         case 8192:
             large_hb::launch_half_bin_large<16, 16, false, InT, OutT>(x_hat, y, B, stream);
             return;
-        default: {
+        case 12288:
+            if (large_hb::launch_half_bin_large<24, 16, false, InT, OutT>(x_hat, y, B, stream)) {
+                return;
+            }
+            break;
+        case 16384:
+            if (large_hb::launch_half_bin_large<32, 16, false, InT, OutT>(x_hat, y, B, stream)) {
+                return;
+            }
+            break;
+        default:
+            break;
+    }
+    {
             int64_t M = N >> 1;
             ScopedStreamBind bind(x_hat.device().index(), stream);
             auto A = at::empty({B, M}, x_hat.options().dtype(at::kComplexFloat));
@@ -1587,7 +1612,6 @@ inline void launch_spectral_to_spatial_typed(
                 reinterpret_cast<const float2*>(u.data_ptr<c10::complex<float>>()), y_ptr, B, N);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
-        }
     }
 }
 

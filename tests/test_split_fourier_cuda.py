@@ -51,8 +51,10 @@ from torchcst._backends.cuda.algorithms.linear.split_fourier import (
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_TF32,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_FP32,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_BF16,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_FP8,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_FP32,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_BF16,
+    SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_FP8,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_FP32,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_TF32,
     SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_TF32,
@@ -573,9 +575,93 @@ def test_reduced_grid_rejects_invalid_recipes(mode):
         REGISTRY.validate_plan(replace(plan, recipe=bad_retain))
 
 
+@pytest.mark.parametrize(
+    "plan,retain",
+    [
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_FP8, False),
+        (SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_FP8, True),
+    ],
+)
+def test_packed_fp8_plan_contract(plan, retain):
+    assert plan.recipe == SplitFourierNufftRecipe(
+        mode="nufft_weight_packed", precision="fp8", retain_weight=retain
+    )
+    assert REGISTRY.loads_plan(REGISTRY.dumps_plan(plan)) == plan
+    selector = split_fourier_cuda_selector(
+        mode="nufft_weight_packed", precision="fp8", retain_weight=retain
+    )
+    ada = DeviceInfo("cuda", 0, "NVIDIA RTX 6000 Ada", (8, 9), 142)
+    hopper = DeviceInfo("cuda", 0, "NVIDIA H100", (9, 0), 132)
+    blackwell_dc = DeviceInfo("cuda", 0, "NVIDIA B200", (10, 0), 160)
+    blackwell_ws = DeviceInfo("cuda", 0, "NVIDIA RTX PRO 6000 Blackwell", (12, 0), 188)
+    ampere_a100 = DeviceInfo("cuda", 0, "NVIDIA A100-SXM4-80GB", (8, 0), 108)
+    ampere_3090 = DeviceInfo("cuda", 0, "NVIDIA RTX 3090", (8, 6), 82)
+
+    for dev in (ada, hopper, blackwell_dc, blackwell_ws):
+        for no, ni in ((512, 576), (3072, 3072), (12288, 4096), (16384, 4096)):
+            for dtype in (torch.float32, torch.bfloat16):
+                for exec_mode in ("eager", "cuda_graph"):
+                    ctx = _context(
+                        no,
+                        ni,
+                        batch=16,
+                        dtype=dtype,
+                        parameter_dtype=torch.float32,
+                        device=dev,
+                        execution_mode=exec_mode,
+                        precision=PrecisionPolicy(autocast=True, allow_tf32=True),
+                    )
+                    alg, bound = validate_plan_context(REGISTRY, plan, ctx)
+                    assert alg.semantics_id == "split_fourier_nufft_v1"
+                    assert bound is None
+                    assert selector.select(ctx).plan == plan
+
+    alg = REGISTRY.get(plan.algorithm_id, revision=plan.algorithm_revision)
+    base_ada = _context(512, 576, batch=16, device=ada)
+    for unsupported in (
+        replace(base_ada, device=ampere_a100),
+        replace(base_ada, device=ampere_3090),
+        replace(base_ada, device=DeviceInfo("cuda", 0, "unknown", None, 1)),
+        _context(448, 512, device=ada),
+        _context(512, 544, device=ada),
+        replace(base_ada, dtype=torch.bfloat16),
+        replace(base_ada, dtype=torch.float16, parameter_dtype=torch.float32),
+        replace(base_ada, dtype=torch.float64, parameter_dtype=torch.float32),
+        replace(base_ada, parameter_dtype=torch.bfloat16),
+        replace(base_ada, deterministic=True),
+        replace(base_ada, workspace_limit_bytes=1 << 40),
+    ):
+        assert not alg.supports(unsupported, plan.recipe).supported
+    assert selector.select(replace(base_ada, device=ampere_a100)).plan.algorithm_id == "torch_factored"
+
+    for non_packed_mode in (
+        "auto",
+        "spectral_weight",
+        "spatial_direct",
+        "matrix_free",
+        "nufft",
+        "nufft_weight",
+        "nufft_weight_compact",
+    ):
+        with pytest.raises(ValueError, match="precision"):
+            split_fourier_cuda_selector(precision="fp8", mode=non_packed_mode)
+    for bad_plan in (
+        ExecutionPlan("cuda_split_fourier", "v1", SplitFourierCudaRecipe(mode="auto", precision="fp8")),
+        ExecutionPlan(
+            "cuda_split_fourier_nufft",
+            "v1",
+            SplitFourierNufftRecipe(mode="nufft_weight_compact", precision="fp8"),
+        ),
+    ):
+        with pytest.raises(ValueError, match="precision"):
+            REGISTRY.validate_plan(bad_plan)
+
+
 def test_plan_json_roundtrip(tmp_path):
     plans = [
         *ALL_PLANS,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_FP8,
+        SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_FP8,
         ExecutionPlan(
             "cuda_split_fourier",
             "v1",

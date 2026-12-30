@@ -15,7 +15,9 @@ using Z = pruned::Z;
 
 template <int R, int B, bool Adj>
 struct RowPair {
-    static_assert((R == 3 || R == 6 || R == 9 || R == 12) && (B == 8 || B == 16));
+    static_assert(
+        (R == 3 || R == 6 || R == 9 || R == 12 || R == 18 || R == 24) &&
+        (B == 8 || B == 16));
     static constexpr int kR = R;
     static constexpr int kB = B;
     static constexpr int N = R * B * B;
@@ -32,7 +34,7 @@ struct RowPair {
     static constexpr int RawHalf = J > K ? J : K;
     static constexpr int THalf = ((RawHalf + 31) / 32) * 32;
     static constexpr int Threads = 2 * THalf;
-    static_assert(Threads % 32 == 0 && Threads <= 512);
+    static_assert(Threads % 32 == 0 && Threads <= 768);
     static_assert(Out <= PlaneSize);
 
     __device__ __forceinline__ static void outer(
@@ -155,13 +157,14 @@ __global__ void __launch_bounds__(C::Threads)
     C::middle(w, sm_p, t);
     __syncthreads();
 
-    Z hi[C::U], lo[C::U];
+    // Store hi/lo in-place into x[0]/x[1] before syncing to avoid holding a
+    // separate hi[U]+lo[U] array live alongside x[3][U] at Threads=768 (U=8).
+    Z x[3][C::U];
     if (t < C::K) {
         const int a = t % C::kB;
         const int bb = t / C::kB;
         const Z* base = sm_p + a * C::Stride + bb * C::kR;
         constexpr float h = 0.8660254037844386468f;
-        Z x[3][C::U];
         const Z* wt = w + C::N + C::J;
 #pragma unroll
         for (int s = 0; s < 3; ++s) {
@@ -178,8 +181,8 @@ __global__ void __launch_bounds__(C::Threads)
             const Z u = pruned::add(z1, z2);
             const Z v = pruned::rotate<-1>(pruned::sub(z1, z2));
             const Z a0 = {fmaf(-0.5f, u.x, z0.x), fmaf(-0.5f, u.y, z0.y)};
-            hi[f] = {fmaf(h, v.x, a0.x), fmaf(h, v.y, a0.y)};
-            lo[f] = pruned::add(z0, u);
+            x[0][f] = {fmaf(h, v.x, a0.x), fmaf(h, v.y, a0.y)};
+            x[1][f] = pruned::add(z0, u);
         }
     }
     __syncthreads();
@@ -187,8 +190,8 @@ __global__ void __launch_bounds__(C::Threads)
 #pragma unroll
         for (int f = 0; f < C::U; ++f) {
             const int k = t + C::K * f;
-            sm_p[k] = hi[f];
-            sm_p[k + C::N / 3] = lo[f];
+            sm_p[k] = x[0][f];
+            sm_p[k + C::N / 3] = x[1][f];
         }
     }
     __syncthreads();
@@ -329,7 +332,7 @@ inline void launch_fwd_with_roots(
     bool packed_is_quad = false) {
     using C = RowPair<R, B, false>;
     constexpr int bytes = sizeof(Z) * C::TotalSmem;
-    static_assert(bytes <= 50 * 1024);
+    static_assert(bytes <= 99 * 1024);
     if constexpr (bytes > 48 * 1024) {
         cudaFuncAttributes attrs{};
         C10_CUDA_CHECK(cudaFuncGetAttributes(&attrs, fused_rows_pairs_fwd<C, OutT>));
@@ -386,7 +389,7 @@ inline void launch_bwd_with_roots(
     bool packed_is_quad = false) {
     using C = RowPair<R, B, true>;
     constexpr int bytes = sizeof(Z) * C::TotalSmem;
-    static_assert(bytes <= 50 * 1024);
+    static_assert(bytes <= 99 * 1024);
     if constexpr (bytes > 48 * 1024) {
         cudaFuncAttributes attrs{};
         C10_CUDA_CHECK(cudaFuncGetAttributes(&attrs, fused_rows_pairs_bwd<C>));
@@ -430,14 +433,17 @@ inline void launch_bwd(
 
 inline int required_smem_bytes(int ni) {
     switch (ni) {
-        case 512:  return sizeof(Z) * RowPair<3, 8, false>::TotalSmem;
-        case 1024: return sizeof(Z) * RowPair<6, 8, false>::TotalSmem;
-        case 1536: return sizeof(Z) * RowPair<9, 8, false>::TotalSmem;
-        case 2048: return sizeof(Z) * RowPair<12, 8, false>::TotalSmem;
-        case 4096: return sizeof(Z) * RowPair<6, 16, false>::TotalSmem;
-        case 6144: return sizeof(Z) * RowPair<9, 16, false>::TotalSmem;
-        case 8192: return sizeof(Z) * RowPair<12, 16, false>::TotalSmem;
-        default:   return 0;
+        case 512:   return sizeof(Z) * RowPair<3, 8, false>::TotalSmem;
+        case 1024:  return sizeof(Z) * RowPair<6, 8, false>::TotalSmem;
+        case 1536:  return sizeof(Z) * RowPair<9, 8, false>::TotalSmem;
+        case 2048:  return sizeof(Z) * RowPair<12, 8, false>::TotalSmem;
+        case 3072:  return sizeof(Z) * RowPair<18, 8, false>::TotalSmem;
+        case 4096:  return sizeof(Z) * RowPair<6, 16, false>::TotalSmem;
+        case 6144:  return sizeof(Z) * RowPair<9, 16, false>::TotalSmem;
+        case 8192:  return sizeof(Z) * RowPair<12, 16, false>::TotalSmem;
+        case 12288: return sizeof(Z) * RowPair<18, 16, false>::TotalSmem;
+        case 16384: return sizeof(Z) * RowPair<24, 16, false>::TotalSmem;
+        default:    return 0;
     }
 }
 
@@ -461,13 +467,16 @@ inline void dispatch_fwd_pair(
     cudaStream_t stream,
     bool packed_is_quad = false) {
     switch (ni) {
-        case 512:  launch_fwd_with_roots<3, 8, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
-        case 1024: launch_fwd_with_roots<6, 8, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
-        case 1536: launch_fwd_with_roots<9, 8, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
-        case 2048: launch_fwd_with_roots<12, 8, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
-        case 4096: launch_fwd_with_roots<6, 16, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
-        case 6144: launch_fwd_with_roots<9, 16, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
-        case 8192: launch_fwd_with_roots<12, 16, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 512:   launch_fwd_with_roots<3, 8, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 1024:  launch_fwd_with_roots<6, 8, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 1536:  launch_fwd_with_roots<9, 8, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 2048:  launch_fwd_with_roots<12, 8, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 3072:  launch_fwd_with_roots<18, 8, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 4096:  launch_fwd_with_roots<6, 16, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 6144:  launch_fwd_with_roots<9, 16, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 8192:  launch_fwd_with_roots<12, 16, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 12288: launch_fwd_with_roots<18, 16, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 16384: launch_fwd_with_roots<24, 16, OutT>(mid, scales, roots, packed, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
         default: TORCH_INTERNAL_ASSERT(false, "unsupported fused row width");
     }
 }
@@ -485,13 +494,16 @@ inline void dispatch_bwd_pair(
     cudaStream_t stream,
     bool packed_is_quad = false) {
     switch (ni) {
-        case 512:  launch_bwd_with_roots<3, 8>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
-        case 1024: launch_bwd_with_roots<6, 8>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
-        case 1536: launch_bwd_with_roots<9, 8>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
-        case 2048: launch_bwd_with_roots<12, 8>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
-        case 4096: launch_bwd_with_roots<6, 16>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
-        case 6144: launch_bwd_with_roots<9, 16>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
-        case 8192: launch_bwd_with_roots<12, 16>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 512:   launch_bwd_with_roots<3, 8>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 1024:  launch_bwd_with_roots<6, 8>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 1536:  launch_bwd_with_roots<9, 8>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 2048:  launch_bwd_with_roots<12, 8>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 3072:  launch_bwd_with_roots<18, 8>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 4096:  launch_bwd_with_roots<6, 16>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 6144:  launch_bwd_with_roots<9, 16>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 8192:  launch_bwd_with_roots<12, 16>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 12288: launch_bwd_with_roots<18, 16>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
+        case 16384: launch_bwd_with_roots<24, 16>(packed, scales, roots, d_mid, no, ni, rows, cropped, bc, stream, packed_is_quad); break;
         default: TORCH_INTERNAL_ASSERT(false, "unsupported fused row width");
     }
 }
@@ -507,13 +519,16 @@ inline void dispatch_fwd(
     bool cropped,
     cudaStream_t stream) {
     switch (ni) {
-        case 512:  launch_fwd<3, 8, OutT>(mid, scales, packed, no, ni, rows, cropped, stream); break;
-        case 1024: launch_fwd<6, 8, OutT>(mid, scales, packed, no, ni, rows, cropped, stream); break;
-        case 1536: launch_fwd<9, 8, OutT>(mid, scales, packed, no, ni, rows, cropped, stream); break;
-        case 2048: launch_fwd<12, 8, OutT>(mid, scales, packed, no, ni, rows, cropped, stream); break;
-        case 4096: launch_fwd<6, 16, OutT>(mid, scales, packed, no, ni, rows, cropped, stream); break;
-        case 6144: launch_fwd<9, 16, OutT>(mid, scales, packed, no, ni, rows, cropped, stream); break;
-        case 8192: launch_fwd<12, 16, OutT>(mid, scales, packed, no, ni, rows, cropped, stream); break;
+        case 512:   launch_fwd<3, 8, OutT>(mid, scales, packed, no, ni, rows, cropped, stream); break;
+        case 1024:  launch_fwd<6, 8, OutT>(mid, scales, packed, no, ni, rows, cropped, stream); break;
+        case 1536:  launch_fwd<9, 8, OutT>(mid, scales, packed, no, ni, rows, cropped, stream); break;
+        case 2048:  launch_fwd<12, 8, OutT>(mid, scales, packed, no, ni, rows, cropped, stream); break;
+        case 3072:  launch_fwd<18, 8, OutT>(mid, scales, packed, no, ni, rows, cropped, stream); break;
+        case 4096:  launch_fwd<6, 16, OutT>(mid, scales, packed, no, ni, rows, cropped, stream); break;
+        case 6144:  launch_fwd<9, 16, OutT>(mid, scales, packed, no, ni, rows, cropped, stream); break;
+        case 8192:  launch_fwd<12, 16, OutT>(mid, scales, packed, no, ni, rows, cropped, stream); break;
+        case 12288: launch_fwd<18, 16, OutT>(mid, scales, packed, no, ni, rows, cropped, stream); break;
+        case 16384: launch_fwd<24, 16, OutT>(mid, scales, packed, no, ni, rows, cropped, stream); break;
         default: TORCH_INTERNAL_ASSERT(false, "unsupported fused row width");
     }
 }
@@ -528,13 +543,16 @@ inline void dispatch_bwd(
     bool cropped,
     cudaStream_t stream) {
     switch (ni) {
-        case 512:  launch_bwd<3, 8>(packed, scales, d_mid, no, ni, rows, cropped, stream); break;
-        case 1024: launch_bwd<6, 8>(packed, scales, d_mid, no, ni, rows, cropped, stream); break;
-        case 1536: launch_bwd<9, 8>(packed, scales, d_mid, no, ni, rows, cropped, stream); break;
-        case 2048: launch_bwd<12, 8>(packed, scales, d_mid, no, ni, rows, cropped, stream); break;
-        case 4096: launch_bwd<6, 16>(packed, scales, d_mid, no, ni, rows, cropped, stream); break;
-        case 6144: launch_bwd<9, 16>(packed, scales, d_mid, no, ni, rows, cropped, stream); break;
-        case 8192: launch_bwd<12, 16>(packed, scales, d_mid, no, ni, rows, cropped, stream); break;
+        case 512:   launch_bwd<3, 8>(packed, scales, d_mid, no, ni, rows, cropped, stream); break;
+        case 1024:  launch_bwd<6, 8>(packed, scales, d_mid, no, ni, rows, cropped, stream); break;
+        case 1536:  launch_bwd<9, 8>(packed, scales, d_mid, no, ni, rows, cropped, stream); break;
+        case 2048:  launch_bwd<12, 8>(packed, scales, d_mid, no, ni, rows, cropped, stream); break;
+        case 3072:  launch_bwd<18, 8>(packed, scales, d_mid, no, ni, rows, cropped, stream); break;
+        case 4096:  launch_bwd<6, 16>(packed, scales, d_mid, no, ni, rows, cropped, stream); break;
+        case 6144:  launch_bwd<9, 16>(packed, scales, d_mid, no, ni, rows, cropped, stream); break;
+        case 8192:  launch_bwd<12, 16>(packed, scales, d_mid, no, ni, rows, cropped, stream); break;
+        case 12288: launch_bwd<18, 16>(packed, scales, d_mid, no, ni, rows, cropped, stream); break;
+        case 16384: launch_bwd<24, 16>(packed, scales, d_mid, no, ni, rows, cropped, stream); break;
         default: TORCH_INTERNAL_ASSERT(false, "unsupported fused row width");
     }
 }

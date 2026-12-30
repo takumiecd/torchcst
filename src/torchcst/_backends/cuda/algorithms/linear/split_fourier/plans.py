@@ -5,7 +5,9 @@ from torchcst._builtin_callbacks import seal_functions as _seal_functions
 
 from .recipe import (
     EXACT_MODES,
+    EXACT_PRECISIONS,
     NUFFT_MODES,
+    PACKED_PRECISIONS,
     VALID_PRECISIONS,
     SplitFourierCudaRecipe,
     SplitFourierNufftRecipe,
@@ -154,6 +156,9 @@ SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_TF32 = _reduced_grid_plan(
 SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_BF16 = _reduced_grid_plan(
     "nufft_weight_packed", "bf16", retain_weight=False
 )
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_FP8 = _reduced_grid_plan(
+    "nufft_weight_packed", "fp8", retain_weight=False
+)
 SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_COMPACT_RETAIN_FP32 = _reduced_grid_plan(
     "nufft_weight_compact", "fp32_exact", retain_weight=True
 )
@@ -172,6 +177,9 @@ SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_TF32 = _reduced_grid_plan(
 SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_BF16 = _reduced_grid_plan(
     "nufft_weight_packed", "bf16", retain_weight=True
 )
+SPLIT_FOURIER_CUDA_NUFFT_WEIGHT_PACKED_RETAIN_FP8 = _reduced_grid_plan(
+    "nufft_weight_packed", "fp8", retain_weight=True
+)
 
 
 def split_fourier_cuda_selector(
@@ -187,6 +195,11 @@ def split_fourier_cuda_selector(
             f"invalid precision {precision!r}; expected one of {VALID_PRECISIONS}"
         )
     if mode in NUFFT_MODES:
+        allowed = PACKED_PRECISIONS if mode == "nufft_weight_packed" else EXACT_PRECISIONS
+        if precision not in allowed:
+            raise ValueError(
+                f"invalid precision {precision!r} for mode {mode!r}; expected one of {allowed}"
+            )
         plan = ExecutionPlan(
             "cuda_split_fourier_nufft",
             "v1",
@@ -195,6 +208,11 @@ def split_fourier_cuda_selector(
             ),
         )
     elif mode in EXACT_MODES:
+        if precision not in EXACT_PRECISIONS:
+            raise ValueError(
+                f"invalid precision {precision!r} for mode {mode!r}; "
+                f"expected one of {EXACT_PRECISIONS}"
+            )
         plan = ExecutionPlan(
             "cuda_split_fourier",
             "v1",
