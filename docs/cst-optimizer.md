@@ -48,6 +48,33 @@ minimization without AMSGrad. Use separate groups for ordinary weight decay.
 Restore with the same penalty and transport settings. Missing
 gradients skip the table. A zero learning rate still updates moments and clocks.
 
+### Orthonormal tangent-frame mode (`orthonormal_frame=True`)
+
+Passing `orthonormal_frame=True` to `CSTAdam` or `CSTAdamW` runs Adam in each
+atom's orthonormal 5-frame $U_r(\xi_r)$ ($U_r^\top U_r = I_5$) instead of raw
+atom coordinates:
+
+- When `movement_penalty` is omitted, it defaults to `0.0` (canonical
+  penalty-free step) while `orthonormal_frame=False` retains `1.0`.
+- Coordinate gradients $g_r$ are converted to frame gradients
+  $\tilde g_r = U_r^\top G_W = S_r^{-1} g_r$ (with $\tilde g_{r,0} = g_{r,0}$
+  exact at $a_r = 0$, and without mutating `p.grad`).
+- Standard Adam with the current bias-corrected RMS computes the frame proposal
+  $\tilde d_r = (\tilde d_{r,a}, v_r)$. The updated amplitude is
+  $a_r' = a_r + \tilde d_{r,a} - \eta \lambda_{\mathrm{wd}} a_r$, and the
+  geometric step applies the Variable-Projection / $\mathrm{Gr}(1, N)$ tangent
+  retraction $w_r = \frac{a_r'}{(a_r')^2 + \|v_r\|_2^2} v_r$
+  ($\|w_r\|_2 = \tfrac{1}{2}\sin(2\phi_r) \le \tfrac{1}{2}$), rescaled by
+  $Q_r(\xi_r)^{-1/2}$.
+- First-moment transport uses the guard-free contractive frame overlap
+  $\tilde M_{t,r} = (U_+^\top U_-)\tilde M_{t,r}^{\rm new}$
+  ($\|U_+^\top U_-\|_{\rm op} \le 1$, no amplitude division or clip thresholds).
+  Second moments stay in place (`transport_second=True` is rejected).
+- Both CPU/Torch reference and fused CUDA kernels (single-table and
+  multi-tensor) execute this rule natively, and checkpoints record
+  `"orthonormal_frame": True` in the `cst` manifest so coordinate-space and
+  frame-space checkpoints cannot be mixed.
+
 ## CSTAdamW: one PyTorch lifecycle
 
 `CSTAdamW(params, model=model, ...)` (PyTorch 2.6+) subclasses AdamW. One

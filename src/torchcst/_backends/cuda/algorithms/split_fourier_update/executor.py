@@ -329,6 +329,7 @@ def fused_cst_adam_step(
     transport_first: bool,
     transport_second: bool,
     field_ratios: tuple[float, float, float, float, float] = _UNIT_RATIOS,
+    orthonormal_frame: bool = False,
 ):
     """Execute one single-pass fused CUDA CSTAdam / CSTAdamW step."""
     _extension().fused_cst_adam_step(
@@ -349,6 +350,7 @@ def fused_cst_adam_step(
         bool(transport_first),
         bool(transport_second),
         _normalize_field_ratios(field_ratios),
+        bool(orthonormal_frame),
     )
 
 
@@ -405,6 +407,7 @@ def fused_cst_adam_foreach_uniform_step(
     transport_first: bool,
     transport_second: bool,
     field_ratios: tuple[float, float, float, float, float] = _UNIT_RATIOS,
+    orthonormal_frame: bool = False,
 ):
     """Execute uniform-hyperparam fused CSTAdam/CSTAdamW over up to 64 tables per launch."""
     ps_list = _as_list(ps)
@@ -440,6 +443,7 @@ def fused_cst_adam_foreach_uniform_step(
         bool(transport_first),
         bool(transport_second),
         _normalize_field_ratios(field_ratios),
+        bool(orthonormal_frame),
     )
 
 
@@ -507,6 +511,7 @@ def fused_cst_adam_foreach_step(
     transport_first: bool,
     transport_second: bool,
     field_ratios_list=None,
+    orthonormal_frame: bool = False,
 ):
     """Execute fused_cst_adam_step over a list of Split Fourier tables in one C++ call."""
     ps_list = _as_list(ps)
@@ -559,6 +564,7 @@ def fused_cst_adam_foreach_step(
             bool(transport_first),
             bool(transport_second),
             u_ratios,
+            bool(orthonormal_frame),
         )
         return
 
@@ -580,6 +586,7 @@ def fused_cst_adam_foreach_step(
         bool(transport_first),
         bool(transport_second),
         _broadcast_ratios_list(field_ratios_list, count),
+        bool(orthonormal_frame),
     )
 
 

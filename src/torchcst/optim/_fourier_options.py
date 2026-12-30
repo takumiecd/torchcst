@@ -1,7 +1,7 @@
 """Shared Split Fourier options for the three model-aware optimizers."""
 
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 
 from torchcst.kernels import SplitFourierSpec
 
@@ -11,6 +11,7 @@ class FourierOptions:
     movement_penalty: float
     transport_first: bool
     transport_second: bool
+    orthonormal_frame: bool = False
 
     def __post_init__(self):
         value = self.movement_penalty
@@ -19,8 +20,15 @@ class FourierOptions:
         if (
             type(self.transport_first) is not bool
             or type(self.transport_second) is not bool
+            or type(self.orthonormal_frame) is not bool
         ):
-            raise TypeError("transport_first and transport_second must be bool")
+            raise TypeError(
+                "transport_first, transport_second and orthonormal_frame must be bool"
+            )
+        if self.orthonormal_frame and self.transport_second:
+            raise ValueError(
+                "orthonormal_frame preserves isotropic second moments and requires transport_second=False"
+            )
 
     def bind(self, optimizer):
         optimizer._fourier_options = self
@@ -31,7 +39,16 @@ class FourierOptions:
         }
 
     def metadata(self, optimizer):
-        return {"split_fourier": asdict(self)} if optimizer._fourier_widths else {}
+        if not optimizer._fourier_widths:
+            return {}
+        data = {
+            "movement_penalty": self.movement_penalty,
+            "transport_first": self.transport_first,
+            "transport_second": self.transport_second,
+        }
+        if self.orthonormal_frame:
+            data["orthonormal_frame"] = True
+        return {"split_fourier": data}
 
 
 def validate_group(group):
