@@ -14,7 +14,8 @@ exact block-preconditioned Coupled Full-(J^T J + eps I)^{-1/2} Grassmann optimiz
 
 By default (``factorized=True``), forward and backward execute directly in factorized form
 via batched block GEMMs and rank-``k`` projections with zero ``(m, n)`` dense weight
-materialization, reducing FLOPs and HBM traffic by the compression factor ``kappa``.
+materialization, weight-side permutation for the low-rank term (preserving shared input
+activations across ``q/k/v`` and ``gate/up``), and an optional fused Triton fast path on CUDA.
 """
 
 from __future__ import annotations
@@ -26,6 +27,153 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except Exception:
+    _HAS_TRITON = False
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _bdglr_fwd_identity_kernel(
+        X_ptr,
+        D_ptr,
+        H_ptr,
+        U_ptr,
+        Bias_ptr,
+        Y_ptr,
+        N,
+        G,
+        P,
+        Q,
+        K,
+        stride_xn,
+        stride_dg,
+        stride_dp,
+        stride_dq,
+        stride_hn,
+        stride_um,
+        stride_yn,
+        HAS_BIAS: tl.constexpr,
+        HAS_K: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_P: tl.constexpr,
+        BLOCK_Q: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        pid_n = tl.program_id(0)
+        pid_p = tl.program_id(1)
+        g = tl.program_id(2)
+
+        rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        rp = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
+        mask_n = rn < N
+        mask_p = rp < P
+
+        acc = tl.zeros((BLOCK_N, BLOCK_P), dtype=tl.float32)
+
+        x_base = X_ptr + rn[:, None] * stride_xn + g * Q
+        d_base = D_ptr + g * stride_dg + rp[None, :] * stride_dp
+        for q0 in range(0, Q, BLOCK_Q):
+            rq = q0 + tl.arange(0, BLOCK_Q)
+            mq = rq < Q
+            x = tl.load(x_base + rq[None, :], mask=mask_n[:, None] & mq[None, :], other=0.0)
+            d = tl.load(d_base + rq[:, None] * stride_dq, mask=mq[:, None] & mask_p[None, :], other=0.0)
+            acc = tl.dot(x, d, acc)
+
+        if HAS_K:
+            h_base = H_ptr + rn[:, None] * stride_hn
+            u_base = U_ptr + (g * P + rp[None, :]) * stride_um
+            for k0 in range(0, K, BLOCK_K):
+                rk = k0 + tl.arange(0, BLOCK_K)
+                mk = rk < K
+                h = tl.load(h_base + rk[None, :], mask=mask_n[:, None] & mk[None, :], other=0.0)
+                u = tl.load(u_base + rk[:, None], mask=mk[:, None] & mask_p[None, :], other=0.0)
+                acc = tl.dot(h, u, acc)
+
+        if HAS_BIAS:
+            b = tl.load(Bias_ptr + g * P + rp, mask=mask_p, other=0.0).to(tl.float32)
+            acc += b[None, :]
+
+        y_ptrs = Y_ptr + rn[:, None] * stride_yn + (g * P + rp[None, :])
+        tl.store(y_ptrs, acc.to(Y_ptr.dtype.element_ty), mask=mask_n[:, None] & mask_p[None, :])
+
+
+_TRITON_AVAILABLE = _HAS_TRITON
+
+
+def _can_use_triton_identity(x_2d: torch.Tensor, P: int, Q: int) -> bool:
+    return (
+        _TRITON_AVAILABLE
+        and x_2d.is_cuda
+        and x_2d.dtype in (torch.bfloat16, torch.float16)
+        and P >= 16
+        and Q >= 16
+    )
+
+
+def _triton_bdglr_identity_fwd(
+    x_2d: torch.Tensor,
+    D_mat: torch.Tensor,  # (G, out_blk, in_blk) where y_blk = x_blk @ D_mat^T
+    h: torch.Tensor,
+    U_out: torch.Tensor,  # (G*out_blk, k)
+    bias: torch.Tensor | None,
+    G: int,
+    out_blk: int,
+    in_blk: int,
+    k: int,
+) -> torch.Tensor | None:
+    global _TRITON_AVAILABLE
+    N = x_2d.shape[0]
+    y_2d = torch.empty((N, G * out_blk), dtype=x_2d.dtype, device=x_2d.device)
+    x_c = x_2d.contiguous()
+    h_c = h.contiguous() if k > 0 else x_c
+    u_c = U_out.contiguous() if k > 0 else x_c
+    b_c = bias.contiguous() if bias is not None else x_c
+
+    BLOCK_N = 64 if N >= 64 else 32
+    BLOCK_P = 64 if out_blk >= 64 else 32
+    BLOCK_Q = 64 if in_blk >= 64 else 32
+    BLOCK_K = 64 if k >= 64 else 32
+    grid = (triton.cdiv(N, BLOCK_N), triton.cdiv(out_blk, BLOCK_P), G)
+    try:
+        _bdglr_fwd_identity_kernel[grid](
+            x_c,
+            D_mat,
+            h_c,
+            u_c,
+            b_c,
+            y_2d,
+            N,
+            G,
+            out_blk,
+            in_blk,
+            k,
+            x_c.stride(0),
+            D_mat.stride(0),
+            D_mat.stride(1),
+            D_mat.stride(2),
+            h_c.stride(0),
+            u_c.stride(0),
+            y_2d.stride(0),
+            HAS_BIAS=bias is not None,
+            HAS_K=k > 0,
+            BLOCK_N=BLOCK_N,
+            BLOCK_P=BLOCK_P,
+            BLOCK_Q=BLOCK_Q,
+            BLOCK_K=BLOCK_K,
+            num_warps=4,
+            num_stages=3,
+        )
+        return y_2d
+    except Exception:
+        _TRITON_AVAILABLE = False
+        return None
+
 
 def bdglr_param_split(
     out_features: int,
@@ -34,13 +182,7 @@ def bdglr_param_split(
     *,
     num_groups: int = 4,
 ) -> tuple[int, int, int, int]:
-    """Compute ``(G, p, q, k)`` strictly satisfying ``G * p * q + k * (m + n) <= param_budget``.
-
-    Here ``m = min(out_features, in_features)`` and ``n = max(out_features, in_features)``.
-    If the requested ``num_groups`` makes the block-diagonal term alone exceed
-    ``param_budget``, ``G`` is doubled until ``(m * n) // G <= param_budget`` (while
-    dividing both ``m`` and ``n``).
-    """
+    """Compute ``(G, p, q, k)`` strictly satisfying ``G * p * q + k * (m + n) <= param_budget``."""
     m = min(int(out_features), int(in_features))
     n = max(int(out_features), int(in_features))
     if m <= 0 or n <= 0:
@@ -184,9 +326,9 @@ class _BDGLRLinearMaterializedFn(torch.autograd.Function):
 class _BDGLRLinearFactorizedFn(torch.autograd.Function):
     """Zero-materialization factorized forward/backward for ``BDGLRLinear``.
 
-    Computes ``y = P^T (blkdiag(D) (Q x) + U (B^T (Q x)))`` (and transposed counterpart)
-    directly using batched block GEMMs and rank-``k`` projections. Never materializes an
-    ``(m, n)`` dense weight or gradient tensor.
+    Uses weight-side permutation for the low-rank term (saving shared ``x_2d`` instead
+    of unshared permuted activations) and a single-launch fused Triton kernel when
+    ``identity_perm=True`` on CUDA BF16/FP16.
     """
 
     @staticmethod
@@ -218,37 +360,57 @@ class _BDGLRLinearFactorizedFn(torch.autograd.Function):
         D_act = D if D.dtype == act_dtype else D.to(act_dtype)
         U_act = U if U.dtype == act_dtype else U.to(act_dtype)
         B_act = B if B.dtype == act_dtype else B.to(act_dtype)
+        b_act = (bias if bias.dtype == act_dtype else bias.to(act_dtype)) if bias is not None else None
 
         if not transposed:
             # Wide/square: ni = n = G*q, no = m = G*p
-            x_p = x_2d if identity_perm else x_2d.index_select(1, pn)
-            x_g = x_p.view(N, G, q).transpose(0, 1)  # (G, N, q)
-            y_g = torch.bmm(x_g, D_act.transpose(1, 2))  # (G, N, p)
-            y_p = y_g.transpose(0, 1).reshape(N, no)
-            if k > 0:
-                h = x_p @ B_act  # (N, k)
-                y_p = y_p.addmm(h, U_act.t())
+            if identity_perm:
+                h = x_2d @ B_act if k > 0 else x_2d.new_empty((N, 0))
+                y_2d = _triton_bdglr_identity_fwd(x_2d, D_act, h, U_act, b_act, G, p, q, k) if _can_use_triton_identity(x_2d, p, q) else None
+                if y_2d is None:
+                    x_g = x_2d.view(N, G, q).transpose(0, 1)
+                    y_2d = torch.bmm(x_g, D_act.transpose(1, 2)).transpose(0, 1).reshape(N, no)
+                    if k > 0:
+                        y_2d = y_2d.addmm(h, U_act.t())
+                    if b_act is not None:
+                        y_2d = y_2d + b_act
             else:
-                h = x_p.new_empty((N, 0))
-            y_2d = y_p if identity_perm else y_p.index_select(1, inv_pm)
+                B_orig = B_act.index_select(0, inv_pn) if k > 0 else B_act
+                U_orig = U_act.index_select(0, inv_pm) if k > 0 else U_act
+                h = x_2d @ B_orig if k > 0 else x_2d.new_empty((N, 0))
+                x_g = x_2d.index_select(1, pn).view(N, G, q).transpose(0, 1)
+                y_p = torch.bmm(x_g, D_act.transpose(1, 2)).transpose(0, 1).reshape(N, no)
+                y_2d = y_p.index_select(1, inv_pm)
+                if k > 0:
+                    y_2d = y_2d.addmm(h, U_orig.t())
+                if b_act is not None:
+                    y_2d = y_2d + b_act
         else:
             # Tall: ni = m = G*p, no = n = G*q
-            x_p = x_2d if identity_perm else x_2d.index_select(1, pm)
-            x_g = x_p.view(N, G, p).transpose(0, 1)  # (G, N, p)
-            y_g = torch.bmm(x_g, D_act)  # (G, N, q)
-            y_p = y_g.transpose(0, 1).reshape(N, no)
-            if k > 0:
-                h = x_p @ U_act  # (N, k)
-                y_p = y_p.addmm(h, B_act.t())
+            if identity_perm:
+                h = x_2d @ U_act if k > 0 else x_2d.new_empty((N, 0))
+                y_2d = _triton_bdglr_identity_fwd(x_2d, D_act.transpose(1, 2), h, B_act, b_act, G, q, p, k) if _can_use_triton_identity(x_2d, q, p) else None
+                if y_2d is None:
+                    x_g = x_2d.view(N, G, p).transpose(0, 1)
+                    y_2d = torch.bmm(x_g, D_act).transpose(0, 1).reshape(N, no)
+                    if k > 0:
+                        y_2d = y_2d.addmm(h, B_act.t())
+                    if b_act is not None:
+                        y_2d = y_2d + b_act
             else:
-                h = x_p.new_empty((N, 0))
-            y_2d = y_p if identity_perm else y_p.index_select(1, inv_pn)
+                U_orig = U_act.index_select(0, inv_pm) if k > 0 else U_act
+                B_orig = B_act.index_select(0, inv_pn) if k > 0 else B_act
+                h = x_2d @ U_orig if k > 0 else x_2d.new_empty((N, 0))
+                x_g = x_2d.index_select(1, pm).view(N, G, p).transpose(0, 1)
+                y_p = torch.bmm(x_g, D_act).transpose(0, 1).reshape(N, no)
+                y_2d = y_p.index_select(1, inv_pn)
+                if k > 0:
+                    y_2d = y_2d.addmm(h, B_orig.t())
+                if b_act is not None:
+                    y_2d = y_2d + b_act
 
-        if bias is not None:
-            b_act = bias if bias.dtype == act_dtype else bias.to(act_dtype)
-            y_2d = y_2d + b_act
-
-        ctx.save_for_backward(x_p, h, D, U, B, inv_pm, inv_pn, pm, pn)
+        # Save shared x_2d (never unshared permuted x_p!) + tiny h (N, k)
+        ctx.save_for_backward(x_2d, h, D, U, B, inv_pm, inv_pn, pm, pn)
         ctx.has_bias = bias is not None
         ctx.bias_dtype = bias.dtype if bias is not None else None
         ctx.meta = (no, ni, G, p, q, k, transposed, identity_perm)
@@ -256,7 +418,7 @@ class _BDGLRLinearFactorizedFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        x_p, h, D, U, B, inv_pm, inv_pn, pm, pn = ctx.saved_tensors
+        x_2d, h, D, U, B, inv_pm, inv_pn, pm, pn = ctx.saved_tensors
         no, ni, G, p, q, k, transposed, identity_perm = ctx.meta
         dy_2d = grad_out.reshape(-1, no)
         N = dy_2d.shape[0]
@@ -269,44 +431,74 @@ class _BDGLRLinearFactorizedFn(torch.autograd.Function):
 
         if not transposed:
             # Wide/square: ni = n = G*q, no = m = G*p
-            dy_p = dy_2d if identity_perm else dy_2d.index_select(1, pm)
-            dy_g = dy_p.view(N, G, p).transpose(0, 1)  # (G, N, p)
-            x_g = x_p.view(N, G, q).transpose(0, 1)  # (G, N, q)
-
-            dx_g = torch.bmm(dy_g, D_act)  # (G, N, q)
-            dx_p = dx_g.transpose(0, 1).reshape(N, ni)
-            if k > 0:
-                g_u = dy_p @ U_act  # (N, k)
-                dx_p = dx_p.addmm(g_u, B_act.t())
-                dU_raw = (dy_p.t() @ h).to(param_dtype)
-                dU = grassmann_project_horizontal(U, dU_raw)
-                dB = (x_p.t() @ g_u).to(param_dtype)
+            if identity_perm:
+                dy_g = dy_2d.view(N, G, p).transpose(0, 1)
+                x_g = x_2d.view(N, G, q).transpose(0, 1)
+                if k > 0:
+                    g_u = dy_2d @ U_act
+                    dx_2d = _triton_bdglr_identity_fwd(dy_2d, D_act.transpose(1, 2), g_u, B_act, None, G, q, p, k) if _can_use_triton_identity(dy_2d, q, p) else None
+                    if dx_2d is None:
+                        dx_2d = torch.bmm(dy_g, D_act).transpose(0, 1).reshape(N, ni).addmm(g_u, B_act.t())
+                    dU = grassmann_project_horizontal(U, (dy_2d.t() @ h).to(param_dtype))
+                    dB = (x_2d.t() @ g_u).to(param_dtype)
+                else:
+                    dx_2d = _triton_bdglr_identity_fwd(dy_2d, D_act.transpose(1, 2), h, B_act, None, G, q, p, 0) if _can_use_triton_identity(dy_2d, q, p) else None
+                    if dx_2d is None:
+                        dx_2d = torch.bmm(dy_g, D_act).transpose(0, 1).reshape(N, ni)
+                    dU = torch.zeros_like(U)
+                    dB = torch.zeros_like(B)
+                dD = torch.bmm(dy_g.transpose(1, 2), x_g).to(param_dtype)
             else:
-                dU = torch.zeros_like(U)
-                dB = torch.zeros_like(B)
-
-            dD = torch.bmm(dy_g.transpose(1, 2), x_g).to(param_dtype)
-            dx_2d = dx_p if identity_perm else dx_p.index_select(1, inv_pn)
+                dy_g = dy_2d.index_select(1, pm).view(N, G, p).transpose(0, 1)
+                x_g = x_2d.index_select(1, pn).view(N, G, q).transpose(0, 1)
+                dx_2d = torch.bmm(dy_g, D_act).transpose(0, 1).reshape(N, ni).index_select(1, inv_pn)
+                if k > 0:
+                    U_orig = U_act.index_select(0, inv_pm)
+                    B_orig = B_act.index_select(0, inv_pn)
+                    g_u = dy_2d @ U_orig
+                    dx_2d = dx_2d.addmm(g_u, B_orig.t())
+                    dU_raw = (dy_2d.t() @ h).index_select(0, pm).to(param_dtype)
+                    dU = grassmann_project_horizontal(U, dU_raw)
+                    dB = (x_2d.t() @ g_u).index_select(0, pn).to(param_dtype)
+                else:
+                    dU = torch.zeros_like(U)
+                    dB = torch.zeros_like(B)
+                dD = torch.bmm(dy_g.transpose(1, 2), x_g).to(param_dtype)
         else:
             # Tall: ni = m = G*p, no = n = G*q
-            dy_p = dy_2d if identity_perm else dy_2d.index_select(1, pn)
-            dy_g = dy_p.view(N, G, q).transpose(0, 1)  # (G, N, q)
-            x_g = x_p.view(N, G, p).transpose(0, 1)  # (G, N, p)
-
-            dx_g = torch.bmm(dy_g, D_act.transpose(1, 2))  # (G, N, p)
-            dx_p = dx_g.transpose(0, 1).reshape(N, ni)
-            if k > 0:
-                g_b = dy_p @ B_act  # (N, k)
-                dx_p = dx_p.addmm(g_b, U_act.t())
-                dU_raw = (x_p.t() @ g_b).to(param_dtype)
-                dU = grassmann_project_horizontal(U, dU_raw)
-                dB = (dy_p.t() @ h).to(param_dtype)
+            if identity_perm:
+                dy_g = dy_2d.view(N, G, q).transpose(0, 1)
+                x_g = x_2d.view(N, G, p).transpose(0, 1)
+                if k > 0:
+                    g_b = dy_2d @ B_act
+                    dx_2d = _triton_bdglr_identity_fwd(dy_2d, D_act, g_b, U_act, None, G, p, q, k) if _can_use_triton_identity(dy_2d, p, q) else None
+                    if dx_2d is None:
+                        dx_2d = torch.bmm(dy_g, D_act.transpose(1, 2)).transpose(0, 1).reshape(N, ni).addmm(g_b, U_act.t())
+                    dU = grassmann_project_horizontal(U, (x_2d.t() @ g_b).to(param_dtype))
+                    dB = (dy_2d.t() @ h).to(param_dtype)
+                else:
+                    dx_2d = _triton_bdglr_identity_fwd(dy_2d, D_act, h, U_act, None, G, p, q, 0) if _can_use_triton_identity(dy_2d, p, q) else None
+                    if dx_2d is None:
+                        dx_2d = torch.bmm(dy_g, D_act.transpose(1, 2)).transpose(0, 1).reshape(N, ni)
+                    dU = torch.zeros_like(U)
+                    dB = torch.zeros_like(B)
+                dD = torch.bmm(x_g.transpose(1, 2), dy_g).to(param_dtype)
             else:
-                dU = torch.zeros_like(U)
-                dB = torch.zeros_like(B)
-
-            dD = torch.bmm(x_g.transpose(1, 2), dy_g).to(param_dtype)
-            dx_2d = dx_p if identity_perm else dx_p.index_select(1, inv_pm)
+                dy_g = dy_2d.index_select(1, pn).view(N, G, q).transpose(0, 1)
+                x_g = x_2d.index_select(1, pm).view(N, G, p).transpose(0, 1)
+                dx_2d = torch.bmm(dy_g, D_act.transpose(1, 2)).transpose(0, 1).reshape(N, ni).index_select(1, inv_pm)
+                if k > 0:
+                    B_orig = B_act.index_select(0, inv_pn)
+                    U_orig = U_act.index_select(0, inv_pm)
+                    g_b = dy_2d @ B_orig
+                    dx_2d = dx_2d.addmm(g_b, U_orig.t())
+                    dU_raw = (x_2d.t() @ g_b).index_select(0, pm).to(param_dtype)
+                    dU = grassmann_project_horizontal(U, dU_raw)
+                    dB = (dy_2d.t() @ h).index_select(0, pn).to(param_dtype)
+                else:
+                    dU = torch.zeros_like(U)
+                    dB = torch.zeros_like(B)
+                dD = torch.bmm(x_g.transpose(1, 2), dy_g).to(param_dtype)
 
         dbias = dy_2d.sum(dim=0).to(ctx.bias_dtype) if ctx.has_bias else None
 
@@ -335,36 +527,7 @@ _BDGLRLinearFn = _BDGLRLinearFactorizedFn
 
 
 class BDGLRLinear(nn.Module):
-    """Pure drop-in ``nn.Linear`` replacement using Block-Diagonal + Grassmann Low-Rank weights.
-
-    Parameters
-    ----------
-    in_features:
-        Size of each input sample.
-    out_features:
-        Size of each output sample.
-    param_budget:
-        Maximum total parameter budget for ``(D, U, B)``. Mutually exclusive with
-        ``compression_x``; if neither is set, defaults to ``compression_x = 3.0``.
-    compression_x:
-        Target compression ratio ``(out_features * in_features) / param_budget``.
-    num_groups:
-        Number of diagonal blocks ``G`` (default ``4``).
-    bias:
-        If ``True``, adds a learnable bias of shape ``(out_features,)``.
-    perm_mode:
-        ``"random"`` (default for training from scratch) or ``"identity"`` (preserves
-        attention-head / channel block alignment for pretrained model conversion).
-    head_energy_frac:
-        Fraction of initial Frobenius energy assigned to ``U B^T``. If negative (default),
-        uses the spectral-isotropic proportion ``k / m``.
-    residual_scale:
-        Optional multiplicative scale on initial Frobenius energy (e.g. ``1 / sqrt(2L)``).
-    factorized:
-        If ``True`` (default), executes forward and backward directly in factorized form
-        without materializing the ``(out_features, in_features)`` weight matrix. Set
-        ``False`` to use the materialized reference path.
-    """
+    """Pure drop-in ``nn.Linear`` replacement using Block-Diagonal + Grassmann Low-Rank weights."""
 
     def __init__(
         self,
@@ -436,20 +599,21 @@ class BDGLRLinear(nn.Module):
             head_frac = float(k) / float(self.m) if k > 0 else 0.0
         E_bulk = E_total * max(0.0, 1.0 - head_frac)
 
-        # Spectral-isotropic Haar semi-orthogonal init for D_g (p <= q): EffR(blkdiag(D)) == m
+        init_dtype = torch.float64 if dtype == torch.float64 else torch.float32
         Q_d, _ = torch.linalg.qr(
-            torch.randn((G, q, p), dtype=dtype, device=device), mode="reduced"
+            torch.randn((G, q, p), dtype=init_dtype, device=device), mode="reduced"
         )
-        D_init = Q_d.transpose(1, 2).contiguous() * math.sqrt(E_bulk / float(self.m))
+        D_init = (Q_d.transpose(1, 2).contiguous() * math.sqrt(E_bulk / float(self.m))).to(dtype)
 
         if k > 0:
             U_init, _ = torch.linalg.qr(
-                torch.randn((self.m, k), dtype=dtype, device=device), mode="reduced"
+                torch.randn((self.m, k), dtype=init_dtype, device=device), mode="reduced"
             )
             Q_b, _ = torch.linalg.qr(
-                torch.randn((self.n, k), dtype=dtype, device=device), mode="reduced"
+                torch.randn((self.n, k), dtype=init_dtype, device=device), mode="reduced"
             )
-            B_init = Q_b * math.sqrt((E_total * head_frac) / float(k))
+            U_init = U_init.to(dtype)
+            B_init = (Q_b * math.sqrt((E_total * head_frac) / float(k))).to(dtype)
         else:
             U_init = torch.zeros((self.m, 0), dtype=dtype, device=device)
             B_init = torch.zeros((self.n, 0), dtype=dtype, device=device)

@@ -361,3 +361,69 @@ def test_batched_optimizer_matches_single_layer_fp64():
             torch.testing.assert_close(opt_b.state[mb.D]["exp_avg"], opt_s.state[ms.D]["exp_avg"], rtol=0, atol=1e-12)
             torch.testing.assert_close(opt_b.state[mb.D]["exp_avg_sq"], opt_s.state[ms.D]["exp_avg_sq"], rtol=0, atol=1e-12)
             torch.testing.assert_close(opt_b.state[mb.D]["step"], opt_s.state[ms.D]["step"], rtol=0, atol=0)
+
+
+def test_analytical_tridiag3_inv_sqrt_all_edge_cases():
+    from torchcst.optim.bd_glr import _batched_tridiag3_inv_sqrt_e0
+
+    cases = [
+        (1.2, 0.9, 1.4, 0.3, 0.25),
+        (1.0, 1.0, 1.0, 0.0, 0.0),
+        (1.0, 1.0, 1.0, 0.4, 0.0),
+        (1.0, 1.0, 1.0, 0.0, 0.4),
+        (1.0, 1.0, 1.0, 0.25, 0.25),
+        (2.0, 2.0 + 1e-12, 2.0, 1e-12, 1e-12),
+        (-0.5, 0.1, 0.2, 0.3, 0.2),
+        (1e-8, 2e-8, 3e-8, 1e-8, 1e-8),
+        (1e8, 2e8, 3e8, 1e7, 2e7),
+    ]
+    a0 = torch.tensor([c[0] for c in cases], dtype=torch.float64)
+    a1 = torch.tensor([c[1] for c in cases], dtype=torch.float64)
+    a2 = torch.tensor([c[2] for c in cases], dtype=torch.float64)
+    b0 = torch.tensor([c[3] for c in cases], dtype=torch.float64)
+    b1 = torch.tensor([c[4] for c in cases], dtype=torch.float64)
+
+    got = _batched_tridiag3_inv_sqrt_e0(a0, a1, a2, b0, b1, 1e-4)
+    T = torch.zeros((len(cases), 3, 3), dtype=torch.float64)
+    T[:, 0, 0], T[:, 1, 1], T[:, 2, 2] = a0, a1, a2
+    T[:, 0, 1] = T[:, 1, 0] = b0
+    T[:, 1, 2] = T[:, 2, 1] = b1
+    ev, ec = torch.linalg.eigh(T)
+    ref = torch.bmm(ec, (torch.rsqrt(ev.clamp_min(1e-4)) * ec[:, 0, :]).unsqueeze(-1)).squeeze(-1)
+    torch.testing.assert_close(got, ref, rtol=0, atol=1e-12)
+
+
+def test_coupled_p2_and_fp32_batched_parity():
+    import copy
+    from torchcst.optim.bd_glr import _batched_spd_inv_sqrt_coupled_p2
+
+    torch.manual_seed(404)
+    # Test Coupled P_2 against exact eigh at kappa = 1, 100, 10000
+    k = 24
+    Q, _ = torch.linalg.qr(torch.randn(3, k, k, dtype=torch.float64), mode="reduced")
+    s0 = torch.linspace(1.0, 1.0, k, dtype=torch.float64)
+    s1 = torch.logspace(0.0, -2.0, k, dtype=torch.float64)
+    s2 = torch.logspace(0.0, -4.0, k, dtype=torch.float64)
+    S = torch.stack([s0, s1, s2], dim=0)
+    M = torch.bmm(Q * S.unsqueeze(1), Q.transpose(1, 2))
+    got64 = _batched_spd_inv_sqrt_coupled_p2(M, iters=12, calc_dtype=torch.float64)
+    ref64 = torch.bmm(Q * S.rsqrt().unsqueeze(1), Q.transpose(1, 2))
+    torch.testing.assert_close(got64, ref64, rtol=0, atol=1e-10)
+
+    # 5-step FP32 batched (Coupled P2 + analytical 3x3) vs single-layer eigh
+    mb = nn.ModuleList([BDGLRLinear(48, 96, compression_x=3.0, num_groups=4, dtype=torch.float32) for _ in range(3)])
+    ms = copy.deepcopy(mb)
+    ob = CoupledBDGLRJTJAdamW(mb.parameters(), model=mb, lr=1e-2, amplitude_weight_decay=0.05, batched=True)
+    os = CoupledBDGLRJTJAdamW(ms.parameters(), model=ms, lr=1e-2, amplitude_weight_decay=0.05, batched=False)
+    for _ in range(5):
+        ob.zero_grad()
+        os.zero_grad()
+        x = torch.randn(6, 48)
+        sum(m(x).pow(2).mean() for m in mb).backward()
+        sum(m(x).pow(2).mean() for m in ms).backward()
+        ob.step()
+        os.step()
+    for a, b in zip(mb, ms):
+        torch.testing.assert_close(a.D, b.D, rtol=0, atol=1e-5)
+        torch.testing.assert_close(a.U, b.U, rtol=0, atol=1e-5)
+        torch.testing.assert_close(a.B, b.B, rtol=0, atol=1e-5)
