@@ -41,6 +41,32 @@ The first grid sets the output width and the second sets the input width.
 Each width must be a multiple of four and at least eight. Choose the atom
 count when you create the layer. Here, `7 * n` is an example budget.
 
+## Pure drop-in BD-GLR linear layer & pretrained conversion
+
+For drop-in `nn.Linear(in_features, out_features)` replacement with linear
+width scaling ($P \propto D$) and exact Coupled Full-$(J^T J + \varepsilon I)^{-1/2}$
+Grassmann optimization, use `BDGLRLinear`, `CoupledBDGLRJTJAdamW`, and
+`convert_linear_to_bdglr`:
+
+```python
+import torch
+from torchcst import BDGLRLinear, CoupledBDGLRJTJAdamW, convert_linear_to_bdglr
+
+layer = BDGLRLinear(256, 512, compression_x=3.0, num_groups=4)
+optimizer = CoupledBDGLRJTJAdamW(layer.parameters(), model=layer, lr=1e-3)
+
+x = torch.randn(16, 256)
+loss = layer(x).square().mean()
+optimizer.zero_grad()
+loss.backward()
+optimizer.step()
+
+# Convert an existing pretrained nn.Linear via activation-weighted ALS:
+dense = torch.nn.Linear(256, 512, bias=False)
+cov = (x.t() @ x) / x.shape[0] + 1e-2 * torch.eye(256)
+cst_layer, info = convert_linear_to_bdglr(dense, cov, compression_x=3.0, num_groups=4)
+```
+
 ## Next steps
 
 - [Run on CUDA](docs/training-examples.md#split-fourier-on-cuda) · [Choose an optimizer](docs/cst-optimizer.md#split-fourier) · [Save and resume training](docs/training-examples.md#checkpoint)

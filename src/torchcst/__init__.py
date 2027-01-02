@@ -26,6 +26,7 @@ from .charts import (
     compile_chart,
 )
 from .charts import presets as chart_presets
+from .convert import convert_linear_to_bdglr, fit_bdglr_weighted_als
 from .geometry import (
     EuclideanGeometrySpec,
     FlatTorusGeometrySpec,
@@ -58,7 +59,7 @@ from .kernels import (
     TriweightSpec,
     WendlandC2Spec,
 )
-from .nn import CSTConv2d, CSTLinear, CSTModule
+from .nn import BDGLRLinear, CSTConv2d, CSTLinear, CSTModule, bdglr_param_split
 from .operators import ChartPairSpec, Operator, OperatorSpec, SingleChartSpec
 from .operators.atom_update import AtomUpdateBinding, AtomUpdateInputs
 from .operators.execution import LinearBinding, LinearInputs
@@ -67,8 +68,11 @@ from .optim import (
     CSTAdamW,
     CSTOptimizer,
     CSTRMSprop,
+    CoupledBDGLRGramOp,
+    CoupledBDGLRJTJAdamW,
     OptimizerStateAdapter,
     SplitFourierAdam,
+    bdglr_transfer_hyperparams,
 )
 from .patterns import (
     GridPatternSpec,
@@ -88,6 +92,7 @@ __all__ = [
     "AtomUpdateBinding",
     "AtomUpdateInputs",
     "Atoms",
+    "BDGLRLinear",
     "BandwidthBounds",
     "BiweightSpec",
     "CSTAdam",
@@ -102,6 +107,8 @@ __all__ = [
     "ChartState",
     "ChebyshevSpec",
     "CoordinateSpec",
+    "CoupledBDGLRGramOp",
+    "CoupledBDGLRJTJAdamW",
     "DefaultRecipe",
     "DirectAmpWidthSpec",
     "Dispatcher",
@@ -152,8 +159,12 @@ __all__ = [
     "TriangleSpec",
     "TriweightSpec",
     "WendlandC2Spec",
+    "bdglr_param_split",
+    "bdglr_transfer_hyperparams",
     "chart_presets",
     "compile_chart",
+    "convert_linear_to_bdglr",
+    "fit_bdglr_weighted_als",
     "geometry_presets",
     "init",
     "kernels",
