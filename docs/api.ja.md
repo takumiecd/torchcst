@@ -199,12 +199,12 @@ $$W_{\text{perm}}(D, U, B) = \mathrm{blkdiag}(D_1, \dots, D_G) + U B^\top, \qqua
 
 および固定置換 $P^\top W_{\text{perm}} Q$（スクラッチ学習ではランダム置換、既存モデル変換ではチャネル／ヘッド構造を保つ恒等置換）で表す。ブロック幅 $p = m / G$ とランク $k$ を固定すると、層パラメータ数は幅 $D$ に対して厳密に線形スケール（$P \propto D^1$, $\alpha = 1.0 < 2$）する。
 
-- `BDGLRLinear(in_features, out_features, *, param_budget=None, compression_x=None, num_groups=4, bias=False, perm_mode="random", head_energy_frac=-1.0, residual_scale=1.0)`:
-  解析的 Grassmann 水平勾配とデンス書き出し用 `synthesize_weight()` を備える純粋ドロップイン線形層。
+- `BDGLRLinear(in_features, out_features, *, param_budget=None, compression_x=None, num_groups=4, bias=False, perm_mode="random", head_energy_frac=-1.0, residual_scale=1.0, factorized=True)`:
+  解析的 Grassmann 水平勾配とデンス書き出し用 `synthesize_weight()` を備える純粋ドロップイン線形層。既定（`factorized=True`）では密行列 $(m, n)$ を実体化せずバッチ化ブロック GEMM とランク $k$ 射影で直接順伝播・逆伝播を実行し、`factorized=False` で実体化リファレンス経路を選択できる。
 - `bdglr_param_split(out_features, in_features, param_budget, *, num_groups=4)`:
   `G * p * q + k * (m + n) <= param_budget` を厳密に満たす `(G, p, q, k)` を計算する。
-- `CoupledBDGLRJTJAdamW(params, *, model, lr=1e-3, betas=(0.9, 0.95), amplitude_weight_decay=0.0, jtj_eps=1e-4, jtj_steps=3, transport_first=True)`:
-  ブロック前処理付き Coupled Full-$(J^\top J + \varepsilon I)^{-1/2}$ Grassmann-AdamW（$K$ ステップ Lanczos、極なし Polar Retraction、水平一次モーメント輸送）。
+- `CoupledBDGLRJTJAdamW(params, *, model, lr=1e-3, betas=(0.9, 0.95), amplitude_weight_decay=0.0, jtj_eps=1e-4, jtj_steps=3, transport_first=True, batched=True)`:
+  密行列実体化ゼロの因子化 Gram 積・ブロック前処理付き Coupled Full-$(J^\top J + \varepsilon I)^{-1/2}$ Grassmann-AdamW（$K$ ステップ Lanczos、極なし Polar Retraction、水平一次モーメント輸送、および同形状層の一括バッチ実行 `batched=True`）。
 - `bdglr_transfer_hyperparams(hidden_lr, hidden_wd, compression_ratio, *, kappa_exp=0.5)`:
   圧縮比 $\kappa$ に応じた自由パラメータゼロの $(\eta, \lambda_{\text{amp}})$ 転移則。
 - `fit_bdglr_weighted_als(...)`・`convert_linear_to_bdglr(linear, input_cov=None, *, compression_x=3.0, num_groups=4, perm_mode="identity", als_iters=12)`:

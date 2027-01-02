@@ -233,3 +233,131 @@ def test_stiefel_polar_retract_orthonormal():
     Y = torch.randn(32, 8, dtype=torch.float64)
     Q = stiefel_polar_retract(Y)
     assert (Q.t() @ Q - torch.eye(8, dtype=torch.float64)).abs().max().item() < 1e-13
+
+
+@pytest.mark.parametrize("shape", [(24, 36), (36, 24), (24, 24)])
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("perm_mode", ["random", "identity"])
+@pytest.mark.parametrize("compression_x", [3.0, 4.0])
+def test_bdglr_factorized_matches_materialized_fp64(shape, bias, perm_mode, compression_x):
+    import copy
+
+    torch.manual_seed(101)
+    no, ni = shape
+    mod_fact = BDGLRLinear(
+        ni,
+        no,
+        compression_x=compression_x,
+        num_groups=4,
+        bias=bias,
+        perm_mode=perm_mode,
+        factorized=True,
+        dtype=torch.float64,
+    )
+    mod_mat = copy.deepcopy(mod_fact)
+    mod_mat.factorized = False
+
+    x_f = torch.randn(3, 5, ni, dtype=torch.float64, requires_grad=True)
+    x_m = x_f.detach().clone().requires_grad_(True)
+    g_out = torch.randn(3, 5, no, dtype=torch.float64)
+
+    y_f = mod_fact(x_f)
+    y_m = mod_mat(x_m)
+    torch.testing.assert_close(y_f, y_m, rtol=0, atol=1e-12)
+
+    (y_f * g_out).sum().backward()
+    (y_m * g_out).sum().backward()
+
+    torch.testing.assert_close(x_f.grad, x_m.grad, rtol=0, atol=1e-12)
+    torch.testing.assert_close(mod_fact.D.grad, mod_mat.D.grad, rtol=0, atol=1e-12)
+    torch.testing.assert_close(mod_fact.U.grad, mod_mat.U.grad, rtol=0, atol=1e-12)
+    torch.testing.assert_close(mod_fact.B.grad, mod_mat.B.grad, rtol=0, atol=1e-12)
+    if bias:
+        torch.testing.assert_close(mod_fact.bias.grad, mod_mat.bias.grad, rtol=0, atol=1e-12)
+
+
+def test_factorized_raw_jtj_matches_dense_oracle_fp64():
+    from torchcst.nn.bd_glr import add_blkdiag_inplace, extract_blkdiag, grassmann_project_horizontal
+
+    torch.manual_seed(202)
+    mod = BDGLRLinear(36, 24, compression_x=3.0, num_groups=4, dtype=torch.float64)
+    op = CoupledBDGLRGramOp(mod.D, mod.U, mod.B, mod.G, mod.p, mod.q, mod.k, 1e-4)
+
+    v = op.project_tangent(torch.randn(sum(op.sizes), dtype=torch.float64))
+    out_fact = op.raw_jtj(v)
+
+    vD, vU, vB = op.unpack(v)
+    Z = vU @ mod.B.t() + mod.U @ vB.t()
+    add_blkdiag_inplace(Z, vD, mod.G, mod.p, mod.q)
+    out_D_ref = extract_blkdiag(Z, mod.G, mod.p, mod.q)
+    out_U_ref = grassmann_project_horizontal(mod.U, Z @ mod.B)
+    out_B_ref = Z.t() @ mod.U
+    out_ref = op.pack((out_D_ref, out_U_ref, out_B_ref))
+
+    torch.testing.assert_close(out_fact, out_ref, rtol=0, atol=1e-12)
+
+
+def test_batched_optimizer_matches_single_layer_fp64():
+    import copy
+
+    torch.manual_seed(303)
+    model_batched = nn.ModuleList([
+        # Bucket 1: 4 identical layers (wide, k > 0)
+        BDGLRLinear(36, 24, compression_x=3.0, num_groups=4, dtype=torch.float64),
+        BDGLRLinear(36, 24, compression_x=3.0, num_groups=4, dtype=torch.float64),
+        BDGLRLinear(36, 24, compression_x=3.0, num_groups=4, dtype=torch.float64),
+        BDGLRLinear(36, 24, compression_x=3.0, num_groups=4, dtype=torch.float64),
+        # Bucket 2: 2 identical k == 0 layers
+        BDGLRLinear(16, 16, compression_x=4.0, num_groups=4, dtype=torch.float64),
+        BDGLRLinear(16, 16, compression_x=4.0, num_groups=4, dtype=torch.float64),
+        # Bucket 3: single tall layer
+        BDGLRLinear(24, 48, compression_x=3.0, num_groups=4, dtype=torch.float64),
+    ])
+    assert model_batched[4].k == 0 and model_batched[5].k == 0
+    model_single = copy.deepcopy(model_batched)
+
+    opt_b = CoupledBDGLRJTJAdamW(
+        model_batched.parameters(),
+        model=model_batched,
+        lr=1.5e-2,
+        amplitude_weight_decay=0.05,
+        jtj_eps=1e-4,
+        jtj_steps=3,
+        batched=True,
+    )
+    opt_s = CoupledBDGLRJTJAdamW(
+        model_single.parameters(),
+        model=model_single,
+        lr=1.5e-2,
+        amplitude_weight_decay=0.05,
+        jtj_eps=1e-4,
+        jtj_steps=3,
+        batched=False,
+    )
+
+    for step_idx in range(5):
+        opt_b.zero_grad()
+        opt_s.zero_grad()
+        for idx, (mb, ms) in enumerate(zip(model_batched, model_single)):
+            if idx == 2 and step_idx == 1:
+                # Zero-gradient layer inside an active bucket
+                for m in (mb, ms):
+                    m.D.grad = torch.zeros_like(m.D)
+                    m.U.grad = torch.zeros_like(m.U)
+                    m.B.grad = torch.zeros_like(m.B)
+                continue
+            x = torch.randn(4, mb.in_features, dtype=torch.float64)
+            target = torch.randn(4, mb.out_features, dtype=torch.float64)
+            ((mb(x) - target).pow(2).mean()).backward()
+            ((ms(x) - target).pow(2).mean()).backward()
+
+        opt_b.step()
+        opt_s.step()
+
+        for mb, ms in zip(model_batched, model_single):
+            torch.testing.assert_close(mb.D, ms.D, rtol=0, atol=1e-12)
+            torch.testing.assert_close(mb.U, ms.U, rtol=0, atol=1e-12)
+            torch.testing.assert_close(mb.B, ms.B, rtol=0, atol=1e-12)
+            torch.testing.assert_close(opt_b.state[mb.D]["exp_avg"], opt_s.state[ms.D]["exp_avg"], rtol=0, atol=1e-12)
+            torch.testing.assert_close(opt_b.state[mb.D]["exp_avg_sq"], opt_s.state[ms.D]["exp_avg_sq"], rtol=0, atol=1e-12)
+            torch.testing.assert_close(opt_b.state[mb.D]["step"], opt_s.state[ms.D]["step"], rtol=0, atol=0)
