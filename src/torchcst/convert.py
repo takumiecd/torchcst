@@ -209,14 +209,7 @@ def convert_linear_to_bdglr(
             best = (cname, c_pm, c_pn, (D, U, B), w_err, f_err)
 
     cname, best_pm, best_pn, (D, U, B), w_err, f_err = best
-    inv_pm = torch.empty_like(best_pm)
-    inv_pm[best_pm] = torch.arange(mod.m, device=device, dtype=torch.long)
-    inv_pn = torch.empty_like(best_pn)
-    inv_pn[best_pn] = torch.arange(mod.n, device=device, dtype=torch.long)
-    mod.pm.copy_(best_pm)
-    mod.pn.copy_(best_pn)
-    mod.inv_pm.copy_(inv_pm)
-    mod.inv_pn.copy_(inv_pn)
+    mod.set_permutations(best_pm, best_pn)
     mod.D.copy_(D.to(mod.D.dtype))
     mod.U.copy_(U.to(mod.U.dtype))
     mod.B.copy_(B.to(mod.B.dtype))
