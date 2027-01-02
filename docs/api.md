@@ -205,3 +205,28 @@ FP32, and disable autocast, TF32 and deterministic algorithms. Initialize
 the layer on CPU before moving it to CUDA. The
 [WideResNet layer measurements](research-history/cuda-conv/radius-channel-fourier-wideresnet-20261124.md)
 record the kernel benchmark conditions.
+
+## BD-GLR pure drop-in linear layer and Coupled Full-JTJ optimizer
+
+`BDGLRLinear` is a pure drop-in replacement for `torch.nn.Linear(in_features, out_features)`
+that represents weights in wide orientation $m = \min(n_o, n_i)$, $n = \max(n_o, n_i)$ as
+
+$$W_{\text{perm}}(D, U, B) = \mathrm{blkdiag}(D_1, \dots, D_G) + U B^\top, \qquad U \in \mathrm{St}(m, k),$$
+
+followed by fixed permutations $P^\top W_{\text{perm}} Q$ (random for training from scratch,
+or identity to preserve channel/head block structure during pretrained conversion). With fixed
+block size $p = m / G$ and fixed rank $k$, parameters scale strictly linearly with width $D$
+($P \propto D^1$, $\alpha = 1.0 < 2$).
+
+- `BDGLRLinear(in_features, out_features, *, param_budget=None, compression_x=None, num_groups=4, bias=False, perm_mode="random", head_energy_frac=-1.0, residual_scale=1.0)`:
+  Pure drop-in linear module with analytical horizontal Grassmann gradients and `synthesize_weight()` for dense export.
+- `bdglr_param_split(out_features, in_features, param_budget, *, num_groups=4)`:
+  Computes exact `(G, p, q, k)` strictly respecting `G * p * q + k * (m + n) <= param_budget`.
+- `CoupledBDGLRJTJAdamW(params, *, model, lr=1e-3, betas=(0.9, 0.95), amplitude_weight_decay=0.0, jtj_eps=1e-4, jtj_steps=3, transport_first=True)`:
+  Block-preconditioned Coupled Full-$(J^\top J + \varepsilon I)^{-1/2}$ Grassmann-AdamW optimizer
+  using $K$-step Lanczos, pole-free Polar Retraction on $U$, and horizontal momentum transport.
+- `bdglr_transfer_hyperparams(hidden_lr, hidden_wd, compression_ratio, *, kappa_exp=0.5)`:
+  Zero-free-parameter compression-matched $(\eta, \lambda_{\text{amp}})$ transfer law.
+- `fit_bdglr_weighted_als(...)` and `convert_linear_to_bdglr(linear, input_cov=None, *, compression_x=3.0, num_groups=4, perm_mode="identity", als_iters=12)`:
+  Exact closed-form activation-weighted Alternating Least Squares projection from a pretrained
+  `nn.Linear` onto `BDGLRLinear` minimizing $\|(W - \hat W) H^{1/2}\|_F^2$.

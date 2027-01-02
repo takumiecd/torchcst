@@ -40,6 +40,31 @@ optimizer.step()
 1 つ目のグリッドが出力幅、2 つ目が入力幅です。各幅には 8 以上の 4 の倍数を使います。
 Atom 数は層の作成時に決めます。ここでは一例として `7 * n` 個にしています。
 
+## 純粋ドロップイン `BDGLRLinear` と既存線形層の変換
+
+幅 $D$ に対して線形スケール（$P \propto D$）する純粋ドロップイン `nn.Linear` 置換と、
+Coupled Full-$(J^T J + \varepsilon I)^{-1/2}$ Grassmann 最適化・活性化重み付き ALS 変換には、
+`BDGLRLinear`・`CoupledBDGLRJTJAdamW`・`convert_linear_to_bdglr` を使用します。
+
+```python
+import torch
+from torchcst import BDGLRLinear, CoupledBDGLRJTJAdamW, convert_linear_to_bdglr
+
+layer = BDGLRLinear(256, 512, compression_x=3.0, num_groups=4)
+optimizer = CoupledBDGLRJTJAdamW(layer.parameters(), model=layer, lr=1e-3)
+
+x = torch.randn(16, 256)
+loss = layer(x).square().mean()
+optimizer.zero_grad()
+loss.backward()
+optimizer.step()
+
+# 学習済み nn.Linear を活性化共分散重み付き ALS でドロップイン変換:
+dense = torch.nn.Linear(256, 512, bias=False)
+cov = (x.t() @ x) / x.shape[0] + 1e-2 * torch.eye(256)
+cst_layer, info = convert_linear_to_bdglr(dense, cov, compression_x=3.0, num_groups=4)
+```
+
 ## 次に試すこと
 
 - [CUDA で動かす](docs/training-examples.ja.md#split-fourier-を-cuda-で使う) · [オプティマイザーを選ぶ](docs/cst-optimizer.ja.md#split-fourier) · [学習を保存・再開する](docs/training-examples.ja.md#checkpoint)

@@ -373,9 +373,12 @@ def test_old_optimizer_api_is_removed():
         "CSTAdamW",
         "CSTOptimizer",
         "CSTRMSprop",
+        "CoupledBDGLRGramOp",
+        "CoupledBDGLRJTJAdamW",
         "OptimizerStateAdapter",
         "SplitFourierAdam",
         "SplitFourierTrustAdam",
+        "bdglr_transfer_hyperparams",
     ]
     for name in (
         "CSTParameterAdam",
